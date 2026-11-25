@@ -220,24 +220,13 @@ def run(ms_path: str, workdir: str | None = None) -> dict:
         # --- Calibrator catalogue match ---
         cal_entry = cal_lookup(name)
         if cal_entry:
-            cal_match = field(
-                cal_entry.canonical_name,
-                flag="COMPLETE",
-                note=f"Matched '{name}' to catalogue entry '{cal_entry.canonical_name}'",
-            )
-            catalogue_role = field(
-                cal_entry.role,
-                flag="COMPLETE",
-                note=(
-                    f"What the catalogue lists {cal_entry.canonical_name} as suitable for. "
-                    "A cross-check against the intents, not the answer."
-                ),
-            )
+            cal_match = field(cal_entry.canonical_name, flag="COMPLETE")
+            catalogue_role = field(cal_entry.role, flag="COMPLETE")
             cal_resolved = field(cal_entry.resolved, flag="COMPLETE")
             if cal_entry.notes:
                 warnings.append(f"[{name}] {cal_entry.notes}")
         else:
-            cal_match = field(None, flag="UNAVAILABLE", note="Not in bundled calibrator catalogue")
+            cal_match = field(None, flag="UNAVAILABLE")
             catalogue_role = field(None, flag="UNAVAILABLE")
             cal_resolved = None  # filled from the VLA calibrator list below
 
@@ -252,11 +241,7 @@ def run(ms_path: str, workdir: str | None = None) -> dict:
         catalogue_roles = cal_entry.role if cal_entry else []
 
         if intent_roles:
-            role_out = field(
-                intent_roles,
-                flag="COMPLETE",
-                note="Derived from this field's scan intents.",
-            )
+            role_out = field(intent_roles, flag="COMPLETE")
         elif catalogue_roles:
             role_out = field(
                 catalogue_roles,
@@ -308,9 +293,11 @@ def run(ms_path: str, workdir: str | None = None) -> dict:
         # --- Observing frequency ---
         fq = field_freqs[fid] if fid < len(field_freqs) else None
         if fq and fq["min_ghz"] is not None:
-            fq_note = f"Span of the {fq['n_spw']} spectral window(s) this field was observed in"
-            if fq["excluded_spw"]:
-                fq_note += f"; {fq['excluded_spw']} WVR/square-law window(s) excluded"
+            fq_note = (
+                f"{fq['excluded_spw']} WVR/square-law window(s) excluded"
+                if fq["excluded_spw"]
+                else None
+            )
             freq_out = field(
                 {
                     "min_ghz": round(fq["min_ghz"], 6),
@@ -1372,14 +1359,7 @@ def _resolved_from_callist(
     """
     match = vla_match.get("value")
     if match is None:
-        return (
-            field(
-                None,
-                flag="UNAVAILABLE",
-                note="Not in the bundled catalogue or the VLA calibrator list.",
-            ),
-            None,
-        )
+        return field(None, flag="UNAVAILABLE", note="No match."), None
     if telescope is None or telescope.canonical != "VLA":
         return (
             field(
@@ -1518,7 +1498,7 @@ def _vla_flux_estimate(
     centre frequency. VLA only, like _resolved_from_callist."""
     match = vla_match.get("value")
     if match is None:
-        return field(None, flag="UNAVAILABLE", note="No VLA calibrator list match.")
+        return field(None, flag="UNAVAILABLE")
     if telescope is None or telescope.canonical != "VLA":
         return field(
             None,

@@ -494,8 +494,8 @@ class VisAmpTimeStatsInput(BaseModel):
         description="'CORRECTED_DATA' (default), 'DATA', or 'MODEL_DATA'.",
     )
     top_k: int = Field(
-        default=10,
-        description="Max highest-amplitude outlier integrations to return (default 10).",
+        default=5,
+        description="Max highest-amplitude outlier integrations to return (default 5).",
         ge=0,
         le=100,
     )
