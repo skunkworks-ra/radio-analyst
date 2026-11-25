@@ -52,10 +52,9 @@ MAX_SEVERE_LINES = 20
 
 #: Part of every server's instructions: how to read flag_casa_severe's output.
 CASA_LOG_NOTE = (
-    "A result marked SUSPECT with a 'CASA logged N SEVERE line(s)' warning lists the "
-    "lines in casa_severe; some CASA tasks log SEVERE and still succeed, so read them "
-    "before acting. Ignore a SEVERE 'measures_update ... not maintained by casaconfig' "
-    "line in a CASA log: it is a notice about the local CASA data setup, not a failure. "
+    "SUSPECT with 'CASA logged N SEVERE' lists lines in casa_severe "
+    "(some tasks log SEVERE and succeed -- read before acting; "
+    "ignore 'measures_update ... not maintained by casaconfig'). "
 )
 
 

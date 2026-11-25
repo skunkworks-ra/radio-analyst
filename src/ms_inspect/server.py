@@ -101,21 +101,21 @@ mcp = FastMCP(
 
 class MSPathInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Absolute path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
 
 
 class MSWorkdirInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Absolute path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     workdir: str = Field(
         default="",
-        description="Optional workdir for <workdir>/sidecars/ JSON offload.",
+        description="Workdir for sidecars/.",
     )
 
 
 class ElevationInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     threshold_deg: float = Field(
         default=20.0,
         description="Elevation warning threshold in deg (default 20).",
@@ -124,13 +124,13 @@ class ElevationInput(BaseModel):
     )
     workdir: str = Field(
         default="",
-        description="Optional workdir for <workdir>/sidecars/ JSON offload.",
+        description="Workdir for sidecars/.",
     )
 
 
 class ShadowingInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     tolerance_m: float = Field(
         default=0.0,
         description=(
@@ -144,12 +144,12 @@ class ShadowingInput(BaseModel):
 
 class PolCalConditionsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
 
 
 class RefAntInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         default="",
         description=(
@@ -176,7 +176,7 @@ class VerifyCaltablesInput(BaseModel):
 
 class RfiChannelStatsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     flag_threshold: float = Field(
         default=0.5,
         description="Channel flag fraction threshold (0–1) above which a channel is 'bad' (default 0.5).",
@@ -192,7 +192,7 @@ class RfiChannelStatsInput(BaseModel):
 
 class SpwAmpSeverityInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     datacolumn: str = Field(
         default="CORRECTED_DATA",
         description="'CORRECTED_DATA' (default), 'DATA', 'MODEL_DATA', or 'residual'.",
@@ -227,13 +227,13 @@ class SpwAmpSeverityInput(BaseModel):
     )
     workdir: str = Field(
         default="",
-        description="Optional workdir for <workdir>/sidecars/ JSON offload.",
+        description="Workdir for sidecars/.",
     )
 
 
 class FlagSummaryInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(default="", description="CASA field selection (empty = all).")
     spw: str = Field(default="", description="CASA SpW selection (empty = all).")
     include_per_scan: bool = Field(
@@ -248,7 +248,7 @@ class FlagSummaryInput(BaseModel):
 
 class AntennaFlagFractionInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     verbosity: str = Field(
         default="full",
         description="'full' (default) or 'compact'. Compact strips field() wrappers on per-antenna records.",
@@ -326,7 +326,7 @@ class ResidualStatsInput(BaseModel):
     )
     workdir: str = Field(
         default="",
-        description="Optional workdir for <workdir>/sidecars/ JSON offload.",
+        description="Workdir for sidecars/.",
     )
 
 
@@ -401,20 +401,20 @@ class VerifyModelInput(BaseModel):
 
 class BaselineLengthInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     spw_centre_freqs_hz: list[float] | None = Field(
         default=None,
         description="Optional SpW centre frequencies in Hz (default: read from MS).",
     )
     workdir: str = Field(
         default="",
-        description="Optional workdir for <workdir>/sidecars/ JSON offload.",
+        description="Workdir for sidecars/.",
     )
 
 
 class RadiometerEstimateInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         default="",
         description="CASA field selection (empty selects OBSERVE_TARGET fields, else all).",
@@ -441,7 +441,7 @@ class RadiometerEstimateInput(BaseModel):
 
 class AntennaAmpStatsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         default="",
         description="CASA field selection (empty = all fields; pass a bright calibrator for fastest, highest-contrast dead-antenna check).",
@@ -476,7 +476,7 @@ class AntennaAmpStatsInput(BaseModel):
 
 class VisAmpTimeStatsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         default="",
         description="CASA field selection (empty = all fields).",
@@ -726,7 +726,7 @@ async def ms_field_list(params: MSWorkdirInput) -> ToolResult:
     name="ms_scan_list",
     description=(
         "Time-ordered scan summary by field and intent; offloads raw per-scan records "
-        "above 32 scans to <workdir>/sidecars/."
+        "above 20 scans to <workdir>/sidecars/."
     ),
     annotations={
         "title": "Scan List",

@@ -77,10 +77,7 @@ class ImportASDMInput(BaseModel):
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write import_asdm.py to workdir and return. "
-            "If True, run importasdm in-process."
-        ),
+        description="False writes script; True runs in-process.",
     )
 
 
