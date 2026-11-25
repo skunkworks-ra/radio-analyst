@@ -22,7 +22,7 @@ from ms_create import (
     sdm_summary,
     stage_decision,
 )
-from ms_inspect.util.dispatch import CASA_LOG_NOTE, ToolResult, run_tool
+from ms_inspect.util.dispatch import CASA_LOG_NOTE, ToolResult, run_tool, strip_schema_titles
 from ms_inspect.util.logs import init_server_logging
 
 # ---------------------------------------------------------------------------
@@ -370,6 +370,9 @@ async def ms_import_asdm(params: ImportASDMInput) -> ToolResult:
         params.with_pointing_correction,
         params.execute,
     )
+
+
+strip_schema_titles(mcp)
 
 
 # ---------------------------------------------------------------------------

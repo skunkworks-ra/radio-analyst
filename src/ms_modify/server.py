@@ -15,7 +15,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ms_inspect.util.dispatch import CASA_LOG_NOTE, ToolResult, run_tool
+from ms_inspect.util.dispatch import CASA_LOG_NOTE, ToolResult, run_tool, strip_schema_titles
 from ms_inspect.util.logs import init_server_logging
 from ms_modify import (
     __version__,
@@ -2197,6 +2197,9 @@ async def ms_casa_tool(params: CasaToolInput) -> ToolResult:
         inline_max_elements=params.inline_max_elements,
         _lock_path=params.workdir,
     )
+
+
+strip_schema_titles(mcp)
 
 
 def main() -> None:

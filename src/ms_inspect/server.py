@@ -63,6 +63,7 @@ from ms_inspect.util.dispatch import (
     envelope_result,
     path_lock,
     run_tool,
+    strip_schema_titles,
 )
 from ms_inspect.util.formatting import (
     field as fmt_field,
@@ -2210,6 +2211,9 @@ async def ms_casa_tool_spec(params: CasaToolSpecInput) -> ToolResult:
     from ms_inspect.tools import casa_tool_spec as _cts
 
     return await _run_tool(_cts.run, tool=params.tool, method=params.method)
+
+
+strip_schema_titles(mcp)
 
 
 # ---------------------------------------------------------------------------

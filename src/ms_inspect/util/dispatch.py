@@ -81,6 +81,44 @@ class ToolEnvelope(BaseModel):
 #: tools) while preserving ``structuredContent`` and ``TextContent`` on calls.
 ToolResult = CallToolResult
 
+
+def _strip_schema_titles_node(node: Any) -> int:
+    """Recursively remove JSON Schema ``title`` metadata keys in place.
+
+    Preserves parameter names inside ``properties`` dicts so a parameter
+    literally named ``title`` is never deleted; only schema metadata ``title``
+    keys are removed.
+    """
+    removed = 0
+    if isinstance(node, dict):
+        if "title" in node:
+            del node["title"]
+            removed += 1
+        for key, val in node.items():
+            if key == "properties" and isinstance(val, dict):
+                for prop_schema in val.values():
+                    removed += _strip_schema_titles_node(prop_schema)
+            else:
+                removed += _strip_schema_titles_node(val)
+    elif isinstance(node, list):
+        for item in node:
+            removed += _strip_schema_titles_node(item)
+    return removed
+
+
+def strip_schema_titles(mcp_server: Any) -> int:
+    """Strip Pydantic-generated JSON Schema ``title`` metadata from all registered tools."""
+    removed = 0
+    tools = getattr(getattr(mcp_server, "_tool_manager", None), "_tools", None)
+    if not isinstance(tools, dict):
+        return 0
+    for tool in tools.values():
+        params = getattr(tool, "parameters", None)
+        if isinstance(params, dict):
+            removed += _strip_schema_titles_node(params)
+    return removed
+
+
 # ---------------------------------------------------------------------------
 # Per-resource locks
 # ---------------------------------------------------------------------------
