@@ -222,8 +222,12 @@ class SpwAmpSeverityInput(BaseModel):
     )
     max_per_chan_records: int = Field(
         default=128,
-        description="Max inline per-channel records across SpWs before offload (0 = unlimited).",
+        description="Max inline per-channel records when include_per_chan=True (0 = unlimited).",
         ge=0,
+    )
+    include_per_chan: bool = Field(
+        default=False,
+        description="True inlines per_chan up to max_per_chan_records; False offloads to sidecar.",
     )
     workdir: str = Field(
         default="",
@@ -1239,6 +1243,7 @@ async def ms_spw_amp_severity(params: SpwAmpSeverityInput) -> ToolResult:
         params.max_per_chan_records,
         workdir=params.workdir,
         spw=params.spw,
+        include_per_chan=params.include_per_chan,
     )
 
 
