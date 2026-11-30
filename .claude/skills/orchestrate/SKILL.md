@@ -95,23 +95,14 @@ ms_record_stage_decision(
     try=1,
     workdir="<workdir>",
     decision="next",
-    deciding_metric="ms_workflow_status.next_recommended_step = delay_bandpass_gain (commands/calibrate.md:48)",
+    deciding_metric="ms_workflow_status.next_recommended_step = delay_bandpass_gain (commands/calibrate.md step 1)",
     reason="Priorcals, BP0.b, and bandpass model verified.",
     debug_directive=None,
     png_reviewed=None,
 )
 ```
 
-Required arguments in every `ms_record_stage_decision` call:
-- `seq`: integer `1, 2, ...` across all stage attempts in this run
-- `stage`: `"import" | "inspect" | "precal" | "calibrate" | "polcal" | "postcal" | "image" | "selfcal" | "image_iquv"`
-- `try`: integer attempt counter (`1..5`) for this `stage`
-- `workdir`: exact `workdir` path string
-- `decision`: `"next" | "retry" | "stop_ask_user"`
-- `deciding_metric`: exact `"<tool>.<field> = <value> vs <threshold> (<source>)"` copied from tool output (never retyped from memory; list any `not_checked` checks in `reason` and for final `caveats`)
-- `reason`: 1 to 2 sentences stating which check decided it (and on a retry, what changes next)
-- `debug_directive`: `null`, or `{"call": "<tool>", "params": {...}}` when `debug: allowed` on a retry
-- `png_reviewed`: `null` on non-imaging stages; on `image`, `selfcal`, and `image_iquv`, 1 sentence stating what the PNG shows after you `Read` it (`"not_viewed"` if the image did not reach you)
+Field notes: `seq` starts at 1 across all stage attempts; `stage` uses `"image_iquv"` for stage 6; copy `deciding_metric` verbatim (`"<tool>.<field> = <value> vs <threshold> (<source>)"`) from tool output and list any `not_checked` items in `reason` and final `caveats`; `debug_directive` is `null` or `{"call", "params"}` on `debug: allowed` retries; `png_reviewed` is `null` on non-imaging stages or 1 sentence after `Read` (`"not_viewed"` if absent).
 
 ## Stages
 
@@ -157,11 +148,12 @@ surviving SPWs).
 
 ## Skill excerpts: static stage bundles
 
-A stage agent does not load the full `radio-interferometry` skill. Pre-built
-single-file bundles live under `{ri}/bundles/`, where `{ri}` is the sibling
-`radio-interferometry/` directory of this skill's base directory. Do **not**
-`Read` the bundle files yourself in the orchestrator -- pass the static path
-at the end of each stage prompt (`inspect` takes none):
+A stage agent does not load the full `radio-interferometry` skill. `{orch}` is
+this skill's base directory (containing this `SKILL.md`), and `{ri}` is its
+sibling `radio-interferometry/` directory. Pre-built single-file bundles live
+under `{ri}/bundles/`. Do **not** `Read` the bundle files yourself in the
+orchestrator -- pass the static path at the end of each stage prompt (`inspect`
+takes none):
 
 | Stage | Bundle path |
 |---|---|
@@ -191,16 +183,10 @@ Run the tool yourself with the arguments named; do not take the value from the
 handoff. `{cal}` is `{workdir}/calibrators.ms`; `{ms}` is the MS you were given.
 Where the skill says "Hard stop" or "stop", the row stops and asks the user.
 
-### 0. import (commands/import.md, 10-precal-workflow.md Step 0)
+### 0. import (only when starting from `sdm_path=<asdm_dir>`)
 
-Run only when starting from `sdm_path=<asdm_dir>`. Use the handoff's `ms_path`
-as `{ms}` and `online_flags` as `online_flags` for Stages 1--6.
-
-| Check | Tool, field | Pass | On fail |
-|---|---|---|---|
-| Handoff complete | handoff `status:`, `ms_path:`, `online_flags:`, `continuum_spws:`, `full_stokes:` | `status: completed`, `ms_path` and `online_flags` non-empty | retry |
-| MS valid on disk | `ms_workflow_status(<handoff ms_path>, workdir)` `ms_valid` | true | retry |
-| Spectral windows populated (and continuum-only if split requested) | `ms_spectral_window_list(<handoff ms_path>)` `n_spws`, per-SPW widths | `n_spws > 0` matching requested SPW scope | retry |
+Only when `sdm_path=` is given: `Read({orch}/checks-import.md)` before checking
+Stage 0, then use its handoff `ms_path` as `{ms}` and `online_flags` downstream.
 
 ### 1. inspect (commands/inspect.md, handoff block)
 
@@ -224,7 +210,8 @@ re-run on the same MS without undoing its flags, so a failed precal check stops.
 | Initial bandpass caltables present (10:319) | `ms_verify_caltables({cal}, init_gain_table={workdir}/init_gain.g, bp_table={workdir}/BP0.b)` `caltables_valid` | true | stop |
 | Bandpass model not the 1 Jy default (10:320) | `ms_verify_model({cal}, field=bp_field)` `per_field[].status` and `note`; with `pol_scope: on`, `field=<bp_field>,<angle_cal>` and `polcal_fields=<angle_cal>` | not default; the angle cal's cross-hands present | stop |
 | Pre-calibration complete (commands/calibrate.md step 1) | `ms_workflow_status({ms}, workdir)` `next_recommended_step` | `delay_bandpass_gain` | stop |
-| Polarisation scope (`stokes=IQUV` only; commands/precal.md step 6) | handoff `pol_scope:` and `angle_cal:` lines | `pol_scope: on` with an `angle_cal` | line missing: stop. `off`: stop and ask the user whether a Stokes I only reduction is acceptable, with the reason from the line. On yes, continue with `stokes=I`; record the user's answer in `reason` |
+
+When `stokes=IQUV`: `Read({orch}/checks-polcal-iquv.md)` and apply its Stage 2 `pol_scope:` check before proceeding.
 
 ### 3. calibrate (07-calibration-execution.md:647-664, decision gate; 11-imaging.md:55-69, coherence gate)
 
@@ -255,21 +242,9 @@ Note as `not_checked` for final `caveats`: 07:656 (lost antennas flagged on both
 MSs: no read-only tool measures it) and 07:657 (fluxscale flux vs
 `flux_estimate`: note the stage's reported value from the handoff).
 
-### 3b. polcal (09-polcal-execution.md, "Decision summary")
+### 3b. polcal (`stokes=IQUV` only)
 
-`stokes=IQUV` only. Rows cite the skill heading, not a line.
-
-| Check | Tool, field | Pass | On fail |
-|---|---|---|---|
-| Pol solves and the pol apply on the target recorded (commands/polcal.md steps 4-7) | `ms_workflow_status({ms}, workdir, stokes='IQUV')` `next_recommended_step` | `postcal_target_rfi` or `first_image` | retry |
-| Kcross cross-SPW coherence & jump (09 "Decision summary") | `ms_calsol_stats({workdir}/kcross.K)` signed per-SPW `delay_median_ns` and `delay_abs_max_ns` | Cross-SPW coherence `MAD_spw_ns * 1e-9 * spw_bw_hz << 0.1` cycles (equivalently `MAD_spw_ns * spw_bw_ghz << 0.1`; static cable offsets calibrate out cleanly on any array/band); no SPW with `\|delay_ns - median_delay_ns\| * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg`; equivalently `* spw_bw_ghz > 0.25`) AND `\|delay_ns - median_delay_ns\| > 5 * MAD_spw_ns` | single-SPW outlier: retry `polcal-stage` to flag that SPW in `kcross.K` via `ms_flag_caltable(mode='manual')` or exclude that SPW; array-wide incoherence: pass and put it in the caveats ("Flag in summary") |
-| D-term median amplitude (09 "Decision summary") | `ms_calsol_stats({workdir}/dterms.D)` `amp_median` | < 0.05 | 0.05 to 0.10: pass, and put it in the caveats. Over 0.10: stop and ask; 09 names no action there, so this stop is our rule: say so |
-| D-term outlier antennas (09 "Decision summary") | same, `outliers.amp_outliers_n_antennas` and `amp_outliers_by_antenna` | report it | none |
-| PA coverage of the leakage cal (09 "PA coverage for a `Df+QU` solve") | `ms_pol_cal_conditions({cal})` `leakage_calibrator.pa_spread_deg` | report it | none |
-| Xf solved | same `ms_workflow_status` call, `polcal_solves_completed` | report whether it holds `Xf` | none |
-
-Note as `not_checked` for `caveats`, with the reason that no tool measures them:
-the Xf PA residual and the `Df+QU` recovered Q/U (09 "Decision summary").
+Only when `stokes=IQUV`: `Read({orch}/checks-polcal-iquv.md)` and apply its Stage 3b check table and `not_checked` caveats.
 
 ### 3c. Pre-imaging continuum target CORRECTED_DATA RFI triage (before Stage 4)
 
@@ -365,95 +340,20 @@ Nyquist or shrinking `imsize` below `extent + 4.0 * pb_fwhm(min_freq)`).
 Note as `not_checked` unless the handoff gives the expected beam:
 `beam_major_arcsec` and `peak_jy` (11 Step 9).
 
-#### When noise is not met
+#### When noise is not met (MANDATORY diagnostic trigger)
 
-**No bailout or rationalization on unresolved noise or bowls.** Never accept a
-target image and proceed to `ms_report` while `residual_out_mask_rms_jy` (or
-`residual_rms_jy` if unmasked) `> 2x thermal_rms_jy`, flat-noise
-`negative_to_peak_ratio > 0.10`, or `Read(<prefix>.png)` shows severe stripes,
-rings, or negative bowls. "Products exist", "stage status completed",
-"deliverable just says produce mosaic", perceived time constraints, or
-speculating that `thermal_rms_jy` is "optimistic" / "only for point sources"
-are NEVER a pass. If you suspect `thermal_rms_jy` is unreachable, **Check A
-(calibrator noise image) is the mandatory empirical test -- never skip Check A
-to jump straight to B/C and bail out.** You MUST either resolve deconvolution
-first (Check 0), execute Checks A -> B -> C in strict order and follow through
-(postcal, re-image, or selfcal) until the gate passes, or emit
-`decision: "stop_ask_user"` with the diagnostic numbers explaining why it could
-not be resolved.
+If ANY of these 4 conditions holds on the target image:
+1. `residual_out_mask_rms_jy` (else `residual_rms_jy`) `> 2.0 * thermal_rms_jy`, OR
+2. flat-noise `negative_to_peak_ratio > 0.05` (severe if `> 0.10`), OR
+3. `residual_out_mask_peak_snr >= 5.0`, `residual_in_mask_peak_snr >= 3.5`, or `residual_in_to_out_rms_ratio >= 1.5`, OR
+4. `Read(<prefix>.png)` shows visible stripes, rings, or negative bowls:
 
-0. **Deconvolution convergence first (from `ms_image_stats` + `stage_log.jsonl`).**
-   Before running Checks A--C, check whether deconvolution itself stalled:
-   `residual_out_mask_peak_snr >= 5.0` (unmasked emission outside mask),
-   `residual_in_mask_peak_snr >= 3.5` or `residual_in_to_out_rms_ratio >= 1.5`
-   (uncleaned flux inside mask), flat-noise `negative_to_peak_ratio > 0.05`,
-   `converged` false in `stage_log.jsonl`, or `deconvolver` still `hogbom`. If
-   any of these hold, retry `radio-analyst:image-stage` first with the concrete
-   imaging fix (continue mask growth with `atrous_do=True` / `thresh_pix=4.0,
-   thresh_isl=2.5`, run Phase C deep clean at `nsigma=1.5` inside the fixed
-   mask, or switch to `multiscale` / `asp` last).
-
-Once deconvolution is converged, rule out calibration and data errors in this
-strict order, running A, B, and C in order even when slow; a later step NEVER
-stands in for an earlier one:
-
-A. **Noise on the calibrator.** A point-source calibrator images to the noise
-   when the calibration is good, so it is the representative noise test. Invoke
-   the `radio-analyst:image-stage` subagent via the Agent/task tool (never call
-   `ms_tclean` yourself -- the orchestrator does not execute scripts) with
-   arguments `<ms_path> workdir=<workdir>`, `field: <phase cal>`, `stokes: I`,
-   `passes: 1`, `imagename: <phase cal>_noise` (its own name, so the target
-   images are not overwritten), plus its `SKILL EXCERPT FILE:` line
-   (`{ri}/bundles/image.md`). Compare its `residual_rms_jy` against
-   `ms_radiometer_estimate({ms}, field=<phase cal>, stokes='I',
-   weighting='briggs', robust=0.5)` `thermal_rms_jy` (11 Step 9): within 2x
-   rules the calibration out. Over 2x: the calibration is suspect; stop and ask.
-B. **Target amplitude against frequency.** `ms_spw_amp_severity({ms},
-   datacolumn='CORRECTED_DATA', field=<targets>)`. Its per-channel
-   `robust_sigma` is the 13 Step 3 measure (13:101-106, :143-148). The floor is
-   the median `robust_sigma` of the SpWs with the lowest `severity`. Note, per
-   SpW, the channels and half-SpWs over 13 Step 3's cut values; those values
-   are starting values (13:109-112), not a rule, so note the
-   numbers and say so; note any residual RFI on that reading, then run C.
-C. **Target amplitude against time.** `ms_vis_amp_time_stats({ms},
-   field=<targets>, datacolumn='CORRECTED_DATA', top_k=5)`. Read `median_amp`,
-   `median_npts`, and the `top_outliers` entries (`utc`, `amp_mean`,
-   `ratio_to_median`, and `npts` against `median_npts` -- a mostly flagged
-   integration's mean rests on few points). If B found residual RFI or
-   integrations stand apart here, go to D.
-D. **Flag, then check again.** If Stage 3c did not already run `postcal-stage`,
-   run stage 4b (postcal: rflag only on the target's CORRECTED data, no clip)
-   with `field: <target fields>`. Then run B and C again and note both. Then
-   re-run the image stage with `imagename: <target>_rflag`, so the earlier images
-   stay for comparison. Postcal flags once per reduction (one successful run
-   across 3c + 4b combined; a retry after a non-zero `.rc` counts against the
-   cap of 5 like any stage); if 3c already ran or if B or C still finds outliers
-   after postcal, stop and ask. From here on, "the image" in the steps below is
-   the `_rflag` set. No skill rule gives a cutoff: say so in `reason`.
-
-With A to C clear, the calibration and the data are ruled out, and the
-remaining gap is the imaging. Work down this order, one step per attempt:
-
-1. **Cleaning and masking.** Read `converged` and `stopcode` for the image from
-   `{workdir}/stage_log.jsonl` (the `tclean` line), and its `deconvolver` and
-   masking parameters from `{workdir}/tclean_<prefix>.py`. If a negative bowl is
-   present (`negative_to_peak_ratio > 0.05` or visible bowl in `<prefix>.png`),
-   or if cleaning did not converge, or the deconvolver was hogbom: retry
-   `radio-analyst:image-stage` with a concrete change (tighter masking/`nsigma`/
-   `threshold` to eliminate the bowl, `deconvolver: multiscale`, or
-   `deconvolver: asp` last: 11 Step 2; asp is expensive, say so in `reason`).
-2. **Verify the image visually.** Confirm `Read(<prefix>.png)` from the primary
-   check table (re-Read after any retry) and pass what you see in
-   `ms_record_stage_decision(..., png_reviewed=...)`: is the source structure
-   clean, or are there stripes, rings or negative bowls around it? Never run
-   selfcal against a bowled model.
-3. **Selfcal, if the model is good.** Apply 12 Step 0 (12:36-62): `dynamic_range`
-   from `ms_image_stats` (< 30: selfcal unlikely to help, stop and ask; 30 and
-   up: proceed), and `ms_residual_stats` on each target pointing (any SpW with
-   `p95_amp / median_amp` > 10: RFI-dominated, stop and ask). If the PNG shows a
-   clean, bowl-free model and both pass, run stage 5 (selfcal) with `imagename=`
-   the prefix of the last target-field image (it wrote MODEL_DATA, which selfcal
-   solves against; never the calibrator noise image).
+**MANDATORY:** `Read({orch}/noise-ladder.md)` immediately before deciding. Never
+rationalize away `thermal_rms_jy` or call `ms_report` while any condition above
+holds; execute Check 0 (deconvolution convergence) -> Check A (calibrator noise
+image via `image-stage` with `passes: 1`) -> B -> C -> D -> Cleaning/PNG/Selfcal
+in strict order (which also governs when Stage 5 `selfcal` runs), or emit
+`decision: "stop_ask_user"` with the diagnostic numbers.
 
 ### 4b. postcal (bounded `<= 2` `rflag` rounds on continuum SPWs + per-SPW triage, no clip)
 
@@ -470,31 +370,13 @@ remaining gap is the imaging. Work down this order, one step per attempt:
 | Selfcal image measures | `ms_image_stats(<prefix>_sc1.image.pbcor, psf_path, pb_level)` | status ok | retry |
 | `dynamic_range` change vs the image before (12:217-224) | `ms_image_stats`, both images | report it | < 10%: did not help, end; 10% or more: end and recommend more rounds to the user (12:235-246, one pass only); decreased: diverged, end and point at the `pcal1.g` solutions |
 
-With `stokes=IQUV`, one more row: selfcal's applycal rebuilds CORRECTED on the
-target, so it must carry the polarisation tables again.
-
-| Check | Tool, field | Pass | On fail |
-|---|---|---|---|
-| Pol tables in selfcal's apply (12 Step 2) | the last `applycal` line for `{ms}` in `{workdir}/stage_log.jsonl` (Read it), `measurement.pol_types` | holds `Kcross` and `Df` | retry, with the `pol_tables:` line |
+With `stokes=IQUV`, also apply Stage 5's `pol_tables` check in `{orch}/checks-polcal-iquv.md`.
 
 Read `<prefix>_sc1.png` and record `png_reviewed` as in section 4.
 
-### 6. image, IQUV cube (11-imaging.md, "Polarization frequency cubes")
+### 6. image, IQUV cube (`stokes=IQUV` only)
 
-`stokes=IQUV` only, after every Stokes I stage. The cube is one hogbom pass with
-`savemodel='none'`, so the Stokes I model in MODEL_DATA stays as it was. Pass
-`spw: <surviving_spws>` (noting gap-aware / per-SPW channelization on
-non-contiguous surviving SPWs) and enforce `phasecenter = bbox_center_j2000` on
-multi-pointing mosaics; orchestrator retry cap is `<= 3`.
-
-| Check | Tool, field | Pass | On fail |
-|---|---|---|---|
-| Cube measures | `ms_image_stats(<prefix>_iquv.image.pbcor, psf_path, pb_level)` | status ok, `planes` present | retry |
-| Cube geometry & Nyquist (11 Step 3, 4 & 9) | same: `edge_pb_max`, `pixels_per_beam_minor`, `fov >= extent + 4.0 * pb_fwhm(nu_cube_min, D_min)` (tapered `1.15 * lambda / D_min`) | `edge_pb_max < 0.02` + `fov` padded `2.0 * pb_fwhm(nu_cube_min, D_min)` per side, `pixels_per_beam_minor >= 2.5` (prefer `>= 3.0`) | retry with `phasecenter = bbox_center_j2000`, `cell` at cube's imaged `nu_cube_max` (divisor `4`), `imsize` at cube's imaged `nu_cube_min` (`4.0 * pb_fwhm`, growing `imsize` by `+1.0 * pb_fwhm` per side if `edge_pb_max >= 0.02` persists) |
-| Stokes V near the noise (11 "Quality gates (per-plane)") | same, `planes`: V `peak_jy` / `rms_jy` per plane | report it | V over 5 times its rms in every plane: stop and ask. 11 gives no number, so 5 is our rule: say so |
-| Q and U present (same table) | same, Q and U `peak_jy` per plane | report it | none |
-
-Read `<prefix>_iquv.png` and record `png_reviewed` as in section 4.
+Only when `stokes=IQUV`: `Read({orch}/checks-polcal-iquv.md)` and apply its Stage 6 cube check table and PNG review.
 
 ## Retries and debug mode
 
