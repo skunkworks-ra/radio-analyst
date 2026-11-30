@@ -1,7 +1,6 @@
 ---
-description: "Postcal stage of an orchestrated reduction. Runs the postcal command on one MS and returns its handoff block."
+description: "Postcal stage of an orchestrated reduction. Runs rflag only on the target's CORRECTED data and returns a STAGE HANDOFF block."
 mode: subagent
-model: tejas/MiniMax-M2.7
 tools:
   edit: false
   write: false

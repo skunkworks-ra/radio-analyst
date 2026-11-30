@@ -79,6 +79,9 @@ refresh-casadocs = { cmd = "python -m casa_tasks.refresh_casadocs" }
 # Regenerate .claude/skills/radio-interferometry/bundles/*.md from skill markdown.
 gen-stage-bundles = { cmd = "python -m ms_inspect.util.stage_bundles" }
 
+# Regenerate agents/*.md and .opencode/{agents,commands}/*.md from commands & orchestrate skill.
+gen-harness-files = { cmd = "python -m ms_inspect.util.harness_files" }
+
 # Integration tests — requires a real MS.
 # Usage: RADIO_MCP_TEST_MS=/path/to/your.ms pixi run test-int
 test-int    = { cmd = "pytest tests/integration/ -v" }

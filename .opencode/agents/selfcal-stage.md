@@ -1,7 +1,6 @@
 ---
-description: "Selfcal stage of an orchestrated reduction. Runs the selfcal command on one MS and returns its handoff block."
+description: "Selfcal stage of an orchestrated reduction. Runs the selfcal command (one phase-only pass) on one MS and returns a STAGE HANDOFF block."
 mode: subagent
-model: tejas/MiniMax-M2.7
 tools:
   edit: false
   write: false

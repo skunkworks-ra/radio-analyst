@@ -547,3 +547,10 @@ def test_opencode_hooks_plugin_matches_claude_hooks_json():
         assert f"scripts/plugin/{script_name}" in txt, script_name
     assert 'event?.type !== "session.idle"' in txt
     assert "info.parentID" in txt
+
+
+def test_harness_files_synced():
+    from ms_inspect.util.harness_files import check_harness_files
+
+    problems = check_harness_files(REPO_ROOT)
+    assert not problems, "\n".join(problems)
