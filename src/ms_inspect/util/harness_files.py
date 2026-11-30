@@ -115,6 +115,11 @@ STAGE_SPECS: dict[str, StageAgentSpec] = {
             "Postcal stage of an orchestrated reduction. Runs rflag only on the "
             "target's CORRECTED data and returns a STAGE HANDOFF block."
         ),
+        extra_handoff_lines=(
+            "surviving_spws: <valid CASA SPW syntax for surviving continuum SPWs: "
+            'comma-separated SPW IDs, e.g. 0~15, or "" when all SPWs are clean; '
+            "never auto-drop spectral-line/maser SPWs and NEVER write the word all>",
+        ),
     ),
 }
 
