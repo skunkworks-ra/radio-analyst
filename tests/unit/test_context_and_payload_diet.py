@@ -78,7 +78,7 @@ def test_orchestrator_mcp_schema_diet_under_quarter_of_full_surface():
 
     orch_bytes = sum(len(by_key[k].encode("utf-8")) for k in granted_keys)
     assert orch_bytes < 25_000
-    assert total_bytes > 90_000
+    assert total_bytes > 75_000
     assert orch_bytes / total_bytes < 0.25
 
 

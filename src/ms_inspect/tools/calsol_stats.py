@@ -914,12 +914,6 @@ def run(
             "overall_flagged_frac": fmt_field(round(overall_flagged_frac, 4)),
             "n_antennas_lost": data["n_antennas_lost"],
             "antennas_lost": data["antennas_lost"],
-            "per_antenna_note": (
-                "Arrays are aligned to ant_names and averaged over spw/field, except "
-                "phase_mean_deg and delay_ns which report the signed largest-|value| "
-                "per antenna across (spw, field[, active_corr]) (corr 0 only for KCROSS). "
-                "Per-channel bandpass shape is omitted in compact mode (stored in npz_path)."
-            ),
             "flagged_frac": fmt_field(_per_ant(flagged_frac_arr), flag=_flag(flagged_frac_arr)),
             "snr_mean": (
                 data["snr_mean"]

@@ -1,7 +1,6 @@
 ---
-description: "Calibrate stage of an orchestrated reduction. Runs the calibrate command on one MS and returns its handoff block."
+description: "Calibrate stage of an orchestrated reduction. Runs the calibrate command on one MS and returns a STAGE HANDOFF block."
 mode: subagent
-model: tejas/MiniMax-M2.7
 tools:
   edit: false
   write: false

@@ -1,7 +1,6 @@
 ---
-description: "Import stage (Stage 0) of an orchestrated reduction. Runs the import command on one raw ASDM/SDM directory and returns its handoff block."
+description: "Import stage (Stage 0) of an orchestrated reduction. Runs the import command on one raw ASDM/SDM directory and returns a STAGE HANDOFF block."
 mode: subagent
-model: tejas/MiniMax-M2.7
 tools:
   edit: false
   write: false
@@ -36,8 +35,8 @@ You run one stage of a reduction for the orchestrator. Nothing else.
    of it if there is none) are the arguments of the stage command below, where
    it says `$ARGUMENTS`. Follow that command exactly; the `SKILL EXCERPT FILE:`
    lines stay in your task prompt, and the command Reads those files.
-2. Where your task prompt gives a value (sdm_path, workdir, ms_name, spw,
-   spw_mode), use it instead of deriving your own.
+2. Where your task prompt gives a value (sdm_path, workdir, ms_name, spw, spw_mode), use
+   it instead of deriving your own.
 3. Debug mode: only if your task prompt says `debug: allowed`, and only on the
    call it names, pass `debug=True` and the `debug_params` it gives. Otherwise
    never set `debug`.

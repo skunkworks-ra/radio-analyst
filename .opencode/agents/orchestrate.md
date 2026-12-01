@@ -1,5 +1,5 @@
 ---
-description: "Orchestrate a continuum reduction of one CASA Measurement Set (Stokes I by default, or IQUV on request) with stage subagents, checking each stage with read-only inspection tools."
+description: "Orchestrate a continuum reduction of one CASA Measurement Set (Stokes I by default, or IQUV on request) with stage subagents, checking each stage with read-only inspection tools before the next starts."
 mode: primary
 tools:
   edit: false
@@ -82,4 +82,5 @@ When invoked via `/radio-analyst-orchestrate`, the full `orchestrate` skill
 instructions are already in your prompt -- follow them directly and do not
 re-read `.claude/skills/orchestrate/SKILL.md`. If invoked directly without that
 command prompt, `read` `.claude/skills/orchestrate/SKILL.md` once before
-starting (`{ri}` is `.claude/skills/radio-interferometry`).
+starting (`{ri}` is `.claude/skills/radio-interferometry`; `{orch}` is
+`.claude/skills/orchestrate`).

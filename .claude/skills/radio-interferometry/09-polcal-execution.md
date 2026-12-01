@@ -443,7 +443,7 @@ These are written alongside `delay.K`, `bandpass.B`, `gain.G` in `{WORKDIR}`.
 | `{LEAKAGE_CAL_FIELD}` | `ms_pol_cal_conditions` → `leakage_calibrator.source`, or a field you chose from `leakage_cal_candidates` (often the same as the angle cal) |
 | `{REFANT}` | `ms_refant` — same reference antenna used throughout |
 | `{PRIORCALS}` | from `ms_verify_priorcals.priorcals_list` |
-| `{ALL_FIELDS}` | `ms_field_list` → all field IDs, comma-separated |
+| `{ALL_FIELDS}` | `ms_field_list` → all field names, comma-separated |
 
 ---
 

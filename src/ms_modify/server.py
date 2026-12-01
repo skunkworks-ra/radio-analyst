@@ -15,7 +15,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ms_inspect.util.dispatch import CASA_LOG_NOTE, ToolResult, run_tool
+from ms_inspect.util.dispatch import CASA_LOG_NOTE, ToolResult, run_tool, strip_schema_titles
 from ms_inspect.util.logs import init_server_logging
 from ms_modify import (
     __version__,
@@ -69,40 +69,26 @@ mcp = FastMCP(
 # debug / debug_params: declared last in every write tool that calls a CASA task
 # (ms_modify/debug_mode.py), so a model reads the tool's own parameters first.
 def _debug_field():
-    return Field(default=False, description="Enable debug_params overrides.")
+    return Field(default=False, description="Enable debug_params.")
 
 
 def _debug_params_field():
     return Field(
         default_factory=dict,
-        description="CASA {task: {param: val}} overrides (requires debug=True).",
+        description="{task: {param: val}} overrides (debug=True).",
     )
 
 
 class SetIntentsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(
-        ...,
-        description=(
-            "Absolute path to the CASA Measurement Set directory. "
-            "Example: '/data/obs/2017_VLA_Lband.ms'"
-        ),
-        min_length=1,
-    )
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), compute the intent mapping and return a preview. "
-            "If workdir is provided, also write workdir/set_intents.py. "
-            "If True, write the STATE subtable and update MAIN STATE_ID."
-        ),
+        description="False previews (writes set_intents.py if workdir set); True writes STATE/STATE_ID.",
     )
     workdir: str = Field(
         default="",
-        description=(
-            "Directory for the generated set_intents.py script. "
-            "Only used when execute=False. Empty = skip script generation."
-        ),
+        description="Output workdir for set_intents.py when execute=False (empty skips).",
     )
     dry_run: bool | None = Field(
         default=None,
@@ -177,19 +163,11 @@ class InitialBandpassInput(BaseModel):
     )
     target_fields: str = Field(
         default="",
-        description=(
-            "Optional CASA field selection for the science-target / transfer fields, "
-            "used only for the SpW-coverage guardrail. Empty infers them from intents; "
-            "the tool raises if it cannot infer them."
-        ),
+        description="Target fields for SpW-coverage check (empty infers from intents).",
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write the calibration script to workdir and return "
-            "immediately. The user runs the script externally. "
-            "If True, execute the script in-process (may take several minutes)."
-        ),
+        description="False writes script; True runs in-process.",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -218,11 +196,7 @@ class ApplyRflagInput(BaseModel):
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write apply_rflag.py to workdir and return immediately. "
-            "If True, run rflag in-process (may take several minutes). "
-            "A flag backup named 'before_rflag' is always saved before applying."
-        ),
+        description="False writes script; True runs in-process (always saves 'before_rflag' backup).",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -520,7 +494,7 @@ class SetjyInput(BaseModel):
 
 class SetjyPolcalInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ...,
         description=(
@@ -605,14 +579,14 @@ class SetjyPolcalInput(BaseModel):
 
 class PolcalInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ...,
         description="CASA field selection for calibrator.",
         min_length=1,
     )
     caltable: str = Field(..., description="Output caltable path.", min_length=1)
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     poltype: str = Field(
         ...,
         description="'Df' (D-terms), 'Df+QU' (D-terms + source pol), or 'Xf' (position angle).",
@@ -643,15 +617,11 @@ class PolcalInput(BaseModel):
     )
     target_fields: str = Field(
         default="",
-        description=(
-            "Optional CASA field selection for the science-target / transfer fields, "
-            "used only for the SpW-coverage guardrail. Empty infers them from intents; "
-            "the tool raises if it cannot infer them."
-        ),
+        description="Target fields for SpW-coverage check (empty infers from intents).",
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -777,10 +747,8 @@ class FlagCaltableInput(BaseModel):
 
 class FlagDataInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
-    workdir: str = Field(
-        ..., description="Existing directory for the generated script.", min_length=1
-    )
+    ms_path: str = Field(..., description="MS path.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     reason: str = Field(
         ...,
         description=(
@@ -800,10 +768,7 @@ class FlagDataInput(BaseModel):
     observation: str = Field(default="", description="flagdata observation selection.")
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write flag_data.py and return. If True, run "
-            "summary→manual→summary in-process and report the selection's flagged counts."
-        ),
+        description="False writes flag_data.py; True runs summary->manual->summary in-process.",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -1274,7 +1239,7 @@ async def ms_flag_data(params: FlagDataInput) -> ToolResult:
 
 class GaincalInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ...,
         description="CASA field selection (e.g. '3C147' or '3C147,J0555+3948').",
@@ -1282,7 +1247,7 @@ class GaincalInput(BaseModel):
     )
     spw: str = Field(default="", description="CASA SpW/channel selection (e.g. '0:5~58').")
     caltable: str = Field(..., description="Output caltable path.", min_length=1)
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     gaintype: str = Field(
         default="G",
         description="'G' for complex gains, 'K' for delays, 'KCROSS' for cross-hand delay.",
@@ -1320,7 +1285,7 @@ class GaincalInput(BaseModel):
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -1328,13 +1293,13 @@ class GaincalInput(BaseModel):
 
 class BandpassInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ..., description="CASA field selection for the bandpass calibrator.", min_length=1
     )
     spw: str = Field(default="", description="CASA SpW selection (empty = all).")
     caltable: str = Field(..., description="Output caltable path.", min_length=1)
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     solint: str = Field(default="inf", description="Solution interval (default 'inf').")
     combine: str = Field(default="scan", description="Data axes to combine (default 'scan').")
     refant: str = Field(default="", description="Reference antenna name.")
@@ -1355,15 +1320,11 @@ class BandpassInput(BaseModel):
     parang: bool = Field(default=True, description="Apply parallactic angle correction.")
     target_fields: str = Field(
         default="",
-        description=(
-            "Optional CASA field selection for the science-target / transfer fields, "
-            "used only for the SpW-coverage guardrail. Empty infers them from intents; "
-            "the tool raises if it cannot infer them."
-        ),
+        description="Target fields for SpW-coverage check (empty infers from intents).",
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -1371,7 +1332,7 @@ class BandpassInput(BaseModel):
 
 class FluxscaleInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     caltable: str = Field(
         ...,
         description="Input gain table containing solutions for all calibrators.",
@@ -1388,7 +1349,7 @@ class FluxscaleInput(BaseModel):
         description="List of field names whose flux densities are to be derived.",
         min_length=1,
     )
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     incremental: bool = Field(
         default=False,
         description=(
@@ -1398,7 +1359,7 @@ class FluxscaleInput(BaseModel):
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -1406,12 +1367,12 @@ class FluxscaleInput(BaseModel):
 
 class ApplycalInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ..., description="CASA field selection to apply calibration to.", min_length=1
     )
     gaintable: list[str] = Field(..., description="Ordered list of caltable paths to apply.")
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     gainfield: list[str] = Field(
         default_factory=list,
         description="Per-table field selection (default: all solutions in each table).",
@@ -1439,7 +1400,7 @@ class ApplycalInput(BaseModel):
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -2197,6 +2158,9 @@ async def ms_casa_tool(params: CasaToolInput) -> ToolResult:
         inline_max_elements=params.inline_max_elements,
         _lock_path=params.workdir,
     )
+
+
+strip_schema_titles(mcp)
 
 
 def main() -> None:

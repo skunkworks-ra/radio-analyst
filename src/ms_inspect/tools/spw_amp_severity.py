@@ -208,6 +208,8 @@ def _bound_per_chan_payload(
     max_per_chan_records: int,
     sidecar_path: str | None,
     warnings: list[str],
+    *,
+    force_offload: bool = False,
 ) -> dict:
     """
     Drop the per-channel drill-down from the wire payload if it is too large.
@@ -241,7 +243,7 @@ def _bound_per_chan_payload(
     data["n_per_chan_records"] = total
     data["max_per_chan_records"] = max_per_chan_records
 
-    if max_per_chan_records <= 0 or total <= max_per_chan_records:
+    if max_per_chan_records <= 0 or (not force_offload and total <= max_per_chan_records):
         data["per_chan_truncated"] = fmt_field(False)
         return data
 
@@ -289,12 +291,16 @@ def _bound_per_chan_payload(
             elevated.sort(key=lambda r: float(r["median"] or 0.0), reverse=True)
             entry["top_elevated_chans"] = elevated[:5]
 
+    trunc_reason = (
+        f"{total} per-channel records offloaded (include_per_chan=False)"
+        if force_offload and total <= max_per_chan_records
+        else (f"{total} per-channel records exceeded max_per_chan_records={max_per_chan_records}")
+    )
     data["per_chan_truncated"] = fmt_field(
         True,
         "PARTIAL",
         note=(
-            f"{total} per-channel records exceeded max_per_chan_records="
-            f"{max_per_chan_records}; per_chan dropped from all "
+            f"{trunc_reason}; per_chan dropped from all "
             f"{len(per_spw)} SpW entries. Per-SpW aggregates are complete."
         ),
     )
@@ -340,6 +346,7 @@ def run(
     max_per_chan_records: int = _DEFAULT_MAX_PER_CHAN_RECORDS,
     workdir: str | None = None,
     spw: str = "",
+    include_per_chan: bool = False,
 ) -> dict:
     """
     Per-channel robust amplitude stats of a data column, aggregated per SpW.
@@ -905,18 +912,6 @@ def run(
             ),
         ),
         "spw_noise_density_max_spw_id": max_nd_spw,
-        "note": (
-            "Parallel hands only, pooled (correlations_used per SpW). "
-            "band_floor = median of per-channel medians (robust SpW floor). "
-            "clean_floor_anchor = median of the lowest-quartile band_floors (thermal "
-            "floor from the quietest SpWs). severity = band_floor / clean_floor_anchor. "
-            "chan_diff_* measures adjacent-channel complex differences |V(ch) - V(ch-1)| / sqrt(2), "
-            "which cancels smooth continuum sky emission on all baselines (including extended "
-            "sources): clean thermal noise has chan_diff_std_over_mad ~ 1.0, chan_diff_gt10sigma_frac ~ 0, "
-            "and bandwidth-normalized chan_diff_noise_density = chan_diff_rms * sqrt(chan_width_hz) "
-            "(Jy * Hz^{1/2}) comparable across mixed-channel-width SpWs (spw_noise_density_ratio ~ 1.0); "
-            "unflagged RFI elevates these sharply."
-        ),
         "n_spw": len(per_spw),
         "per_spw": per_spw,
     }
@@ -926,6 +921,7 @@ def run(
         max_per_chan_records=max_per_chan_records,
         sidecar_path=resolve_sidecar_path(f"{Path(p).name}.spw_amp_severity.json", workdir),
         warnings=warnings,
+        force_offload=(not include_per_chan and max_per_chan_records != 0),
     )
 
     # Record a lightweight check marker in stage_log.jsonl when inspecting

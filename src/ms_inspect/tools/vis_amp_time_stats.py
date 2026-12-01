@@ -39,7 +39,7 @@ _ROW_CHUNK = 50_000
 def summarize_integration_amplitudes(
     records: list[dict],
     *,
-    top_k: int = 10,
+    top_k: int = 5,
 ) -> dict:
     """
     Pure summary over per-integration records:
@@ -145,7 +145,7 @@ def run(
     field: str = "",
     spw: str = "",
     datacolumn: str = "CORRECTED_DATA",
-    top_k: int = 10,
+    top_k: int = 5,
 ) -> dict:
     """
     Per-integration parallel-hand visibility amplitude statistics vs time.
