@@ -61,6 +61,11 @@ if [[ -z "$RA_DATA" ]]; then
         echo "[$SERVER] Installing CASA $RA_CASA_VERSION..." >&2
         ra_casa_install pixi run --manifest-path "$MANIFEST" python
     fi
+    if ! ra_bdsf_check pixi run --manifest-path "$MANIFEST" python 2>/dev/null; then
+        echo "[$SERVER] Installing bdsf $RA_BDSF_VERSION..." >&2
+        ra_bdsf_install pixi run --manifest-path "$MANIFEST" python ||
+            echo "[$SERVER] WARNING: bdsf install failed; ms_make_mask is unavailable" >&2
+    fi
     exec pixi run --manifest-path "$MANIFEST" "$TASK"
 fi
 

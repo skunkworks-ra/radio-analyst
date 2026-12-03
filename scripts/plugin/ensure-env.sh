@@ -125,6 +125,15 @@ run_build() {
             { echo "ERROR: CASA $RA_CASA_VERSION still not installed; build failed" >&2; exit 1; }
     fi
 
+    # bdsf is locked for linux-64 only; elsewhere install it with pip at
+    # RA_BDSF_VERSION. Only ms_make_mask needs it, and that tool reports a
+    # missing bdsf itself, so a failure here warns and the build still succeeds.
+    if ! ra_bdsf_check "$prefix/bin/python" 2>/dev/null; then
+        echo "bdsf $RA_BDSF_VERSION not installed; trying pip install"
+        ra_bdsf_install "$prefix/bin/python" ||
+            echo "WARNING: pip install of bdsf $RA_BDSF_VERSION failed; ms_make_mask is unavailable"
+    fi
+
     # Write each file whole, and the stamp last: the stamp marks the
     # environment ready.
     printf '%s\n' "$prefix" >"$RA_PREFIX_FILE.tmp"

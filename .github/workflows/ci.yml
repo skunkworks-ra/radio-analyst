@@ -69,6 +69,13 @@ jobs:
         if: runner.os == 'macOS'
         run: pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14"
 
+      # pixi.lock has bdsf for linux-64 only; macOS pip-installs the wheel, as
+      # the plugin's environment build does. The pin must equal RA_BDSF_VERSION
+      # in scripts/plugin/env-lib.sh (tests/unit/test_plugin_env_scripts.py).
+      - name: Install bdsf (macOS, as the plugin does)
+        if: runner.os == 'macOS'
+        run: pixi run pip install "bdsf==1.14.1" --only-binary=:all:
+
       - name: Import casatools
         # A failure here is a user-facing break, not a test problem: the
         # plugin ships this exact environment. mkdir in the same block as
@@ -76,6 +83,7 @@ jobs:
         run: |
           mkdir -p ~/.casa/data
           pixi run python -c "import casatools, casatasks; print('casatools', casatools.version_string())"
+          pixi run python -c "import bdsf; from importlib.metadata import version; print('bdsf', version('bdsf'))"
 
       - name: Run unit tests
         # mkdir must be in the same run block as pixi run: separate steps put

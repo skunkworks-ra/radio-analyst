@@ -240,7 +240,7 @@ Clone the repo and build the environment:
 ```bash
 git clone https://github.com/skunkworks-ra/radio-analyst.git
 cd radio-analyst
-pixi install && pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14"
+pixi install && pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf
 ```
 
 **Claude Desktop** launches each server itself and talks to it over stdio.
@@ -285,7 +285,7 @@ environment as above, then start opencode from the repo directory:
 
 ```bash
 cd radio-analyst
-pixi install && pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14"   # once, before the first start
+pixi install && pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf   # once, before the first start
 opencode
 ```
 
@@ -322,7 +322,7 @@ of the plugin install.
 git clone https://github.com/skunkworks-ra/radio-analyst.git
 cd radio-analyst
 pixi install
-pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14"   # first time only
+pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf   # first time only
 pixi run install-mcp   # removes a plugin install first, if any
 ```
 

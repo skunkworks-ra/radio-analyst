@@ -327,7 +327,9 @@ def _execute_make_mask(
         import bdsf
     except ImportError:
         raise ComputationError(
-            "PyBDSF (`bdsf`) is not installed in this environment.",
+            "PyBDSF (`bdsf`) is not installed in this environment. Install it with "
+            "`python -m pip install bdsf==1.14.1 --only-binary=:all:` using this "
+            "environment's python.",
             ms_path=image_str,
         ) from None
     try:
