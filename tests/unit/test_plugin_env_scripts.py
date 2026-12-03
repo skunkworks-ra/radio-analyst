@@ -344,6 +344,114 @@ def test_build_checks_and_installs_the_pinned_casa_version(tmp_path, plugin_env)
     assert f"-m pip install casatools=={pin} casatasks=={pin} --quiet" in calls
 
 
+def _bdsf_pin() -> str:
+    m = re.search(r"^RA_BDSF_VERSION=(\S+)$", (SCRIPTS / "env-lib.sh").read_text(), re.M)
+    assert m, "RA_BDSF_VERSION not found in env-lib.sh"
+    return m.group(1)
+
+
+def test_bdsf_pin_matches_lock_and_every_pip_pin():
+    pin = _bdsf_pin()
+    lock = (REPO_ROOT / "pixi.lock").read_text()
+    locked = set(re.findall(r"/bdsf-([0-9.]+)-[^/\s]*manylinux[^/\s]*\.whl", lock))
+    assert locked == {pin}, f"pixi.lock linux-64 bdsf {locked} != RA_BDSF_VERSION {pin}"
+    assert "/bdsf-" not in "".join(re.findall(r"\S+\.tar\.gz", lock)), "pixi.lock has a bdsf sdist"
+    for rel in (
+        ".github/workflows/ci.yml",
+        "README.md",
+        "pyproject.toml",
+        "src/ms_modify/make_mask.py",
+    ):
+        pins = set(re.findall(r"bdsf==([0-9][0-9.]*[0-9])", (REPO_ROOT / rel).read_text()))
+        assert pins == {pin}, f"{rel} pins bdsf {pins}, RA_BDSF_VERSION is {pin}"
+
+
+def _bare_python(tmp_path: Path) -> Path:
+    """A real interpreter whose environment has no third-party packages."""
+    import sys
+
+    venv = tmp_path / "bare-env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    return venv
+
+
+@pytest.mark.parametrize(
+    ("version", "module", "rc"),
+    [("PIN", True, 0), ("1.13.0", True, 1), ("PIN", False, 1), (None, False, 1)],
+)
+def test_ra_bdsf_check_imports_and_compares_the_version(tmp_path, plugin_env, version, module, rc):
+    venv = _bare_python(tmp_path)
+    site = tmp_path / "site-bdsf"
+    site.mkdir()
+    if version is not None:
+        version = version.replace("PIN", _bdsf_pin())
+        dist = site / f"bdsf-{version}.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: bdsf\nVersion: {version}\n")
+    if module:
+        (site / "bdsf").mkdir()
+        (site / "bdsf" / "__init__.py").write_text("")
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    assert _lib(f'ra_bdsf_check "{venv}/bin/python"', env).returncode == rc
+
+
+def test_build_without_bdsf_warns_and_still_succeeds(tmp_path, plugin_env):
+    # CASA is present; the bdsf check and the bdsf pip install both fail.
+    fake = _fake_build_tools(tmp_path, casatools_ok=True)
+    (tmp_path / "env" / "bin" / "python").write_text(
+        f'#!/bin/sh\nprintf \'%s\\n\' "$*" >>"{tmp_path}/env/python.log"\n'
+        'case "$*" in *bdsf*) exit 1 ;; esac\nexit 0\n'
+    )
+    env = dict(
+        plugin_env, PATH=f"{fake}{os.pathsep}{plugin_env['PATH']}", HOME=str(tmp_path / "home")
+    )
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "ensure-env.sh"), "--build"], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "ms_make_mask is unavailable" in proc.stdout + proc.stderr
+    calls = (tmp_path / "env" / "python.log").read_text()
+    assert f"-m pip install bdsf=={_bdsf_pin()} --only-binary=:all: --quiet" in calls
+    assert (_data(plugin_env) / "env.stamp").exists()
+
+
+_HOOK_MODULES = {"audit_hook.sh": "audit_hook", "session_end.sh": "accounting"}
+
+
+def _run_hook(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPTS / script)], input="{}", env=env, capture_output=True, text=True
+    )
+
+
+@pytest.mark.parametrize("script", sorted(_HOOK_MODULES))
+def test_hook_skips_quietly_when_env_lacks_ms_create(tmp_path, plugin_env, script):
+    venv = _bare_python(tmp_path)
+    (_data(plugin_env) / "env.prefix").write_text(f"{venv}\n")
+    proc = _run_hook(script, plugin_env)
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+
+
+@pytest.mark.parametrize("script", sorted(_HOOK_MODULES))
+def test_hook_runs_its_module_when_env_has_ms_create(tmp_path, plugin_env, script):
+    # A stub ms_create on the environment's site path (a .pth, as an editable
+    # install adds it): the guard must pass and the hook must run the module.
+    venv = _bare_python(tmp_path)
+    stub = tmp_path / "stub-src"
+    (stub / "ms_create").mkdir(parents=True)
+    (stub / "ms_create" / "__init__.py").write_text("")
+    marker = tmp_path / "ran"
+    (stub / "ms_create" / f"{_HOOK_MODULES[script]}.py").write_text(
+        f"open({str(marker)!r}, 'w').close()\n"
+    )
+    (next(venv.glob("lib/python*/site-packages")) / "stub.pth").write_text(f"{stub}\n")
+    (_data(plugin_env) / "env.prefix").write_text(f"{venv}\n")
+    proc = _run_hook(script, plugin_env)
+    assert proc.returncode == 0, proc.stderr
+    assert marker.exists()
+
+
 def test_failed_rebuild_leaves_no_stale_stamp(tmp_path, plugin_env):
     # An environment built from other sources, then a rebuild whose pixi
     # install fails after app/ has been changed.

@@ -529,7 +529,6 @@ environments:
       - pypi: ./
       - pypi: https://files.pythonhosted.org/packages/00/4b/ccc026168948fec4f7555b9164c724cf4125eac006e176541483d2c959be/pydantic_settings-2.13.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/05/86/4c808145b9e6e7bf7496f919e93eb8973c59b4359a23e3f29ab8200f079d/bdsf-1.14.1.tar.gz
       - pypi: https://files.pythonhosted.org/packages/0b/d7/1959b9648791274998a9c3526f6d0ec8fd2233e4d4acce81bbae76b44b2a/python_dotenv-1.2.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0c/c3/44f3fbbfa403ea2a7c779186dc20772604442dde72947e7d01069cbe98e3/pycparser-3.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/14/25/b208c5683343959b670dc001595f2f3737e051da617f66c31f7c4fa93abc/rich-14.3.3-py3-none-any.whl
@@ -546,7 +545,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/69/90/f63fb5873511e014207a475e2bb4e8b2e570d655b00ac19a9a0ca0a385ee/jsonschema-4.26.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6f/01/c26ce75ba460d5cd503da9e13b21a33804d38c2165dec7b716d06b13010c/pyjwt-2.11.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/78/b6/6307fbef88d9b5ee7421e68d78a9f162e0da4900bc5f5793f6d3d0e34fb8/annotated_types-0.7.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/7d/cd/1750d6c35fe86d35f8562091737907f234b78fdffab42b29c72b1dd861f4/backports.shutil_get_terminal_size-1.0.0-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/81/0d/13d1d239a25cbfb19e740db83143e95c772a1fe10202dda4b76792b114dd/starlette-0.52.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/83/e4/d04a086285c20886c0daad0e026f250869201013d18f81d9ff5eada73a88/uvicorn-0.41.0-py3-none-any.whl
@@ -5864,7 +5862,7 @@ packages:
   - numpy>=1.26
   - scipy>=1.11
   - astropy>=6.0
-  - bdsf>=1.14
+  - bdsf>=1.14 ; sys_platform != 'darwin'
   - pydantic>=2.0
   - pyyaml>=6.0
   - pytest>=8.0 ; extra == 'dev'
@@ -5872,6 +5870,7 @@ packages:
   - ruff>=0.4 ; extra == 'dev'
   - casatools==6.7.6.14 ; extra == 'casa'
   - casatasks==6.7.6.14 ; extra == 'casa'
+  - bdsf==1.14.1 ; sys_platform == 'darwin' and extra == 'casa'
   requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/00/4b/ccc026168948fec4f7555b9164c724cf4125eac006e176541483d2c959be/pydantic_settings-2.13.1-py3-none-any.whl
   name: pydantic-settings
@@ -5894,18 +5893,6 @@ packages:
   version: 0.16.0
   sha256: 63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
   requires_python: '>=3.8'
-- pypi: https://files.pythonhosted.org/packages/05/86/4c808145b9e6e7bf7496f919e93eb8973c59b4359a23e3f29ab8200f079d/bdsf-1.14.1.tar.gz
-  name: bdsf
-  version: 1.14.1
-  sha256: 8d5113fecca19bb9f02a1a3e17aeb8f2d22c712cac9504e44271c4071f5434d2
-  requires_dist:
-  - backports-shutil-get-terminal-size
-  - astropy
-  - numpy
-  - scipy
-  - ipython!=8.11.*,!=8.12.*,!=8.13.*,!=8.14.*,!=8.15.* ; extra == 'ishell'
-  - matplotlib ; extra == 'ishell'
-  requires_python: '>=3.10'
 - pypi: https://files.pythonhosted.org/packages/0b/d7/1959b9648791274998a9c3526f6d0ec8fd2233e4d4acce81bbae76b44b2a/python_dotenv-1.2.2-py3-none-any.whl
   name: python-dotenv
   version: 1.2.2

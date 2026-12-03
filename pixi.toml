@@ -28,7 +28,6 @@ ruff       = ">=0.4"
 [pypi-dependencies]
 ms-inspect       = { path = ".", editable = true }   # this package
 mcp              = { version = ">=1.0,<2", extras = ["cli"] }   # 2.x removed mcp.server.fastmcp
-bdsf             = ">=1.14"   # PyBDSF island masking (FITS-only; no python-casacore)
 # casatools / casatasks: pinned below for linux-64 only (see the comment there).
 pytest-asyncio   = ">=0.23"
 
@@ -38,6 +37,12 @@ pytest-asyncio   = ">=0.23"
 # checks this. osx-arm64 is not locked: pixi assumes macOS 13 and casatools ships
 # arm64 wheels for macOS 14 and later only, so macOS installs the pin with pip.
 [target.linux-64.pypi-dependencies]
+# PyBDSF island masking (FITS-only; no python-casacore). linux-64 only: its
+# macOS arm64 wheels are tagged macOS 14+, pixi assumes macOS 13 and would lock
+# the sdist, which needs Boost to build. macOS pip-installs the wheel at
+# RA_BDSF_VERSION (scripts/plugin/env-lib.sh), which must equal the version
+# locked here (tests/unit/test_plugin_env_scripts.py checks this).
+bdsf      = ">=1.14"
 casatools = "==6.7.6.14"
 casatasks = "==6.7.6.14"
 

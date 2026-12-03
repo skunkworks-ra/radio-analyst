@@ -57,6 +57,26 @@ ra_casa_install() {
     "$@" -m pip install "casatools==$RA_CASA_VERSION" "casatasks==$RA_CASA_VERSION" --quiet >&2
 }
 
+# The bdsf version for platforms where pixi.lock has no bdsf (macOS). Kept
+# equal to the linux-64 version in pixi.lock and to ci.yml's macOS pip pin by
+# tests/unit/test_plugin_env_scripts.py.
+RA_BDSF_VERSION=1.14.1
+
+# ra_bdsf_check PYTHON-COMMAND...: exit 0 only when bdsf imports and is
+# RA_BDSF_VERSION. Output goes to stderr (stdout is the launchers' JSON-RPC stream).
+ra_bdsf_check() {
+    "$@" -c "import sys, bdsf
+from importlib.metadata import version
+sys.exit(0 if version('bdsf') == '$RA_BDSF_VERSION' else 1)" >&2
+}
+
+# ra_bdsf_install PYTHON-COMMAND...: pip install the pinned bdsf from a wheel
+# only, so a platform without one fails at once instead of compiling the sdist.
+# All output goes to stderr (stdout is the launchers' JSON-RPC stream).
+ra_bdsf_install() {
+    "$@" -m pip install "bdsf==$RA_BDSF_VERSION" --only-binary=:all: --quiet >&2
+}
+
 ra_platform() {
     printf '%s-%s' "$(uname -s)" "$(uname -m)"
 }
