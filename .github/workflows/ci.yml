@@ -74,7 +74,8 @@ jobs:
       # in scripts/plugin/env-lib.sh (tests/unit/test_plugin_env_scripts.py).
       - name: Install bdsf (macOS, as the plugin does)
         if: runner.os == 'macOS'
-        run: pixi run pip install "bdsf==1.14.1" --only-binary=:all:
+        run: |
+          pixi run pip install "bdsf==1.14.1" --only-binary=:all:
 
       - name: Import casatools
         # A failure here is a user-facing break, not a test problem: the
