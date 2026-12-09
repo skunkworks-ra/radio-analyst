@@ -128,6 +128,28 @@ def _target_applied(entries: list[dict], target: Path) -> bool:
     return False
 
 
+def _preflag_was_inplace(entries: list[dict]) -> bool:
+    """True when the latest completed preflag entry recorded ``do_split=False``."""
+    inplace = False
+    for e in entries:
+        if e.get("exists") is not True or e.get("stage") != _PREFLAG:
+            continue
+        m = e.get("measurement")
+        inplace = isinstance(m, dict) and m.get("do_split") is False
+    return inplace
+
+
+def _initial_bandpass_on(entries: list[dict], target: Path) -> bool:
+    """True when a completed initial_bandpass entry wrote ``CORRECTED_DATA`` to ``target``."""
+    for e in entries:
+        if e.get("exists") is not True or e.get("stage") != _INITIAL_BANDPASS:
+            continue
+        product = e.get("product")
+        if isinstance(product, str) and Path(product).expanduser().resolve() == target:
+            return True
+    return False
+
+
 def _target_postcal_checked(entries: list[dict], target: Path) -> bool:
     """True when target spectrum check or postcal rflag ran on ``target`` after its last applycal."""
     last_applycal_idx: int | None = None
@@ -253,11 +275,18 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
     target_postcal_checked = _target_postcal_checked(entries, p)
     pol_solves_done, pol_applied_target, unkeyed = _pol_state(entries, p)
     pol_solved = _POL_KCROSS in pol_solves_done and _POL_DTERMS in pol_solves_done
+    preflag_inplace = _preflag_was_inplace(entries)
+    inplace_cal_mode = preflag_inplace and not calibrators_ms_present
+    cal_corrected = corrected_target if inplace_cal_mode else corrected_calibrators
+    initial_bp_on_target = inplace_cal_mode and _initial_bandpass_on(entries, p)
+    preflag_missing = _PREFLAG not in done or (
+        not calibrators_ms_present and not preflag_inplace and _PRIORCALS not in done
+    )
 
     missing_precal_steps: list[str] = []
     if _INTENTS not in done and intents_populated is False:
         missing_precal_steps.append("set_intents")
-    if _PREFLAG not in done or (not calibrators_ms_present and _PRIORCALS not in done):
+    if preflag_missing:
         missing_precal_steps.append("preflag")
     if _PRIORCALS not in done:
         missing_precal_steps.append("priorcals")
@@ -265,7 +294,7 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
         missing_precal_steps.append("setjy")
     if _INITIAL_BANDPASS not in done:
         missing_precal_steps.append("initial_bandpass")
-    if _INITIAL_RFLAG not in done or corrected_calibrators is False:
+    if _INITIAL_RFLAG not in done or cal_corrected is False:
         missing_precal_steps.append("initial_rflag")
 
     if _IMPORT not in done and not ms_valid:
@@ -274,7 +303,7 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
         next_step = "probe_failed_intents"
     elif _INTENTS not in done and not intents_populated:
         next_step = _INTENTS
-    elif _PREFLAG not in done or (not calibrators_ms_present and _PRIORCALS not in done):
+    elif preflag_missing:
         next_step = "apply_preflag"
     elif _PRIORCALS not in done:
         next_step = "generate_priorcals"
@@ -282,9 +311,13 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
         next_step = "setjy"
     elif _INITIAL_BANDPASS not in done:
         next_step = _INITIAL_BANDPASS
-    elif corrected_calibrators is None:
-        next_step = "probe_failed_corrected_calibrators"
-    elif _INITIAL_RFLAG not in done or not corrected_calibrators:
+    elif cal_corrected is None:
+        next_step = (
+            "probe_failed_corrected_target"
+            if inplace_cal_mode
+            else "probe_failed_corrected_calibrators"
+        )
+    elif _INITIAL_RFLAG not in done or not cal_corrected:
         next_step = "apply_initial_rflag_then_applycal"
     elif len(final_solves_done) < len(_FINAL_SOLVES):
         next_step = "delay_bandpass_gain"
@@ -322,7 +355,12 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
     # The log is history and the MS is now. Where they disagree, say so rather
     # than pick a winner: a stage recorded complete whose product no longer
     # shows in the MS is a real event the next reader needs to see.
-    if _PREFLAG in done and not calibrators_ms_present and _PRIORCALS not in done:
+    if (
+        _PREFLAG in done
+        and not calibrators_ms_present
+        and not preflag_inplace
+        and _PRIORCALS not in done
+    ):
         warnings.append(
             f"preflag is recorded complete in the stage log, but calibrators.ms is not present in {wd}."
         )
@@ -333,7 +371,12 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
             "applycal is recorded complete in the stage log, but CORRECTED_DATA is not"
             f" present on {ms_str}. The log is history; the MS is current state."
         )
-    unverified_target_corrected = bool(entries) and corrected_target is True and not target_applied
+    unverified_target_corrected = (
+        bool(entries)
+        and corrected_target is True
+        and not target_applied
+        and not initial_bp_on_target
+    )
     if unverified_target_corrected:
         warnings.append(
             f"CORRECTED_DATA is present on {ms_str}, but {STAGE_LOG_NAME} has no completed"
@@ -364,6 +407,8 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
                 ),
             )
             if unverified_target_corrected
+            else field(False)
+            if (initial_bp_on_target and not target_applied)
             else field(corrected_target)
         ),
         "corrected_populated_calibrators": (

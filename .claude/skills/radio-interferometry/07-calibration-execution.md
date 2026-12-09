@@ -16,6 +16,13 @@ generated scripts" says, re-running on `status=running` until `status=done` --
 do not impose retry caps on running CASA solves. Confirm success by `rc=0` and
 the expected caltable on disk after the job exits.
 
+Before every modifying call (`ms_gaincal`, `ms_bandpass`, `ms_fluxscale`,
+`ms_applycal`, `ms_flag_data`, `ms_flag_caltable`), record a one-line
+Pre-Call Provenance Gate check (`parameter | tool_name -> exact_returned_value | value_to_pass`)
+from the inspection tools below (`ms_field_list`, `ms_spectral_window_list`,
+`ms_antenna_list`, `ms_verify_priorcals`, `ms_refant`). Never bypass MCP tools
+with raw `casatasks` in bash or fill parameters from memory.
+
 ---
 
 ## Placeholder reference
@@ -870,6 +877,6 @@ solves replace them.
 
 Once Step 7c target `applycal` completes and `ms_workflow_status` advances past
 `applycal_target`:
-- If polarization calibration is in scope: **Read `09-polcal-execution.md`** before calling `ms_polcal`.
+- If polarization calibration is in scope: **Read `09-polcal-execution.md` and call `ms_pol_cal_conditions`** before calling `ms_polcal` (use `leakage_calibrator` + `recommended_df_poltype` for `Df`/`Df+QU` and `pol_angle_calibrator` for `Xf`; never guess polarization calibrator roles from memory).
 - **Mandatory pre-imaging continuum target spectrum gate (NEVER skip on continuum SPWs, `specmode='mfs'`; exempt spectral-line / maser SPWs and rest-frequency line windows):** BEFORE calling `ms_tclean` on continuum target SPWs, you MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<target fields>, spw=<surviving_spws or ''>)` and confirm the SEFD-invariant within-SPW Gaussianity metrics are clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; treat bandwidth-normalized `spw_noise_density_ratio` / `spw_rms_ratio` strictly as a secondary smoothness diagnostic for discontinuous single-SPW jumps vs smooth `T_sys(nu)` / atmospheric / sky-temperature gradients). If ANY primary metric exceeds threshold on continuum SPWs, run bounded `postcal` (`<= 2` `ms_apply_rflag(..., spw=<continuum_spws>)` rounds on continuum SPWs only, `datacolumn='corrected'`, never amplitude-clipping targets, never running automatic `freqdev` `rflag` or `surviving_spws` dropping on spectral-line / maser SPWs, and never destructively flagging whole SPWs) and RE-RUN `ms_spw_amp_severity(..., spw=<surviving_spws>)` to verify the surviving continuum SPWs are clean BEFORE calling `ms_tclean`.
 - **Read `11-imaging.md`** before calling `ms_tclean` for any target or calibrator imaging (never guess `specmode`, `deconvolver`, `cell`, `imsize`, `gridder`, `threshold`, `nsigma`, `pblimit`, `pbmask`, or masking parameters from memory).

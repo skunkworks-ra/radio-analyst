@@ -23,6 +23,7 @@ Prerequisite: CORRECTED_DATA populated on target (`/calibrate`, plus `/polcal` f
 If your task prompt contains `SKILL EXCERPT FILE:` lines, Read each named file once before starting and do not load the skill. Otherwise load `radio-interferometry` (`radio-analyst:radio-interferometry`) and Read `bundles/image.md` (plus `bundles/image_iquv.md` for `stokes='IQUV'`).
 
 MCP tools take one arg `params`; writes log to `<workdir>/stage_log.jsonl`; every "-> run" uses `run-step.sh --wait 240` per bundle until `status=done` (`rc=0`); confirm `.image.pbcor` / `.image.tt0.pbcor` exists before `ms_image_stats`.
+**Tool Authority & Provenance:** Never bypass MCP tools with raw `casatasks` in bash. Before every `ms_tclean`/`ms_make_mask` call, write a one-line provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`) for `field`, `spw`, `phasecenter`, `cell`, `imsize`, `deconvolver`, and `threshold`/`nsigma`. If two constraints appear to conflict, pick the closest dedicated MCP tool, execute it, inspect the output, and proceed.
 
 **Workflow (per `bundles/image.md` Steps 0-9, `bundles/image_iquv.md` for Step 8):**
 1. `ms_workflow_status(ms_path, workdir)` -- STOP unless `corrected_populated_target` is True and `next_recommended_step` is past `applycal_target`.

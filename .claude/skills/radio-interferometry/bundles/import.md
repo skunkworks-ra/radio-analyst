@@ -17,6 +17,22 @@ on measured tool outputs (`catalogue_role`, `flux_standard`, `pol_calibrator`,
 scan schedule, visibility amplitudes, and solution statistics) rather than
 overriding them from vague recall.
 
+**Tool Authority:** Treat MCP inspection, diagnostic, and execution tool outputs
+as authoritative. Never bypass an MCP tool by falling back to raw `casatasks` in
+bash to reproduce a remembered setting, never pass override flags to revert to
+remembered values, and only deviate from a tool output if a second tool
+measurement on the same MS contradicts it.
+
+**Pre-Call Provenance Gate (Discovery + Fidelity):** Immediately before every
+modifying MCP tool call, record a one-line provenance check for each derived
+parameter (`parameter | tool_name -> exact_returned_value | value_to_pass`). If
+a required parameter has no tool output yet, call the matching available
+inspection tool first rather than filling it from memory.
+
+**Anti-Looping:** If two constraints appear to conflict on a sub-step, do not
+loop in reasoning -- pick the closest dedicated MCP tool, execute it, inspect
+the output, and proceed.
+
 **Never rationalize away an unmet gate or skipped step.** Do not dismiss a
 failed quality gate by speculating that a tool estimate is "optimistic",
 blaming "time constraints", or reducing a stage's quality criteria to "output

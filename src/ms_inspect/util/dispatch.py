@@ -57,6 +57,17 @@ CASA_LOG_NOTE = (
     "ignore 'measures_update ... not maintained by casaconfig'). "
 )
 
+#: Shared tool-authority and anti-looping discipline for MCP server instructions.
+TOOL_AUTHORITY_NOTE = (
+    "Tool Authority: treat MCP inspection, diagnostic, and execution tool outputs as "
+    "authoritative. Never bypass an MCP tool by falling back to raw casatasks in bash to "
+    "reproduce a remembered setting, never pass override flags to revert to remembered "
+    "values, and only deviate if a second tool measurement on the same MS contradicts it. "
+    "Anti-Looping: if two constraints appear to conflict on a sub-step, do not loop in "
+    "reasoning -- pick the closest dedicated MCP tool, execute it, inspect the output, "
+    "and proceed. "
+)
+
 
 # Loose on purpose: ``data`` differs per tool. The schema tells a client where
 # status, completeness and warnings live; it does not re-validate each payload.

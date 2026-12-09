@@ -17,6 +17,22 @@ on measured tool outputs (`catalogue_role`, `flux_standard`, `pol_calibrator`,
 scan schedule, visibility amplitudes, and solution statistics) rather than
 overriding them from vague recall.
 
+**Tool Authority:** Treat MCP inspection, diagnostic, and execution tool outputs
+as authoritative. Never bypass an MCP tool by falling back to raw `casatasks` in
+bash to reproduce a remembered setting, never pass override flags to revert to
+remembered values, and only deviate from a tool output if a second tool
+measurement on the same MS contradicts it.
+
+**Pre-Call Provenance Gate (Discovery + Fidelity):** Immediately before every
+modifying MCP tool call, record a one-line provenance check for each derived
+parameter (`parameter | tool_name -> exact_returned_value | value_to_pass`). If
+a required parameter has no tool output yet, call the matching available
+inspection tool first rather than filling it from memory.
+
+**Anti-Looping:** If two constraints appear to conflict on a sub-step, do not
+loop in reasoning -- pick the closest dedicated MCP tool, execute it, inspect
+the output, and proceed.
+
 **Never rationalize away an unmet gate or skipped step.** Do not dismiss a
 failed quality gate by speculating that a tool estimate is "optimistic",
 blaming "time constraints", or reducing a stage's quality criteria to "output
@@ -97,13 +113,13 @@ when every step below has executed (`rc=0`) on `calibrators.ms` and passed its
 check:
 
 1. `ms_set_intents` (if intents are missing)
-2. `ms_apply_preflag` -> splits `calibrators.ms`
-3. `ms_generate_priorcals` -> verified with `ms_verify_priorcals`
-4. `ms_setjy` (and `ms_setjy_polcal` when `pol_scope: on`)
-5. `ms_refant(calibrators.ms, field=bp_field)`
-6. **`ms_initial_bandpass` on `calibrators.ms` -> run** (solves `init_gain.g` and `BP0.b` once on `bp_field` and populates `CORRECTED_DATA` on `bp_field` only; do NOT run `ms_initial_bandpass` or `ms_apply_initial_rflag` on a distinct `angle_cal` in `precal`, see Step 8)
-7. `ms_verify_model(calibrators.ms, field=bp_field)`
-8. **`ms_apply_initial_rflag` on `calibrators.ms` -> run** (flags statistical RFI on `CORRECTED - MODEL` residuals strictly on `bp_field`)
+2. `ms_apply_preflag` -> splits `calibrators.ms` (or pass `do_split=False` when asked not to split `input.ms`, in which case `<cal_ms>` in steps 3--8 below is `ms_path` in place)
+3. `ms_generate_priorcals` on `<cal_ms>` -> verified with `ms_verify_priorcals`
+4. `ms_setjy` on `<cal_ms>` (and `ms_setjy_polcal` when `pol_scope: on`)
+5. `ms_refant(<cal_ms>, field=bp_field)`
+6. **`ms_initial_bandpass` on `<cal_ms>` -> run** (solves `init_gain.g` and `BP0.b` once on `bp_field` and populates `CORRECTED_DATA` on `bp_field` only; do NOT run `ms_initial_bandpass` or `ms_apply_initial_rflag` on a distinct `angle_cal` in `precal`, see Step 8)
+7. `ms_verify_model(<cal_ms>, field=bp_field)`
+8. **`ms_apply_initial_rflag` on `<cal_ms>` -> run** (flags statistical RFI on `CORRECTED - MODEL` residuals strictly on `bp_field`)
 9. Final `ms_workflow_status(ms_path, workdir)` confirms `missing_precal_steps == []` and `next_recommended_step == 'delay_bandpass_gain'`. **Never conclude or summarize pre-calibration while `missing_precal_steps` is non-empty or `next_recommended_step` is earlier than `'delay_bandpass_gain'`.**
 
 ---
@@ -117,12 +133,19 @@ deterministic hardware records.
 
 ## Step 2 -- Pre-calibration flagging and calibrator split
 
-`ms_apply_preflag` applies its flagging steps in a single pass and splits
-calibrators to `calibrators.ms`. It quacks the first 5 s of every scan
-(`quack_interval_s`): the first integrations read 4 to 17 % low.
+`ms_apply_preflag` applies its flagging steps in a single `flagdata(mode='list')`
+pass (online, quack, shadow, zero-clip, tfcrop, polarization extension) and
+splits calibrators to `calibrators.ms` when `do_split=True` (default). It quacks
+the first 5 s of every scan (`quack_interval_s`): the first integrations read 4
+to 17 % low. When the request asks not to split `ms_path`, pass `do_split=False`
+to flag `ms_path` in place without creating `calibrators.ms` (`cal_fields` is
+optional when `do_split=False`), and run Steps 3--8 against `ms_path` directly.
 
 **Always generate the script first (`execute=False`).** `preflag_cmds.txt` is
-the audit record of what is flagged.
+the audit record of what is flagged. Record the Pre-Call Provenance Gate line
+(`parameter | tool_name -> exact_returned_value | value_to_pass`) before each
+modifying call (`ms_set_intents`, `ms_apply_preflag`, `ms_setjy`,
+`ms_setjy_polcal`, `ms_initial_bandpass`, `ms_apply_initial_rflag`).
 
 ---
 

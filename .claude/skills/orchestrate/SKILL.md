@@ -47,6 +47,12 @@ the result with the read-only tools above, and decide what happens next. Every
 MCP tool takes one argument, `params` (and returns bare values under `data` plus
 non-`COMPLETE` entries in `field_flags`).
 
+**Tool Authority & Anti-Looping:** Treat MCP tool outputs as authoritative;
+never instruct a stage agent to bypass MCP tools with raw `casatasks` in bash or
+override measured tool values from memory. If two constraints appear to conflict
+on a sub-step, pick the closest dedicated MCP tool, execute it, inspect the
+output, and proceed rather than looping in reasoning.
+
 **Retry cap: 5 attempts per stage** (and **`<= 3` orchestrator retries for
 `image` and `image_iquv`**; `postcal` is bounded at `<= 2` `rflag` rounds total
 with no destructive whole-SPW flagging; inside each `image-stage` invocation,

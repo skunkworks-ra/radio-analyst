@@ -630,3 +630,78 @@ def test_iquv_plain_d_solve_is_not_a_dterm_solve(fake_ms, monkeypatch):
     data = _run(ms, workdir, "IQUV")["data"]
     assert data["polcal_solves_completed"] == ["Kcross"]
     assert data["next_recommended_step"] == "polcal"
+
+
+def test_inplace_preflag_advances_through_precal_without_calibrators_ms_or_false_suspect(
+    fake_ms, monkeypatch
+):
+    """When preflag ran with do_split=False, workflow_status does not demand calibrators.ms
+    and does not flag in-place initial_bandpass CORRECTED_DATA as SUSPECT."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    colnames = ["DATA"]
+
+    def _open(path, *_args, **_kwargs):
+        if path.endswith("/STATE"):
+            return _table(nrows=3, colnames=[])
+        return _table(colnames=colnames)
+
+    monkeypatch.setattr(workflow_status, "open_table", _open)
+    _log(workdir, "set_intents")
+    _log(
+        workdir,
+        "preflag",
+        product=str(ms),
+        measurement={"flagged_fraction": 0.1, "do_split": False},
+    )
+
+    r1 = _run(ms, workdir)
+    assert r1["data"]["next_recommended_step"] == "generate_priorcals"
+    assert "preflag" not in r1["data"]["missing_precal_steps"]
+    assert not any("calibrators.ms is not present" in w for w in r1["warnings"])
+
+    _log(workdir, "priorcals", product=str(workdir / "gain_curves.gc"))
+    _log(workdir, "setjy", product=str(ms))
+    _log(workdir, "initial_bandpass", product=str(ms))
+    colnames.append("CORRECTED_DATA")
+
+    r2 = _run(ms, workdir)
+    assert r2["data"]["next_recommended_step"] == "apply_initial_rflag_then_applycal"
+    assert r2["data"]["corrected_populated_target"]["value"] is False
+    assert r2["data"]["corrected_populated_target"]["flag"] == "COMPLETE"
+    assert r2["completeness_summary"] == "COMPLETE"
+
+    _log(workdir, "initial_rflag", product=str(ms))
+    r3 = _run(ms, workdir)
+    assert r3["data"]["missing_precal_steps"] == []
+    assert r3["data"]["next_recommended_step"] == "delay_bandpass_gain"
+    assert r3["completeness_summary"] == "COMPLETE"
+
+
+def test_inplace_preflag_reports_probe_failed_corrected_target_when_main_unreadable(
+    fake_ms, monkeypatch
+):
+    """In-place precal must surface a failed target MAIN probe rather than falling through."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+
+    def _open(path, *_args, **_kwargs):
+        if path.endswith("/STATE"):
+            return _table(nrows=3, colnames=[])
+        raise RuntimeError("table lock held")
+
+    monkeypatch.setattr(workflow_status, "open_table", _open)
+    _log(workdir, "set_intents")
+    _log(
+        workdir,
+        "preflag",
+        product=str(ms),
+        measurement={"flagged_fraction": 0.1, "do_split": False},
+    )
+    _log(workdir, "priorcals", product=str(workdir / "gain_curves.gc"))
+    _log(workdir, "setjy", product=str(ms))
+    _log(workdir, "initial_bandpass", product=str(ms))
+
+    res = _run(ms, workdir)
+    assert res["data"]["next_recommended_step"] == "probe_failed_corrected_target"
+    assert res["data"]["corrected_populated_target"]["flag"] == "UNAVAILABLE"

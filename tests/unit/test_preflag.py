@@ -215,6 +215,161 @@ class TestPreflagRun:
         n = result["data"]["n_flag_commands"]["value"]
         assert n == 4
 
+    def test_do_split_false_flags_in_place_without_split_script(self, tmp_path):
+        import ast
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        from ms_modify.preflag import run
+
+        result = run(
+            ms_path=str(ms_fake),
+            workdir=str(workdir),
+            do_split=False,
+            execute=False,
+        )
+
+        assert result["status"] == "ok"
+        assert result["completeness_summary"] == "COMPLETE"
+        assert result["data"]["do_split"] is False
+        assert result["data"]["cal_fields"] is None
+        assert result["data"]["cal_ms"]["value"] is None
+        assert result["data"]["cal_ms"]["flag"] == "COMPLETE"
+
+        script = (workdir / "preflag.py").read_text()
+        tree = ast.parse(script)
+        assert "from casatasks import flagdata, flagmanager\n" in script
+        call_names = {
+            n.func.id
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        }
+        assert "split" not in call_names
+        assert "_archive_cal_ms" not in call_names
+        assert '"do_split": False' in script
+        record_calls = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "_record_stage"
+        ]
+        assert len(record_calls) == 1
+
+    def test_do_split_false_execute_true_skips_split_and_records_inplace(
+        self, tmp_path, monkeypatch
+    ):
+        import json
+        import sys
+        import types
+        from unittest.mock import MagicMock
+
+        from ms_inspect.util.stage_log import STAGE_LOG_NAME
+        from ms_modify.preflag import run
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        flagdata_mock = MagicMock(
+            side_effect=lambda **kw: (
+                {"flagged": 10, "total": 100} if kw.get("mode") == "summary" else None
+            )
+        )
+        flagmanager_mock = MagicMock()
+        split_mock = MagicMock(side_effect=AssertionError("split must not be called"))
+
+        fake_casa = types.SimpleNamespace(
+            flagdata=flagdata_mock,
+            flagmanager=flagmanager_mock,
+            split=split_mock,
+        )
+        monkeypatch.setitem(sys.modules, "casatasks", fake_casa)
+
+        result = run(
+            ms_path=str(ms_fake),
+            workdir=str(workdir),
+            do_split=False,
+            execute=True,
+        )
+
+        assert result["status"] == "ok"
+        assert result["completeness_summary"] == "COMPLETE"
+        assert result["data"]["flags_applied"]["value"] is True
+        assert result["data"]["cal_ms"]["value"] is None
+        assert result["data"]["cal_ms"]["flag"] == "COMPLETE"
+        split_mock.assert_not_called()
+        assert not (workdir / "calibrators.ms").exists()
+
+        entries = [
+            json.loads(ln) for ln in (workdir / STAGE_LOG_NAME).read_text().splitlines() if ln
+        ]
+        assert len(entries) == 1
+        assert entries[0]["stage"] == "preflag"
+        assert entries[0]["measurement"]["do_split"] is False
+        assert entries[0]["measurement"]["flagged_fraction"] == pytest.approx(0.1)
+
+    def test_do_split_true_requires_cal_fields_in_run_and_schema(self, tmp_path):
+        from pydantic import ValidationError
+
+        from ms_inspect.exceptions import ComputationError
+        from ms_modify.preflag import run
+        from ms_modify.server import ApplyPreflagInput
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        for bad in ("", "   ", "[]", "['   ']"):
+            with pytest.raises(ValidationError, match="cal_fields is required"):
+                ApplyPreflagInput(ms_path=str(ms_fake), workdir=str(workdir), cal_fields=bad)
+            with pytest.raises(ComputationError, match="cal_fields is required"):
+                run(ms_path=str(ms_fake), workdir=str(workdir), cal_fields=bad, do_split=True)
+
+        ok = ApplyPreflagInput(ms_path=str(ms_fake), workdir=str(workdir), do_split=False)
+        assert ok.cal_fields == ""
+        assert ok.do_split is False
+
+    def test_do_split_false_warns_on_ignored_cal_fields_spw_and_rejects_split_debug(self, tmp_path):
+        from ms_inspect.exceptions import ComputationError
+        from ms_modify.preflag import run
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        res = run(
+            ms_path=str(ms_fake),
+            workdir=str(workdir),
+            cal_fields="3C286",
+            spw="0~3",
+            do_split=False,
+            execute=False,
+        )
+        assert res["data"]["cal_fields"] is None
+        assert res["data"]["spw"] is None
+        assert any("cal_fields is ignored" in w for w in res["warnings"])
+        assert any("spw selection" in w for w in res["warnings"])
+
+        with pytest.raises(ComputationError, match="split"):
+            run(
+                ms_path=str(ms_fake),
+                workdir=str(workdir),
+                do_split=False,
+                debug=True,
+                debug_params={"split": {"keepflags": True}},
+            )
+
 
 # ---------------------------------------------------------------------------
 # ms_online_flag_stats

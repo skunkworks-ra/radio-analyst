@@ -59,6 +59,7 @@ from ms_inspect.util import casa_task_index as _cti
 from ms_inspect.util import phase_cal_catalog as _pcc
 from ms_inspect.util.dispatch import (
     CASA_LOG_NOTE,
+    TOOL_AUTHORITY_NOTE,
     ToolResult,
     envelope_result,
     path_lock,
@@ -86,6 +87,7 @@ mcp = FastMCP(
         "Radio interferometric Measurement Set inspector (Phase 1 — Layer 1 & 2). "
         "Tools return structured measurements — no interpretation. "
         "Consult the SKILL.md document for interferometrist reasoning guidance. "
+        f"{TOOL_AUTHORITY_NOTE}"
         f"{CASA_LOG_NOTE}"
         f"Version: {__version__}"
     ),

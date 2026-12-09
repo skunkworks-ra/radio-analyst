@@ -13,9 +13,16 @@ import os
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ms_inspect.util.dispatch import CASA_LOG_NOTE, ToolResult, run_tool, strip_schema_titles
+from ms_inspect.util.dispatch import (
+    CASA_LOG_NOTE,
+    TOOL_AUTHORITY_NOTE,
+    ToolResult,
+    run_tool,
+    strip_schema_titles,
+)
+from ms_inspect.util.formatting import normalize_field_sel
 from ms_inspect.util.logs import init_server_logging
 from ms_modify import (
     __version__,
@@ -50,6 +57,14 @@ mcp = FastMCP(
     instructions=(
         "Radio interferometric Measurement Set modification utilities. "
         "Tools in this server write to the MS -- use with care. "
+        f"{TOOL_AUTHORITY_NOTE}"
+        "Pre-Call Provenance Gate: immediately before every modifying tool call "
+        "(ms_set_intents, ms_apply_preflag, ms_flag_data, ms_setjy, ms_setjy_polcal, "
+        "ms_gaincal, ms_polcal, ms_bandpass, ms_applycal, ms_tclean), record a one-line "
+        "provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`). "
+        "If a required parameter has no tool output yet (such as field roles, refant, SPW "
+        "ranges, polarization calibrator roles, or solint/SNR), call the matching inspection "
+        "tool available in this session first rather than filling it from memory. "
         "Debug mode: pass debug=True and debug_params={task: {param: val}} on retries "
         "to override non-protected CASA task parameters (validated against task schemas; "
         "paths, flag selections, and safety flags cannot be overridden). "
@@ -407,9 +422,11 @@ class ApplyPreflagInput(BaseModel):
     ms_path: str = Field(..., description="Path to the full MS.", min_length=1)
     workdir: str = Field(..., description="Existing output directory.", min_length=1)
     cal_fields: str = Field(
-        ...,
-        description="CASA field selection string for calibrators (e.g. '3C147,3C286').",
-        min_length=1,
+        default="",
+        description=(
+            "CASA field selection for calibrators (e.g. '3C147,3C286'). "
+            "Required when do_split=True; ignored when do_split=False."
+        ),
     )
     online_flag_file: str = Field(
         default="",
@@ -436,15 +453,28 @@ class ApplyPreflagInput(BaseModel):
         default="",
         description="Optional CASA SPW selection for splitting calibrators.ms (empty = all SPWs).",
     )
+    do_split: bool = Field(
+        default=True,
+        description=(
+            "If True (default), split cal_fields to workdir/calibrators.ms after flagging. "
+            "If False, run flagdata(mode='list') in place on ms_path without splitting."
+        ),
+    )
     execute: bool = Field(
         default=False,
         description=(
-            "If False (default), write preflag_cmds.txt + preflag.py and return. "
-            "If True, run flagdata(mode='list') + split in-process."
+            "False (default) writes preflag_cmds.txt + preflag.py; "
+            "True runs flagdata(mode='list') (plus split if do_split=True) in-process."
         ),
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
+
+    @model_validator(mode="after")
+    def _require_cal_fields_when_splitting(self) -> ApplyPreflagInput:
+        if self.do_split and not normalize_field_sel(self.cal_fields).strip():
+            raise ValueError("cal_fields is required when do_split=True.")
+        return self
 
 
 class GeneratePriorcalsInput(BaseModel):
@@ -582,14 +612,20 @@ class PolcalInput(BaseModel):
     ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ...,
-        description="CASA field selection for calibrator.",
+        description=(
+            "Calibrator field from ms_pol_cal_conditions: leakage_calibrator for Df/Df+QU, "
+            "pol_angle_calibrator for Xf (often different fields; never guess from memory)."
+        ),
         min_length=1,
     )
     caltable: str = Field(..., description="Output caltable path.", min_length=1)
     workdir: str = Field(..., description="Output workdir.", min_length=1)
     poltype: str = Field(
         ...,
-        description="'Df' (D-terms), 'Df+QU' (D-terms + source pol), or 'Xf' (position angle).",
+        description=(
+            "'Df' or 'Df+QU' (use recommended_df_poltype from ms_pol_cal_conditions), "
+            "or 'Xf' (position angle on pol_angle_calibrator)."
+        ),
     )
     solint: str = Field(default="inf", description="Solution interval (default 'inf').")
     combine: str = Field(default="scan", description="Data axes to combine (default 'scan').")
@@ -782,8 +818,9 @@ class FlagDataInput(BaseModel):
 @mcp.tool(
     name="ms_apply_preflag",
     description=(
-        "Deterministic pre-cal flagging (online + shadow + clip + tfcrop + polarization) "
-        "in one flagdata(mode='list') pass, then split calibrators to calibrators.ms."
+        "Deterministic pre-cal flagging (online + quack + shadow + clip + tfcrop + polarization) "
+        "in one flagdata(mode='list') pass; splits calibrators to calibrators.ms when "
+        "do_split=True (default), or flags ms_path in place without splitting when do_split=False."
     ),
     annotations={
         "title": "Apply Pre-Calibration Flags",
@@ -795,25 +832,26 @@ class FlagDataInput(BaseModel):
 )
 async def ms_apply_preflag(params: ApplyPreflagInput) -> ToolResult:
     """
-    Apply deterministic pre-calibration flags and split calibrators to a separate MS.
+    Apply deterministic pre-calibration flags and optionally split calibrators.
 
-    Combines online flags, shadow, zero-clip, tfcrop, and polarization extension
+    Combines online flags, quack, shadow, zero-clip, tfcrop, and polarization extension
     in a single flagdata(mode='list') pass for efficiency and auditability.
-    After flagging, calibrator fields are split to workdir/calibrators.ms with
-    keepflags=False.
+    When do_split=True (default), calibrator fields are split to workdir/calibrators.ms
+    with keepflags=False; when do_split=False, ms_path is flagged in place without splitting.
 
     Args:
         params.ms_path:          Path to the full MS.
         params.workdir:          Existing output directory.
-        params.cal_fields:       CASA field selection for calibrators.
+        params.cal_fields:       CASA field selection for calibrators (required when do_split=True).
         params.online_flag_file: Path to .flagonline.txt (empty = skip).
         params.shadow_tolerance_m: Shadow tolerance in metres.
         params.do_tfcrop:        Apply conservative tfcrop (default True).
         params.quack_interval_s: Seconds flagged at each scan start (default 5.0).
+        params.do_split:         Split calibrators.ms after flagging (default True; False flags in place).
         params.execute:          Generate scripts only (False) or run in-process (True).
 
     Returns:
-        JSON with cmds_path, script_path, n_flag_commands, and (if execute=True) cal_ms.
+        JSON with cmds_path, script_path, n_flag_commands, do_split, and (if execute=True and do_split=True) cal_ms.
     """
     return await _run_tool(
         preflag.run,
@@ -826,6 +864,7 @@ async def ms_apply_preflag(params: ApplyPreflagInput) -> ToolResult:
         params.execute,
         params.quack_interval_s,
         spw=params.spw,
+        do_split=params.do_split,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1487,9 +1526,9 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
 @mcp.tool(
     name="ms_polcal",
     description=(
-        "Polarization solve. poltype: 'Df' (leakage, known source pol), "
-        "'Df+QU' (leakage + source Q/U together), 'Xf' (absolute position angle). "
-        "Xf requires ms_setjy_polcal first."
+        "Polarization solve. Call ms_pol_cal_conditions first for field and poltype "
+        "(leakage_calibrator + recommended_df_poltype for 'Df'/'Df+QU'; "
+        "pol_angle_calibrator for 'Xf'). Xf requires ms_setjy_polcal first."
     ),
     annotations={
         "title": "Polarisation Calibration",

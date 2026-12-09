@@ -23,6 +23,14 @@ you `pol_angle_calibrator`, `leakage_calibrator` (with
 `recommended_df_poltype` with its `recommended_df_poltype_basis`. You decide
 what to run and what to claim from it.
 
+**Pre-Call Provenance Gate (mandatory before `ms_polcal` and `ms_setjy_polcal`):**
+You MUST call `ms_pol_cal_conditions` first and record exact provenance lines
+(`field | ms_pol_cal_conditions -> leakage_calibrator.source | ...`,
+`poltype | ms_pol_cal_conditions -> recommended_df_poltype | ...` for `Df`/`Df+QU`,
+and `field | ms_pol_cal_conditions -> pol_angle_calibrator.field_name | ...` for `Xf`).
+Never assume the same calibrator serves both `Df` and `Xf`, and never fill
+polarization roles from memory.
+
 Xf and Df are **independent** capabilities. Decide each separately, and never
 infer either from PA coverage.
 

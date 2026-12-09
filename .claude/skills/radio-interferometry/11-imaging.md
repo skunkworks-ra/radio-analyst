@@ -12,6 +12,10 @@ Self-calibration is Phase 4 and is out of scope here.
 ## Placeholder reference
 
 All placeholders are populated from Phase 1–2 tool outputs before calling `ms_tclean`.
+Before every `ms_tclean` or `ms_make_mask` call, record a one-line Pre-Call Provenance
+Gate check (`parameter | tool_name -> exact_returned_value | value_to_pass`) for
+`field`, `spw`, `phasecenter`, `cell`, `imsize`, `deconvolver`, and `threshold`/`nsigma`
+so no parameter is filled from memory. Never bypass `ms_tclean` with raw `casatasks` in bash.
 
 | Placeholder | Source tool | What to extract |
 |---|---|---|

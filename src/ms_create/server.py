@@ -22,7 +22,13 @@ from ms_create import (
     sdm_summary,
     stage_decision,
 )
-from ms_inspect.util.dispatch import CASA_LOG_NOTE, ToolResult, run_tool, strip_schema_titles
+from ms_inspect.util.dispatch import (
+    CASA_LOG_NOTE,
+    TOOL_AUTHORITY_NOTE,
+    ToolResult,
+    run_tool,
+    strip_schema_titles,
+)
 from ms_inspect.util.logs import init_server_logging
 
 # ---------------------------------------------------------------------------
@@ -36,6 +42,7 @@ mcp = FastMCP(
     instructions=(
         "Radio interferometric Measurement Set ingestion utilities. "
         "Tools in this server create new files on disk. "
+        f"{TOOL_AUTHORITY_NOTE}"
         f"{CASA_LOG_NOTE}"
         f"Version: {__version__}"
     ),
