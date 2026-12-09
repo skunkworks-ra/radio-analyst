@@ -15,7 +15,8 @@ All placeholders are populated from Phase 1–2 tool outputs before calling `ms_
 Before every `ms_tclean` or `ms_make_mask` call, record a one-line Pre-Call Provenance
 Gate check (`parameter | tool_name -> exact_returned_value | value_to_pass`) for
 `field`, `spw`, `phasecenter`, `cell`, `imsize`, `deconvolver`, and `threshold`/`nsigma`
-so no parameter is filled from memory. Never bypass `ms_tclean` with raw `casatasks` in bash.
+so no parameter is filled from memory. Never import or run `casatasks` or `casatools`
+directly in bash (not even for read-only inspection, diagnostics, or scratch-MS tests).
 
 | Placeholder | Source tool | What to extract |
 |---|---|---|

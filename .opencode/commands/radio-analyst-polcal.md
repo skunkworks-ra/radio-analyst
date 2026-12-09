@@ -24,7 +24,7 @@ Prerequisite: `delay.K`, `bandpass.B`, `gain.G`, `gain.fluxscaled` exist and COR
 If your task prompt contains `SKILL EXCERPT FILE:` lines, Read each named file once before starting and do not load the skill. Otherwise load `radio-interferometry` (`radio-analyst:radio-interferometry`) and Read only `bundles/polcal.md`.
 
 MCP tools take one arg `params`; writes log to `<workdir>/stage_log.jsonl`; every "-> run" uses `run-step.sh --wait 240` per bundle until `status=done`.
-**Tool Authority & Provenance:** Never bypass MCP tools with raw `casatasks` in bash. Before every `ms_polcal`/`ms_gaincal`/`ms_setjy_polcal`/`ms_applycal` call, write a one-line provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`) quoting `ms_pol_cal_conditions` verbatim for `leakage_calibrator`, `pol_angle_calibrator`, and `recommended_df_poltype` -- never fill polcal fields from memory.
+**Tool Authority & Provenance:** Never import or run `casatasks` or `casatools` directly in bash -- not even for read-only inspection, diagnostics, or scratch-MS tests (use only MCP tools and MCP-generated scripts via `run-step.sh`). Before every `ms_polcal`/`ms_gaincal`/`ms_setjy_polcal`/`ms_applycal` call, write a one-line provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`) quoting `ms_pol_cal_conditions` verbatim for `leakage_calibrator`, `pol_angle_calibrator`, and `recommended_df_poltype` -- never fill polcal fields from memory.
 
 **Workflow (per `bundles/polcal.md` Reading the conditions & Steps 2-5):**
 1. `ms_workflow_status(ms_path, workdir, stokes='IQUV')` -- STOP unless `next_recommended_step` is `polcal` or `applycal_pol_target` (exception: `postcal_target_rfi` or `first_image` with `retry:` in args to redo polcal).

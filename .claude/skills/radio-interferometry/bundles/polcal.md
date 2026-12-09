@@ -18,10 +18,12 @@ scan schedule, visibility amplitudes, and solution statistics) rather than
 overriding them from vague recall.
 
 **Tool Authority:** Treat MCP inspection, diagnostic, and execution tool outputs
-as authoritative. Never bypass an MCP tool by falling back to raw `casatasks` in
-bash to reproduce a remembered setting, never pass override flags to revert to
-remembered values, and only deviate from a tool output if a second tool
-measurement on the same MS contradicts it.
+as authoritative. Never import or run `casatasks` or `casatools` directly in
+bash -- not even for read-only inspection, diagnostics, or scratch-MS tests (use
+only the MCP tools available in this session, and run only MCP-generated scripts
+via `run-step.sh`). Never pass override flags to revert to remembered values,
+and only deviate from a tool output if a second MCP tool measurement on the same
+MS contradicts it.
 
 **Pre-Call Provenance Gate (Discovery + Fidelity):** Immediately before every
 modifying MCP tool call, record a one-line provenance check for each derived

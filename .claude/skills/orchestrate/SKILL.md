@@ -48,7 +48,8 @@ MCP tool takes one argument, `params` (and returns bare values under `data` plus
 non-`COMPLETE` entries in `field_flags`).
 
 **Tool Authority & Anti-Looping:** Treat MCP tool outputs as authoritative;
-never instruct a stage agent to bypass MCP tools with raw `casatasks` in bash or
+never instruct a stage agent to import or run `casatasks` or `casatools`
+directly in bash (not even read-only, diagnostics, or scratch-MS tests) or
 override measured tool values from memory. If two constraints appear to conflict
 on a sub-step, pick the closest dedicated MCP tool, execute it, inspect the
 output, and proceed rather than looping in reasoning.

@@ -60,9 +60,11 @@ CASA_LOG_NOTE = (
 #: Shared tool-authority and anti-looping discipline for MCP server instructions.
 TOOL_AUTHORITY_NOTE = (
     "Tool Authority: treat MCP inspection, diagnostic, and execution tool outputs as "
-    "authoritative. Never bypass an MCP tool by falling back to raw casatasks in bash to "
-    "reproduce a remembered setting, never pass override flags to revert to remembered "
-    "values, and only deviate if a second tool measurement on the same MS contradicts it. "
+    "authoritative. Never import or run casatasks or casatools in bash -- not even for "
+    "read-only inspection, diagnostics, or scratch-MS tests (use only the MCP tools, "
+    "including ms_casa_tool or ms_casa_task if an inspect/modify gap exists). Never pass "
+    "override flags to revert to remembered values, and only deviate from a tool output "
+    "if a second MCP tool measurement on the same MS contradicts it. "
     "Anti-Looping: if two constraints appear to conflict on a sub-step, do not loop in "
     "reasoning -- pick the closest dedicated MCP tool, execute it, inspect the output, "
     "and proceed. "

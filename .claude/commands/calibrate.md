@@ -27,7 +27,7 @@ If your task prompt contains `SKILL EXCERPT FILE:` lines, Read each named file o
 Execute in order; STOP if an `ms_calsol_stats` outlier gate fails.
 MCP tools take one arg `params`: `{"ms_path": ..., ...}`; writes log to `<workdir>/stage_log.jsonl`; every "-> run" uses `run-step.sh --wait 240` per bundle until `status=done`.
 All `allowed-tools` above (`ms_flag_summary` included) are granted here even if an earlier stage denied them: call them.
-**Tool Authority & Provenance:** Never bypass MCP tools with raw `casatasks` in bash. Before every modifying call, write a one-line provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`); call the matching inspection tool first if a parameter has no tool output yet. If two constraints appear to conflict, pick the closest dedicated MCP tool, execute it, inspect the output, and proceed.
+**Tool Authority & Provenance:** Never import or run `casatasks` or `casatools` directly in bash -- not even for read-only inspection, diagnostics, or scratch-MS tests (use only MCP tools and MCP-generated scripts via `run-step.sh`). Before every modifying call, write a one-line provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`); call the matching inspection tool first if a parameter has no tool output yet. If two constraints appear to conflict, pick the closest dedicated MCP tool, execute it, inspect the output, and proceed.
 
 **Workflow (per `bundles/calibrate.md` Steps 1-7):**
 1. `ms_workflow_status(ms_path, workdir)` -- STOP if `next_recommended_step != "delay_bandpass_gain"`.

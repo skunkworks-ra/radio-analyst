@@ -27,7 +27,7 @@ If your task prompt contains `SKILL EXCERPT FILE:` lines, Read each named file o
 
 Execute in order; STOP if a gate fails. Run each generated script as written; do not Read it first.
 MCP tools take one arg `params`: `{"ms_path": ..., ...}`; writes log to `<workdir>/stage_log.jsonl`; every "-> run" uses `run-step.sh --wait 240` per bundle until `status=done`.
-**Tool Authority & Provenance:** Never bypass MCP tools with raw `casatasks` in bash. Before every modifying call, write a one-line provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`); call the matching inspection tool first if a parameter has no tool output yet. If two constraints appear to conflict, pick the closest dedicated MCP tool, execute it, inspect the output, and proceed.
+**Tool Authority & Provenance:** Never import or run `casatasks` or `casatools` directly in bash -- not even for read-only inspection, diagnostics, or scratch-MS tests (use only MCP tools and MCP-generated scripts via `run-step.sh`). Before every modifying call, write a one-line provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`); call the matching inspection tool first if a parameter has no tool output yet. If two constraints appear to conflict, pick the closest dedicated MCP tool, execute it, inspect the output, and proceed.
 
 **Mandatory completion:** Do **NOT** stop after `ms_setjy` (step 6). You **MUST** complete steps 7--10 (`ms_initial_bandpass`, `ms_verify_model` + `ms_apply_initial_rflag`, and `ms_workflow_status` confirming `missing_precal_steps == []` and `next_recommended_step == "delay_bandpass_gain"`).
 

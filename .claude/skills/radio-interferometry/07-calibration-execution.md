@@ -20,8 +20,9 @@ Before every modifying call (`ms_gaincal`, `ms_bandpass`, `ms_fluxscale`,
 `ms_applycal`, `ms_flag_data`, `ms_flag_caltable`), record a one-line
 Pre-Call Provenance Gate check (`parameter | tool_name -> exact_returned_value | value_to_pass`)
 from the inspection tools below (`ms_field_list`, `ms_spectral_window_list`,
-`ms_antenna_list`, `ms_verify_priorcals`, `ms_refant`). Never bypass MCP tools
-with raw `casatasks` in bash or fill parameters from memory.
+`ms_antenna_list`, `ms_verify_priorcals`, `ms_refant`). Never import or run
+`casatasks` or `casatools` directly in bash (not even read-only, diagnostics, or
+scratch-MS tests) or fill parameters from memory.
 
 ---
 
