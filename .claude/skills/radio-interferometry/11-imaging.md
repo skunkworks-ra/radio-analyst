@@ -20,7 +20,8 @@ directly in bash (not even for read-only inspection, diagnostics, or scratch-MS 
 
 | Placeholder | Source tool | What to extract |
 |---|---|---|
-| `{VIS}` | provided | full MS path (not calibrators.ms) |
+| `{VIS}` | provided | calibrated MS path (full MS after `applycal`, or a pre-calibrated split target MS; never `calibrators.ms`) |
+| `{DATACOLUMN}` | Step 0 | `'corrected'` (default) on full MSs after `applycal`; `'data'` on pre-calibrated/split MSs whose calibrated visibilities live in `DATA` (never run `applycal` with empty `gaintable=[]` to materialize `CORRECTED_DATA`) |
 | `{TARGET_FIELD}` | Step 0 | field **names**, comma-separated, e.g. `'SRC_C1,SRC_C2'` (never numeric IDs; 07 "Field selection") |
 | `{IS_MOSAIC}` | Step 0 | True if imaging multiple pointings together |
 | `{STOKES}` | Step 0 | `'IQUV'` if polcal ran, else `'I'` |
@@ -51,12 +52,24 @@ nothing; otherwise use the defaults below and state them in the report.
    target fields from `ms_field_list`: one mosaic when they are pointings of one
    source, one image per source when they are separate sources.
 
-2. **Stokes.** `'IQUV'` if polcal ran (skill 09), otherwise `'I'`. With the
-   wideband `mtmfs` path (Step 2), IQUV goes through the cube path below
-   ("Polarization frequency cubes"); the Stokes I `mtmfs` image stays the
-   headline.
+2. **Stokes.** `'IQUV'` if polcal ran (skill 09), otherwise `'I'`. Note that
+   `deconvolver='multiscale'` and `ms_make_mask` both support `stokes='IQUV'`
+   continuum MFS imaging directly (`ms_make_mask` builds the PyBDSF mask from
+   the Stokes I plane and broadcasts it across all Stokes planes). Only
+   wideband `deconvolver='mtmfs'` (`nterms > 1`) is Stokes-I-only: when
+   `mtmfs` is needed for wideband Stokes I, pair it with the `specmode='cube'`
+   `IQUV` path below ("Polarization frequency cubes").
 
-Record the values as `{TARGET_FIELD}`, `{IS_MOSAIC}`, and `{STOKES}`.
+3. **Data column (`{DATACOLUMN}`).** Use `datacolumn='corrected'` (the
+   default) on full MSs where `applycal` wrote `CORRECTED_DATA`. On a
+   pre-calibrated / split MS whose calibrated visibilities already live in
+   `DATA` (e.g. standard `split(datacolumn='corrected')` output with no
+   `CORRECTED_DATA` column), pass `datacolumn='data'` to `ms_tclean` (and
+   `datacolumn='DATA'` to `ms_spw_amp_severity`). **Never** run `applycal` with
+   empty `gaintable=[]` to copy `DATA` into `CORRECTED_DATA` (`parang=True`
+   would double-rotate parallactic angle, and empty `gaintable` is rejected).
+
+Record the values as `{TARGET_FIELD}`, `{IS_MOSAIC}`, `{STOKES}`, and `{DATACOLUMN}`.
 
 ---
 
@@ -158,34 +171,47 @@ Default to `'mfs'` unless the user explicitly asks for a cube.
 | `{FRACTIONAL_SPAN} > 0.2` (`freq_span_hz / center_freq_hz > 0.2`) | `'mtmfs'`, `nterms=2` | Wideband (uses spanned frequency range across surviving SPWs, not summed `total_bw_hz`); add `scales` for extended emission |
 | Otherwise | `'hogbom'` | Default for first-pass |
 
-**Extended emission needs a scale-sensitive deconvolver.** Hogbom models the sky
-as point components; on emission much larger than the beam (a supernova remnant,
-a radio halo, a nearby galaxy) it leaves the extended flux in the
-residual and the RMS reads high. That is a modelling failure, not noise. When the
-source is known or seen to be extended, use `deconvolver='multiscale'` with
-scales round(k × B) for k = 0, 1, 3, 5, where B = the hogbom pass's restored
-`beam_major_arcsec` / `{CELL}` (Step 3); 0 is a point component. Or use
-`deconvolver='asp'`. Which one is a judgment (T3); state it in the report.
+**Extended emission needs a scale-sensitive deconvolver (Stokes `I` and full-Stokes `IQUV`).**
+Hogbom models the sky as point components; on emission much larger than the
+beam (a supernova remnant, a radio halo, a nearby galaxy) it leaves the
+extended flux in the residual and the RMS reads high. That is a modelling
+failure, not noise. When the source is known or seen to be extended, use
+`deconvolver='multiscale'` with scales `round(k * B)` for `k = 0, 1, 3, 5`,
+where `B = beam_major_arcsec / {CELL}` from the Phase A seed pass (0 is a point
+component). **`deconvolver='multiscale'` works with `stokes='IQUV'` as well as
+`stokes='I'`** -- do NOT revert an extended full-Stokes `IQUV` continuum image
+to single-scale `deconvolver='hogbom'`. Or use `deconvolver='asp'` last, only
+when multiscale still leaves extended flux in the residual (`asp` chooses its
+own scales but is expensive; `ms_tclean` warns). Which one is a judgment (T3);
+state it in the report.
 
-Order: a `hogbom` first pass, then `multiscale` with `scales` (`ms_tclean`
-takes them, in pixels, 0 first). `asp` chooses its own scales but is expensive
-(`ms_tclean` warns): use it last, only when multiscale still leaves extended
-flux in the residual.
+Order: a shallow `hogbom` Phase A seed pass (`usemask='pb'`), then masked
+`multiscale` with `scales` (`ms_tclean` takes them in pixels, 0 first) and a
+native CASA `.mask` from `ms_make_mask`.
 
 **Masking (physics-driven PyBDSF mask-growing + deep-clean loop).** `ms_tclean`
-supports `usemask='pb'` (initial pass) and `usemask='user'` with a native CASA
-`.mask` built by `ms_make_mask` (PyBDSF island detection on the flat-noise
-`.image`, with `PB < pb_level` blanked). Do **not** use CASA's automatic masking
+supports `usemask='pb'` (Phase A seed pass only) and `usemask='user'` with a
+native CASA `.mask` built by `ms_make_mask` (PyBDSF island detection on the
+flat-noise `.image`, with `PB < pb_level` blanked). **`ms_make_mask` works on
+both Stokes `I` and 4-Stokes `IQUV` `.image` cubes**: on multi-Stokes images it
+automatically extracts the Stokes `I` plane for PyBDSF island detection and
+broadcasts the resulting boolean `.mask` across all Stokes planes (matching the
+4-Stokes image shape and `coordsys`, and combining cleanly with either 1-Stokes
+or 4-Stokes `prior_mask` / `.pb`). Do **not** use CASA's automatic masking
 (`usemask='auto-multithresh'`): it is slow and generates poor masks, and
 `ms_tclean` rejects it.
 
-For continuum target imaging (compact or extended, single-pointing or mosaic),
-separate masking from deep cleaning into three physics-driven phases instead of
-stopping after an arbitrary fixed pass count:
+For continuum target imaging (compact or extended, single-pointing or mosaic,
+Stokes `I` or `IQUV`), separate masking from deep cleaning into three
+physics-driven phases instead of stopping after an arbitrary fixed pass count:
 
-1. **Phase A -- Initial shallow pass (`usemask='pb'`, `savemodel='none'`):** Run
-   the first `hogbom` (or `mtmfs`, `nterms=2`, `specmode='mfs'` when
-   `fractional_span > 0.2`) pass (`<name>_hogbom` or `<name>_mtmfs_init`) with
+1. **Phase A -- Initial shallow seed pass (`usemask='pb'`, `savemodel='none'`):**
+   Phase A is **strictly a seed pass** to measure the restoring beam / `scales`
+   and seed the first PyBDSF mask -- never deliver Phase A as the final science
+   image when extended structure or elevated residuals remain. Run the first
+   `hogbom` (or `mtmfs`, `nterms=2`, `specmode='mfs'` when
+   `fractional_span > 0.2` and `stokes='I'`) pass (`<name>_hogbom` or
+   `<name>_mtmfs_init`) with `datacolumn={DATACOLUMN}`,
    `phasecenter={PHASECENTER}` on multi-pointing mosaics, `spw={SURVIVING_SPWS}`,
    `savemodel='none'` (never pay the `MODEL_DATA` write cost on an initial
    shallow pass), `pblimit=-0.01` on mosaics (`-0.1` single-pointing), explicit
@@ -293,17 +319,19 @@ keeping the clean boundary inside the primary beam:
   `residual_outer_pb_peak_j2000` (measured in `0 < PB < pb_level`) to detect
   offending outer-PB sources.
 
-**Quick-look (`usemask='pb'`) pass vs. Delivered Noise-Limited Science Image.**
-An initial shallow `usemask='pb'` pass (Phase A) is a **quick-look image only**
--- NOT a finished science deliverable whenever uncleaned source flux or elevated
-noise remains. Before declaring target imaging complete, ALL THREE criteria
-below must be met:
+**Quick-look seed (`usemask='pb'`, `hogbom`) pass vs. Delivered Noise-Limited Science Image.**
+An initial shallow `usemask='pb'` pass (Phase A) is **strictly a seed / quick-look
+image** -- NEVER deliver it as the final science image when extended structure,
+uncleaned source flux, or elevated residual-to-off-source RMS remains (applies
+equally to Stokes `I` and full-Stokes `IQUV`). Before declaring target imaging
+complete, ALL THREE criteria below must be met:
 - **(a) Hard convergence:** `converged == True` (`stopcode in (2, 8)`) on the
   final delivered image.
 - **(b) Masked deep clean required when quick-look is not noise-limited:** Run
-  Phase B (`ms_make_mask` + `usemask='user'` deconvolver pass, plus Phase C if
-  needed) whenever the initial pass has `residual_in_model_rms_ratio > 1.5` (or
-  `residual_in_to_out_rms_ratio > 1.5`) **OR** `residual_rms_jy > 1.3 * thermal_rms_jy`.
+  Phase B (`ms_make_mask` + `usemask='user'` with `deconvolver='multiscale'` /
+  `mtmfs`, plus Phase C if needed) whenever the initial pass shows extended
+  emission, `residual_in_model_rms_ratio > 1.5` (or
+  `residual_in_to_out_rms_ratio > 1.5`), **OR** `residual_rms_jy > 1.3 * thermal_rms_jy`.
   Do NOT stop after Phase A just because `usemask='pb'` converged (`stopcode=8`).
 - **(c) Quantitative outer-PB baby-peel probe trigger:** Whenever
   `residual_outer_pb_peak_snr >= 20` **AND** science-PB RMS (`residual_out_mask_rms_jy`,
@@ -659,6 +687,7 @@ ms_tclean(
     ms_path      = {VIS},
     imagename    = {WORKDIR}/{imagename},
     field        = {TARGET_FIELD},
+    datacolumn   = {DATACOLUMN},         # 'corrected' (default) after applycal; 'data' on pre-calibrated split MSs
     spw          = {SURVIVING_SPWS},     # surviving clean continuum SPWs from postcal (or '')
     phasecenter  = {PHASECENTER},        # MANDATORY on multi-pointing mosaics: mosaic_groups[].bbox_center_j2000 (J2000 d/m/s or '.' for Dec, never ':' or FK5; or int field ID)
     psfphasecenter = '',                 # optional: int central_field_id (or central_field_name, converted to int for CASA) or J2000 direction on hollow mosaics (central_field_offset_arcmin > 0.5 * pb_fwhm)

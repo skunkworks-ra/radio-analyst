@@ -92,7 +92,7 @@ CASA uses a defined vocabulary for scan intents. The most common:
 | `CALIBRATE_BANDPASS#ON_SOURCE` | Bandpass shape calibration |
 | `CALIBRATE_PHASE#ON_SOURCE` | Complex gain (phase + amplitude) calibration |
 | `CALIBRATE_DELAY#ON_SOURCE` | Antenna-based delay calibration |
-| `CALIBRATE_POLARIZATION#ON_SOURCE` | D-term (leakage) calibration |
+| `CALIBRATE_POL_LEAKAGE#ON_SOURCE` | D-term (leakage) calibration |
 | `CALIBRATE_POL_ANGLE#ON_SOURCE` | Absolute polarisation angle calibration |
 | `OBSERVE_TARGET#ON_SOURCE` | Science target |
 | `SYSTEM_CONFIGURATION` | Slew, setup, dummy scan |

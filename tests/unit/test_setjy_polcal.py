@@ -48,6 +48,24 @@ class TestRunValidation:
         with pytest.raises(ComputationError, match="lookup failed"):
             run(real_ms_raw, "J9999+0000", str(workdir), reffreq_ghz=1.5)
 
+    @pytest.mark.parametrize("cal_name", ["3C84", "J0319+4130", "OQ208"])
+    def test_unpolarized_leakage_calibrator_raises_clear_error(
+        self, real_ms_raw, tmp_path, cal_name
+    ):
+        from ms_inspect.exceptions import ComputationError
+
+        workdir = _make_workdir(tmp_path)
+        with pytest.raises(ComputationError, match=r"unpolarized.*should not be passed"):
+            run(real_ms_raw, cal_name, str(workdir), reffreq_ghz=5.5)
+
+    def test_3c147_unpolarized_lband_raises_clear_error(self, real_ms_raw, tmp_path):
+        from ms_inspect.exceptions import ComputationError
+
+        workdir = _make_workdir(tmp_path)
+        # real_ms_raw spans 1.0-2.016 GHz where 3C147 has 0 polarization-angle nodes.
+        with pytest.raises(ComputationError, match=r"unpolarized.*should not be passed"):
+            run(real_ms_raw, "3C147", str(workdir), reffreq_ghz=1.5)
+
 
 def _run(real_ms_raw, tmp_path, **kw):
     workdir = _make_workdir(tmp_path)

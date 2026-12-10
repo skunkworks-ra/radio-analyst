@@ -113,7 +113,8 @@ directly in bash (not even for read-only inspection, diagnostics, or scratch-MS 
 
 | Placeholder | Source tool | What to extract |
 |---|---|---|
-| `{VIS}` | provided | full MS path (not calibrators.ms) |
+| `{VIS}` | provided | calibrated MS path (full MS after `applycal`, or a pre-calibrated split target MS; never `calibrators.ms`) |
+| `{DATACOLUMN}` | Step 0 | `'corrected'` (default) on full MSs after `applycal`; `'data'` on pre-calibrated/split MSs whose calibrated visibilities live in `DATA` (never run `applycal` with empty `gaintable=[]` to materialize `CORRECTED_DATA`) |
 | `{TARGET_FIELD}` | Step 0 | field **names**, comma-separated, e.g. `'SRC_C1,SRC_C2'` (never numeric IDs; 07 "Field selection") |
 | `{IS_MOSAIC}` | Step 0 | True if imaging multiple pointings together |
 | `{STOKES}` | Step 0 | `'IQUV'` if polcal ran, else `'I'` |
@@ -144,12 +145,24 @@ nothing; otherwise use the defaults below and state them in the report.
    target fields from `ms_field_list`: one mosaic when they are pointings of one
    source, one image per source when they are separate sources.
 
-2. **Stokes.** `'IQUV'` if polcal ran (skill 09), otherwise `'I'`. With the
-   wideband `mtmfs` path (Step 2), IQUV goes through the cube path below
-   ("Polarization frequency cubes"); the Stokes I `mtmfs` image stays the
-   headline.
+2. **Stokes.** `'IQUV'` if polcal ran (skill 09), otherwise `'I'`. Note that
+   `deconvolver='multiscale'` and `ms_make_mask` both support `stokes='IQUV'`
+   continuum MFS imaging directly (`ms_make_mask` builds the PyBDSF mask from
+   the Stokes I plane and broadcasts it across all Stokes planes). Only
+   wideband `deconvolver='mtmfs'` (`nterms > 1`) is Stokes-I-only: when
+   `mtmfs` is needed for wideband Stokes I, pair it with the `specmode='cube'`
+   `IQUV` path below ("Polarization frequency cubes").
 
-Record the values as `{TARGET_FIELD}`, `{IS_MOSAIC}`, and `{STOKES}`.
+3. **Data column (`{DATACOLUMN}`).** Use `datacolumn='corrected'` (the
+   default) on full MSs where `applycal` wrote `CORRECTED_DATA`. On a
+   pre-calibrated / split MS whose calibrated visibilities already live in
+   `DATA` (e.g. standard `split(datacolumn='corrected')` output with no
+   `CORRECTED_DATA` column), pass `datacolumn='data'` to `ms_tclean` (and
+   `datacolumn='DATA'` to `ms_spw_amp_severity`). **Never** run `applycal` with
+   empty `gaintable=[]` to copy `DATA` into `CORRECTED_DATA` (`parang=True`
+   would double-rotate parallactic angle, and empty `gaintable` is rejected).
+
+Record the values as `{TARGET_FIELD}`, `{IS_MOSAIC}`, `{STOKES}`, and `{DATACOLUMN}`.
 
 ---
 

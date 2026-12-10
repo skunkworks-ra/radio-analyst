@@ -450,11 +450,42 @@ def run(
     # Resolve epoch to the concrete catalogue key actually used (so the response
     # reports e.g. '2019' rather than the caller's None). Leave epoch untouched
     # when the calibrator is absent — the fitter raises the clean lookup KeyError.
-    from ms_inspect.util.pol_calibrators import lookup_pol
+    from ms_inspect.util.pol_calibrators import effective_role_at_band, lookup_pol
 
     _entry = lookup_pol(lookup_name)
     if _entry is not None:
         epoch = resolve_epoch(_entry, epoch, obs_year)
+        rows = _entry.epochs.get(epoch) or []
+        has_any_polangle = any(r.pol_angle_deg is not None for r in rows)
+        if rows and not has_any_polangle:
+            role_str = "/".join(_entry.role) if _entry.role else "unknown"
+            unpol_desc = (
+                "unpolarized / low-polarization leakage calibrator"
+                if _entry.single_scan_sufficient or _entry.role == ["leakage"]
+                else "source with no tabulated polarization-angle (EVPA) nodes"
+            )
+            raise ComputationError(
+                f"Calibrator {lookup_name!r} ({_entry.b1950_name}/{_entry.j2000_name}, "
+                f"role={role_str}) is an {unpol_desc} in the catalogue (0 polarization-angle "
+                f"nodes for epoch {epoch!r}) and should not be passed to ms_setjy_polcal. "
+                "ms_setjy_polcal applies only to polarized position-angle calibrators with "
+                "known EVPA (unpolarized leakage calibrators use Stokes I ms_setjy only).",
+                ms_path=ms_path,
+            )
+        if rows and pol_freq_range is not None:
+            lo, hi = pol_freq_range
+            in_band_pa = [r for r in rows if r.pol_angle_deg is not None and lo <= r.freq_ghz <= hi]
+            if (
+                not in_band_pa
+                and effective_role_at_band(_entry, reffreq_ghz, epoch=epoch) == "leakage_zero_pol"
+            ):
+                raise ComputationError(
+                    f"Calibrator {lookup_name!r} ({_entry.b1950_name}/{_entry.j2000_name}) is "
+                    f"unpolarized in the catalogue across {lo:.3f}--{hi:.3f} GHz (0 in-band "
+                    f"polarization-angle nodes for epoch {epoch!r}) and should not be passed to "
+                    "ms_setjy_polcal (unpolarized leakage calibrators use Stokes I ms_setjy only).",
+                    ms_path=ms_path,
+                )
     fit_nodes: dict = {}
     try:
         polindex, polangle = fit_pol_terms_from_catalogue(

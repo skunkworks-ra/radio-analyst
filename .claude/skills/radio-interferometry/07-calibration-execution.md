@@ -32,8 +32,8 @@ Fill every `{PLACEHOLDER}` from Phase 1–2 tool outputs before calling any solv
 
 | Placeholder | Source tool | What to extract |
 |---|---|---|
-| `{VIS}` | provided in prompt | absolute path to the calibrators MS (`{WORKDIR}/calibrators.ms`) |
-| `{FULL_MS}` | provided in prompt | absolute path to the full MS, which holds the target fields |
+| `{VIS}` | provided in prompt | absolute path to the MS used for solving (`{FULL_MS}` when precal ran in-place with `do_split=False`, or `{WORKDIR}/calibrators.ms` if a helper calibrators MS was split) |
+| `{FULL_MS}` | provided in prompt | absolute path to the full MS holding all calibrator and target fields |
 | `{FLUX_FIELD}` | `ms_field_list` | field name of the primary flux/bandpass calibrator |
 | `{BP_FIELD}` | `ms_field_list` | same as FLUX_FIELD unless a dedicated BP cal is present |
 | `{PHASE_FIELD}` | `ms_field_list` | field name(s) of phase calibrators, comma-separated |
@@ -759,8 +759,9 @@ solution is flagged. A large jump means the solutions are missing for much of a
 field — an antenna or scans lost in a solve — and the data behind it is gone.
 
 Around each of 7a, 7b and 7c, run `ms_flag_summary` on the fields that call
-writes, before and after it: on `{VIS}` for the calibrators, on `{FULL_MS}` for
-the target. Read `per_field.flag_fraction`.
+writes, before and after it: on `{FULL_MS}` (and `{VIS}` when a separate
+`calibrators.ms` was split) for the calibrators, and on `{FULL_MS}` for the
+target. Read `per_field.flag_fraction`.
 
 | Jump (after − before), any field | Action |
 |---|---|
@@ -770,11 +771,21 @@ the target. Read `per_field.flag_fraction`.
 One fully lost antenna of 26 adds about 4 points, so it does not trip this
 check; `ms_calsol_stats` `antennas_lost` names it.
 
+**Which MS receives calibrator `applycal` (7a and 7b):**
+- When precal ran in-place (`do_split=False`, so `{VIS} == {FULL_MS}`), every
+  calibrator call (7a, 7b) and target call (7c) runs directly on `{FULL_MS}`.
+- Even when a helper `{WORKDIR}/calibrators.ms` (`{VIS} != {FULL_MS}`) was
+  split for solving, also apply the calibrator calls (7a, 7b) to `{FULL_MS}`
+  whenever downstream inspection, imaging (e.g. point-source phase-calibrator
+  check), or deliverables expect calibrated `CORRECTED_DATA` across all fields
+  in `{FULL_MS}` -- applying calibrators only to `calibrators.ms` leaves
+  calibrator `CORRECTED_DATA` uncalibrated in `{FULL_MS}`.
+
 ### 7a — Flux calibrator
 
 ```
 ms_applycal(
-    ms_path    = {VIS},
+    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
     field      = {FLUX_FIELD},
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled],
     gainfield  = [''] * len(PRIORCALS) + ['', '', {FLUX_FIELD}],
@@ -797,7 +808,7 @@ calibrator's gain onto another calibrator, and never leave `gainfield=''` for
 
 ```
 ms_applycal(
-    ms_path    = {VIS},
+    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
     field      = <cal>,
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled],
     gainfield  = [''] * len(PRIORCALS) + ['', '', <cal>],

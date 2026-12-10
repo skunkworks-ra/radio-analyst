@@ -1410,7 +1410,14 @@ class ApplycalInput(BaseModel):
     field: str = Field(
         ..., description="CASA field selection to apply calibration to.", min_length=1
     )
-    gaintable: list[str] = Field(..., description="Ordered list of caltable paths to apply.")
+    gaintable: list[str] = Field(
+        ...,
+        description=(
+            "Ordered non-empty list of caltable paths to apply "
+            "(empty gaintable is rejected to prevent unintended parang rotation; "
+            "for pre-calibrated MSs with visibilities in DATA, pass datacolumn='data' to ms_tclean)."
+        ),
+    )
     workdir: str = Field(..., description="Output workdir.", min_length=1)
     gainfield: list[str] = Field(
         default_factory=list,
@@ -1443,6 +1450,18 @@ class ApplycalInput(BaseModel):
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
+
+    @field_validator("gaintable")
+    @classmethod
+    def _require_non_empty_gaintable(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError(
+                "gaintable is empty: do not call ms_applycal with no calibration tables "
+                "(parang=True would rotate parallactic angle without gain calibration; "
+                "if imaging a pre-calibrated MS with calibrated visibilities in DATA, "
+                "pass datacolumn='data' to ms_tclean instead)."
+            )
+        return v
 
 
 # ---------------------------------------------------------------------------
@@ -1875,6 +1894,13 @@ class TcleanInput(BaseModel):
         default=False,
         description="Downgrade undersized mosaic FOV and strict Nyquist (< 2.0 px/beam) hard errors to warnings.",
     )
+    datacolumn: Literal["corrected", "data"] = Field(
+        default="corrected",
+        description=(
+            "Visibility column to image: 'corrected' (default, after ms_applycal) or "
+            "'data' (for pre-calibrated split MSs whose calibrated visibilities live in DATA)."
+        ),
+    )
     execute: bool = Field(default=False, description="False writes script; True runs in-process.")
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -1989,6 +2015,7 @@ async def ms_tclean(params: TcleanInput) -> ToolResult:
         psfphasecenter=params.psfphasecenter,
         outlierfile=params.outlierfile,
         allow_geometry_override=params.allow_geometry_override,
+        datacolumn=params.datacolumn,
         execute=params.execute,
         debug=params.debug,
         debug_params=params.debug_params,
@@ -2041,8 +2068,9 @@ class MakeMaskInput(BaseModel):
 @mcp.tool(
     name="ms_make_mask",
     description=(
-        "Generate a native CASA .mask image from a flat-noise .image using PyBDSF island "
-        "detection (stop_at='isl', PB-blanked to avoid unblanked corner bias). Supports "
+        "Generate a native CASA .mask image from a flat-noise .image (Stokes I or 4-Stokes "
+        "IQUV) using PyBDSF island detection on the Stokes I plane (stop_at='isl', PB-blanked "
+        "to avoid unblanked corner bias) and broadcasting to the image's Stokes shape. Supports "
         "iterative mask updates via prior_mask (logical OR) and optional overlay PNG. "
         "Pass the resulting .mask to ms_tclean(usemask='user', mask=...)."
     ),

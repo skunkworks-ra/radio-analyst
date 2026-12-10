@@ -212,3 +212,33 @@ def test_cross_calibrator_gainfield_guard_scoped_to_g_and_t_jones(
             assert not any("Cross-calibrator gainfield" in w for w in res_non["warnings"]), (
                 f"Unexpected cross-cal warning for {viscal} with gainfield={gf!r}: {res_non['warnings']}"
             )
+
+
+def test_applycal_rejects_empty_gaintable(real_ms_raw, tmp_path):
+    import pytest
+    from pydantic import ValidationError
+
+    from ms_inspect.exceptions import ComputationError
+    from ms_modify import applycal
+    from ms_modify.server import ApplycalInput
+
+    wd = tmp_path / "work"
+    wd.mkdir()
+
+    with pytest.raises(ComputationError, match=r"gaintable is empty.*datacolumn='data'"):
+        applycal.run(
+            ms_path=real_ms_raw,
+            field="3C147",
+            gaintable=[],
+            workdir=str(wd),
+            parang=True,
+        )
+    assert not list(wd.glob("applycal_*.py"))
+
+    with pytest.raises(ValidationError, match=r"gaintable is empty.*datacolumn='data'"):
+        ApplycalInput(
+            ms_path=real_ms_raw,
+            field="3C147",
+            gaintable=[],
+            workdir=str(wd),
+        )

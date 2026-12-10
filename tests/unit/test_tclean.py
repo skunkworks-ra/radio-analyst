@@ -431,6 +431,58 @@ class TestCorrectedDataGuardrail:
         _, warnings = _run(tmp_path, real_ms_calibrated)
         assert not any("Could not verify" in w for w in warnings)
 
+    def test_datacolumn_data_succeeds_when_only_data_exists(self, tmp_path, real_ms_raw):
+        from ms_modify.server import TcleanInput
+        from ms_modify.tclean import run
+
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+        res = run(
+            real_ms_raw,
+            str(workdir / "split_img"),
+            field="0",
+            workdir=str(workdir),
+            datacolumn="data",
+            execute=False,
+        )
+        assert res["status"] == "ok"
+        script = Path(res["data"]["script_path"]["value"]).read_text()
+        assert "datacolumn   = 'data'," in script
+        assert not any("Could not verify" in w for w in res["warnings"])
+
+        # Schema validates datacolumn='data' and 'corrected'
+        inp = TcleanInput(
+            ms_path=real_ms_raw,
+            imagename=str(workdir / "split_img"),
+            field="0",
+            workdir=str(workdir),
+            datacolumn="data",
+        )
+        assert inp.datacolumn == "data"
+
+    def test_datacolumn_data_matches_data_spw_amp_severity_provenance(self, tmp_path, real_ms_raw):
+        from ms_inspect.util.stage_log import record_stage
+        from ms_modify.tclean import run
+
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+        record_stage(
+            str(workdir),
+            "spw_amp_severity",
+            real_ms_raw,
+            {"datacolumn": "DATA", "spw": "0"},
+        )
+        res = run(
+            real_ms_raw,
+            str(workdir / "split_img"),
+            field="0",
+            spw="0~1",
+            workdir=str(workdir),
+            datacolumn="data",
+            execute=False,
+        )
+        assert any("SPW provenance mismatch" in w for w in res["warnings"])
+
 
 class TestScalesAndAsp:
     def test_multiscale_scales_rendered(self, tmp_path, real_ms_calibrated):

@@ -295,6 +295,18 @@ def run(
     ms_str = str(p)
     casa_calls: list[str] = []
     warnings: list[str] = []
+
+    if not gaintable:
+        from ms_inspect.exceptions import ComputationError
+
+        raise ComputationError(
+            "gaintable is empty: do not call ms_applycal with no calibration tables "
+            "(parang=True would rotate parallactic angle without gain calibration; "
+            "if imaging a pre-calibrated MS with calibrated visibilities in DATA, "
+            "pass datacolumn='data' to ms_tclean instead).",
+            ms_path=ms_path,
+        )
+
     warnings.extend(describe_numeric_fields(ms_path, field))
     _validate_literal_fields(ms_path, ms_str, field)
 

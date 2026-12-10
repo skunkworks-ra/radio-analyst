@@ -410,6 +410,16 @@ carries the phase calibrator's pre-fluxscale amplitudes, so applying it leaves
 the target off the flux scale. The solves in Steps 2-4 may use `gain.G` as a
 prior; the final apply may not.
 
+**Which MS receives calibrator `applycal` (5a):**
+- When `do_split=False` (`{VIS} == {FULL_MS}`), apply every calibrator (5a) and
+  target (5b) directly in place to `{FULL_MS}`.
+- Even if a helper `calibrators.ms` (`{VIS} != {FULL_MS}`) was split for
+  solving, also apply calibrator solutions (5a) to `{FULL_MS}` whenever
+  downstream inspection or deliverables expect calibrated `CORRECTED_DATA`
+  across all fields in `{FULL_MS}` (applying calibrators only to
+  `calibrators.ms` leaves calibrator `CORRECTED_DATA` uncalibrated in
+  `{FULL_MS}`).
+
 ```
 POLTABLES = [kcross.K, dterms.D, polangle.X]
 POLFIELD  = ['', '', '']
@@ -419,7 +429,7 @@ POLINTERP = ['nearest', 'nearest', 'nearest']   # one solution each (solint='inf
 # one call per calibrator field, ALWAYS using its OWN gainfield=<calibrator field>
 # (NEVER transfer a phase cal's gain onto a distinct polarization-angle or leakage calibrator, and never leave gainfield='' on gain.fluxscaled!)
 ms_applycal(
-    ms_path    = {VIS},
+    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
     field      = <calibrator field>,
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled] + POLTABLES,
     gainfield  = [''] * len(PRIORCALS) + ['', '', <calibrator field>] + POLFIELD,
@@ -470,8 +480,8 @@ These are written alongside `delay.K`, `bandpass.B`, `gain.G` in `{WORKDIR}`.
 
 | Placeholder | Source |
 |---|---|
-| `{VIS}` | `{WORKDIR}/calibrators.ms` -- every solve, and the calibrator applies (5a) |
-| `{FULL_MS}` | the MS the run was given -- the target apply (5b) |
+| `{VIS}` | `{FULL_MS}` when `do_split=False`, or `{WORKDIR}/calibrators.ms` if a helper calibrators MS was split for solving |
+| `{FULL_MS}` | the full MS the run was given -- receives target apply (5b) and calibrator applies (5a) whenever full-MS `CORRECTED_DATA` is expected |
 | `{WORKDIR}` | the run's workdir |
 | `{ANGLE_CAL_FIELD}` | `ms_pol_cal_conditions` → `pol_angle_calibrator.field_name` |
 | `{LEAKAGE_CAL_FIELD}` | `ms_pol_cal_conditions` → `leakage_calibrator.source`, or a field you chose from `leakage_cal_candidates` (often the same as the angle cal) |

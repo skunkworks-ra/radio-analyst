@@ -861,3 +861,41 @@ class TestKcrossAndSignedCompactDelay:
             # Signed delay_median_ns directly distinguishes -8.5 ns vs +8.5 ns in both modes!
             assert d["delay_median_ns"]["flag"] == "COMPLETE"
             assert d["delay_median_ns"]["value"] == [[pytest.approx(-8.5)], [pytest.approx(8.5)]]
+
+
+class TestFparamPriorcalHandling:
+    @pytest.mark.parametrize(
+        ("fname", "viscal"),
+        [
+            ("gain_curves.gc", "EGainCurve Jones"),
+            ("opacities.opac", "TOpac Jones"),
+        ],
+    )
+    def test_fparam_only_priorcal_raises_structured_computation_error(
+        self, tmp_path, fname, viscal
+    ):
+        from ms_inspect.exceptions import ComputationError
+
+        tbl = tmp_path / fname
+        tbl.mkdir()
+        tb = _make_tb(keywords={"VisCal": viscal})
+        tb.colnames.return_value = [
+            "TIME",
+            "FIELD_ID",
+            "SPECTRAL_WINDOW_ID",
+            "ANTENNA1",
+            "FPARAM",
+            "FLAG",
+            "SNR",
+        ]
+        with (
+            patch("ms_inspect.tools.calsol_stats.open_table", return_value=tb),
+            pytest.raises(ComputationError) as exc_info,
+        ):
+            calsol_stats.run(str(tbl))
+
+        msg = str(exc_info.value)
+        assert "CPARAM" in msg
+        assert "FPARAM" in msg
+        assert viscal.replace(" Jones", "") in msg
+        assert "Available columns" in msg

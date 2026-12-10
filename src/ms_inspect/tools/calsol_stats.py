@@ -163,12 +163,21 @@ def _read_field_names(caltable_path: str) -> dict[int, str]:
     return {i: n for i, n in enumerate(names)}
 
 
-def _read_table_type(caltable_path: str) -> str:
-    """Read VisCal keyword and strip ' Jones' suffix."""
+def _read_table_type_and_cols(caltable_path: str) -> tuple[str, list[str]]:
+    """Read VisCal keyword (stripped of ' Jones') and main-table column names in one open."""
     with open_table(caltable_path) as tb:
         keywords = tb.getkeywords()
+        raw_cols = tb.colnames()
     viscal = keywords.get("VisCal", "")
-    return viscal.replace(" Jones", "").strip()
+    table_type = viscal.replace(" Jones", "").strip()
+    colnames = [str(c) for c in raw_cols] if isinstance(raw_cols, (list, tuple, set)) else []
+    return table_type, colnames
+
+
+def _read_table_type(caltable_path: str) -> str:
+    """Read VisCal keyword and strip ' Jones' suffix."""
+    table_type, _ = _read_table_type_and_cols(caltable_path)
+    return table_type
 
 
 def _read_axis_ids(caltable_path: str) -> tuple[list[int], list[int]]:
@@ -215,6 +224,21 @@ def _process_slice(
             snr = sub.getcol("SNR")  # [n_corr, n_chan, n_rows]
 
             param_col = "FPARAM" if _is_delay_type(table_type) else "CPARAM"
+            raw_sub_cols = sub.colnames()
+            sub_cols = (
+                [str(c) for c in raw_sub_cols]
+                if isinstance(raw_sub_cols, (list, tuple, set))
+                else []
+            )
+            if sub_cols and param_col not in sub_cols:
+                from ms_inspect.exceptions import ComputationError
+
+                raise ComputationError(
+                    f"Calibration table '{Path(caltable_path).name}' (VisCal='{table_type or 'unknown'}') "
+                    f"does not have expected column '{param_col}'. "
+                    f"Available columns: [{', '.join(sorted(sub_cols))}].",
+                    ms_path=caltable_path,
+                )
             param = sub.getcol(param_col)  # [n_corr, n_chan, n_rows]
         finally:
             sub.close()
@@ -545,8 +569,26 @@ def run(
     warnings: list[str] = []
 
     # --- metadata ---
-    table_type = _read_table_type(caltable_path)
+    table_type, colnames = _read_table_type_and_cols(caltable_path)
     casa_calls.append(f"tb.getkeywords() → VisCal='{table_type} Jones'")
+
+    expected_col = "FPARAM" if _is_delay_type(table_type) else "CPARAM"
+    if colnames and expected_col not in colnames:
+        from ms_inspect.exceptions import ComputationError
+
+        avail = ", ".join(sorted(colnames))
+        fparam_note = (
+            " (real-valued FPARAM table such as a gain-curve or opacity priorcal; "
+            "ms_calsol_stats computes complex CPARAM statistics for G/B/D/X tables "
+            "and delay FPARAM statistics for K/KCROSS tables)"
+            if "FPARAM" in colnames and expected_col == "CPARAM"
+            else ""
+        )
+        raise ComputationError(
+            f"Calibration table '{p.name}' (VisCal='{table_type or 'unknown'}') does not have "
+            f"expected column '{expected_col}'{fparam_note}. Available columns: [{avail}].",
+            ms_path=caltable_path,
+        )
 
     if table_type not in _SUPPORTED_TYPES:
         warnings.append(

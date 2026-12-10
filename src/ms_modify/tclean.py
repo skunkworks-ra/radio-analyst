@@ -57,6 +57,9 @@ VALID_USEMASKS = ("pb", "user")
 #: Allowed savemodel values in ms_tclean.
 VALID_SAVEMODELS = ("none", "virtual", "modelcolumn")
 
+#: Allowed visibility datacolumn values in ms_tclean.
+VALID_DATACOLUMNS = ("corrected", "data")
+
 #: Gridders that apply primary-beam mosaic/A-term gridding across pointings.
 _MOSAIC_GRIDDERS = ("mosaic", "awproject", "awp2")
 
@@ -590,6 +593,7 @@ def _collect_param_warnings(
     workdir_path: Path,
     ms_str: str,
     n_spw: int | None = None,
+    datacolumn: str = "corrected",
 ) -> tuple[list[str], list[str]]:
     """Pure parameter, outlierfile, stage_log, and live-PID preflight checks.
 
@@ -719,14 +723,17 @@ def _collect_param_warnings(
         )
 
     # Preflight warning: stage_log.jsonl target spectrum check + SPW provenance check.
+    expected_col = "CORRECTED_DATA" if datacolumn == "corrected" else "DATA"
     try:
         from ms_inspect.tools.workflow_status import _target_applied, _target_postcal_checked
         from ms_inspect.util.stage_log import read_stage_log
 
         entries = read_stage_log(workdir_path)
         ms_resolved = Path(ms_str).expanduser().resolve()
-        if _target_applied(entries, ms_resolved) and not _target_postcal_checked(
-            entries, ms_resolved
+        if (
+            datacolumn == "corrected"
+            and _target_applied(entries, ms_resolved)
+            and not _target_postcal_checked(entries, ms_resolved)
         ):
             warnings.append(
                 "Pre-imaging target spectrum check missing: stage_log.jsonl records applycal "
@@ -751,7 +758,7 @@ def _collect_param_warnings(
                 continue
             meas = entry.get("measurement") or {}
             col = str(meas.get("datacolumn", "CORRECTED_DATA")).upper()
-            if col != "CORRECTED_DATA":
+            if col != expected_col:
                 continue
             latest_sev = entry
 
@@ -1165,12 +1172,14 @@ def _build_tclean_kwargs(
     phasecenter: int | str = "",
     psfphasecenter: int | str = "",
     outlierfile: str = "",
+    datacolumn: str = "corrected",
 ) -> dict:
     """Single source of truth for tclean arguments shared by _build_script and execute=True."""
     kwargs: dict = {
         "vis": ms_str,
         "imagename": imagename,
         "field": field,
+        "datacolumn": datacolumn,
         "stokes": stokes,
         "specmode": specmode,
         "deconvolver": deconvolver,
@@ -1360,6 +1369,7 @@ def run(
     psfphasecenter: int | str = "",
     outlierfile: str = "",
     allow_geometry_override: bool = False,
+    datacolumn: str = "corrected",
     execute: bool = False,
     debug: bool = False,
     debug_params: dict | None = None,
@@ -1462,6 +1472,12 @@ def run(
             ms_path=ms_path,
         )
 
+    if datacolumn not in VALID_DATACOLUMNS:
+        raise ComputationError(
+            f"Unsupported datacolumn={datacolumn!r}; must be one of {list(VALID_DATACOLUMNS)}.",
+            ms_path=ms_path,
+        )
+
     if pbmask is None:
         pbmask = abs(pblimit)
 
@@ -1509,22 +1525,31 @@ def run(
         outlierfile_path = of_path
         outlierfile_str = str(of_path)
 
-    # Verify CORRECTED_DATA column exists.
+    # Verify target visibility column exists.
     # Open failure (casatools not installed, table locked) is non-fatal — add a warning.
     # Missing column is always fatal — tclean on uncalibrated data is a silent science error.
+    expected_col = "CORRECTED_DATA" if datacolumn == "corrected" else "DATA"
     col_names: list[str] = []
     try:
         with open_table(ms_str) as tb:
             col_names = list(tb.colnames())
-        casa_calls.append("tb.open(MS) → colnames() [CORRECTED_DATA check]")
+        casa_calls.append(f"tb.open(MS) → colnames() [{expected_col} check]")
     except Exception as exc:
-        warnings.append(f"Could not verify CORRECTED_DATA column: {exc}")
+        warnings.append(f"Could not verify {expected_col} column: {exc}")
 
-    if col_names and "CORRECTED_DATA" not in col_names:
+    if col_names and expected_col not in col_names:
         from ms_inspect.exceptions import InsufficientMetadataError
 
+        if datacolumn == "corrected":
+            missing_msg = (
+                "CORRECTED_DATA column not found in MS. Run ms_applycal before imaging "
+                "(or pass datacolumn='data' if imaging a pre-calibrated split MS whose "
+                "calibrated visibilities live in DATA)."
+            )
+        else:
+            missing_msg = "DATA column not found in MS."
         raise InsufficientMetadataError(
-            "CORRECTED_DATA column not found in MS. Run ms_applycal before imaging.",
+            missing_msg,
             ms_path=ms_path,
         )
 
@@ -1571,6 +1596,7 @@ def run(
         workdir_path=workdir_path,
         ms_str=ms_str,
         n_spw=n_spw,
+        datacolumn=datacolumn,
     )
     all_errors = param_errors + geo_errors
     if all_errors:
@@ -1614,6 +1640,7 @@ def run(
         phasecenter=resolved_phasecenter,
         psfphasecenter=resolved_psfphasecenter,
         outlierfile=outlierfile_str,
+        datacolumn=datacolumn,
     )
 
     script_file = _script_path(workdir_path, imagename)
