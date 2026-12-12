@@ -788,24 +788,23 @@ The FLAG column of a large MS (VLA wideband, MeerKAT 32k channel mode) can be te
 
 ### 7.1 All Tools
 
-Every tool response is a JSON object with this envelope:
+Every tool response on the MCP wire is a JSON object with this symmetric envelope (`data` holds bare JSON values directly; non-`COMPLETE` or annotated fields appear in `field_flags`; `provenance` is written to `events.jsonl` rather than the wire):
 
 ```json
 {
   "tool": "ms_antenna_list",
   "ms_path": "/data/obs/target.ms",
   "status": "ok",
-  "completeness_summary": "COMPLETE",
-  "data": { ... },
-  "warnings": [],
-  "provenance": {
-    "casa_calls": ["tb.open(ANTENNA)", "tb.getcol(NAME, STATION, POSITION, DISH_DIAMETER, MOUNT)"],
-    "casa_version": "6.6.1"
-  }
+  "completeness_summary": "SUSPECT",
+  "data": { "n_antennas": 27, "dish_diameter_m": 25.0, "..." : "..." },
+  "field_flags": {
+    "antennas[*].x_m": { "flag": "SUSPECT", "note": "Position is (0,0,0)" }
+  },
+  "warnings": []
 }
 ```
 
-`completeness_summary` is the worst-case flag across all fields: if any field is `SUSPECT`, the summary is `SUSPECT`.
+`completeness_summary` is the worst-case flag across all fields: if any field is `SUSPECT`, the summary is `SUSPECT`. The dispatch parent also sets at least `SUSPECT` when CASA logged a SEVERE line inside a casatasks task during the call (lines in `casa_severe`, plus a warning); some tasks log SEVERE and still succeed.
 
 `warnings` is a list of strings for non-fatal issues (e.g. "2 antennas have placeholder positions").
 
@@ -863,7 +862,7 @@ On tool error:
 **Phase 1 (Layers 1 & 2): 13 tools** — the tables above plus `ms_flag_preflight`.
 
 > **Note on scope.** This design document was originally written for Phase 1
-> (Layers 1 & 2) only. The `ms_inspect` server has since grown to **34 tools**
+> (Layers 1 & 2) only. The `ms_inspect` server has since grown to **39 tools**
 > as later calibration/imaging phases were implemented, and the read-only
 > contract now spans the whole reduction. The remaining `ms_inspect` tools are
 > catalogued below; `ms_modify` (§8b) and `ms_create` (§8c) are full MCP servers
@@ -875,6 +874,7 @@ On tool error:
 | Tool | Primary CASA API | Key derived quantities |
 |------|-----------------|----------------------|
 | `ms_flag_preflight` | tb → FLAG shape/rows (no read) | Row count, data volume, runtime estimate, recommended `n_workers` |
+| `ms_antenna_amp_stats` | tb → DATA/CORRECTED_DATA/MODEL_DATA (chunked per DDID) | Per-antenna parallel-hand `amp_median`, `amp_min`, `amp_max`, `amp_p95`, `ratio_to_array_median` (dead/hot unflagged antenna check) |
 
 ### Calibration inspection
 
@@ -907,12 +907,14 @@ On tool error:
 | `ms_pol_cal_conditions` | Pol calibrator identification, catalogue properties at the observed band, and per-field parallactic-angle spread ranked; no verdict |
 | `ms_residual_stats` | CORRECTED − MODEL amplitude distribution per SpW (pre-rflag threshold guide) |
 | `ms_corrected_stats` | Per-field parallel-hand amplitude + phase RMS of a data column, vector-averaged over the channel range (post-applycal sanity) |
+| `ms_vis_amp_time_stats` | Per-integration visibility amplitude summary (`median_amp`, `median_npts`, `top_outliers`) over a selected data column |
 | `ms_phase_cal_lookup` | Cross-match a sky position against the NRAO VLA phase-calibrator catalog; nearest source, flux, UV limits, per-config quality codes |
 
 ### Imaging inspection
 
 | Tool | What it returns |
 |------|----------------|
+| `ms_radiometer_estimate` | VLA OSS Eq. 1 radiometer thermal noise (`thermal_rms_jy`, `sefd_jy`, `eff_bw_hz`, `on_source_s`, `n_ant_unflagged`, `weighting_factor`) |
 | `ms_image_stats` | Robust MAD-based RMS, peak, dynamic range, restoring beam, per-plane detection verdict for cubes / IQUV |
 
 ### Pipeline / workflow
@@ -926,15 +928,17 @@ On tool error:
 | Tool | What it returns |
 |------|----------------|
 | `ms_casa_task_lookup` | A CASA task's casadocs API page and casa6 source-file URLs from a bundled index (no fetch; the caller fetches). `NOT_FOUND` if the task is not in the index |
+| `ms_casa_task_spec` | Parameters of a CASA task, read from the checked-in task schemas (casatasks XML translated for the pinned CASA version) |
+| `ms_casa_tool_spec` | Methods of an installed casatools class (v1: `table`) by introspection, with the tier `ms_casa_tool` gives each |
 
-**Total `ms_inspect`: 34 tools.**
+**Total `ms_inspect`: 39 tools.**
 
 ---
 
 ## 8b. Write Utilities (ms_modify)
 
 The companion `ms_modify` package **writes** to the MS. It is a full FastMCP
-server in its own right (`ms_modify.server`, port 8001) exposing **17 tools**;
+server in its own right (`ms_modify.server`, port 8001) exposing **20 tools**;
 the same functions are also callable programmatically by skills and scripts
 (e.g. for metadata repair before calibration can proceed).
 
@@ -957,6 +961,9 @@ the same functions are also callable programmatically by skills and scripts
 | `ms_fluxscale` | Bootstrap flux scale from a flux standard |
 | `ms_applycal` | Apply caltables; write CORRECTED_DATA |
 | `ms_tclean` | Generate (and optionally execute) a validated tclean imaging script |
+| `ms_make_mask` | Generate a native CASA `.mask` image from a flat-noise `.image` via PyBDSF island detection (PB-blanked, supports iterative `prior_mask` union) |
+| `ms_casa_task` | Run a CASA task that has no dedicated tool, through the generic guard (outputs in workdir, `.attemptN`, script) |
+| `ms_casa_tool` | Call casatools methods (v1: `table`) for debugging: read-only by default, `allow_write=True` for a deep copy in the workdir and edits to that copy only |
 
 All modify tools default to `execute=False` (emit a reviewable script) and
 accept `execute=True` to run in-process.
@@ -974,7 +981,8 @@ the reduction. It is a FastMCP server (`ms_create.server`, port 8002) with
 | `ms_sdm_summary` | Pre-conversion ASDM inspection (read-only, no casatools): telescope, band, per-SPW line/continuum, sources + intents, scan balance |
 | `ms_import_asdm` | Convert ASDM → MS (`ocorr_mode='co'`, `savecmds=True`, `applyflags=False`); writes `import_asdm.py` + `.flagonline.txt` |
 | `ms_reduction_log` | Working-calls ledger: shuttle known-good calls into a per-reduction JSONL recipe (`append`/`render`/`list`) |
-| `ms_report` | HTML report from the workdir: model-written sections, ledger with keep boxes, open items, replay script, plots, one image plane |
+| `ms_record_stage_decision` | Validate and write `{workdir}/orchestrator/{seq:02d}_{stage}_try{try}.json` directly as a tool call |
+| `ms_report` | HTML report from the workdir: model-written sections, ledger with keep boxes, replay script, plots, one image plane |
 
 ---
 
@@ -990,7 +998,7 @@ downstream calibration tools see real intents.
 
 **Intent assignment pipeline:**
 1. Primary calibrator catalogue match (`calibrators.lookup`) → flux/bandpass intents
-2. VLA calibrator positional cross-match (`phase_cal_catalog.cone_search`, 5 arcsec radius) → phase intent
+2. VLA calibrator positional cross-match (`phase_cal_catalog.cone_search`, `IDENTITY_ARCSEC` radius) → phase intent
 3. No match → `OBSERVE_TARGET#ON_SOURCE`
 
 **Guard:** If ≥50% of fields already have non-empty intents, raises

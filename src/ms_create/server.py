@@ -14,20 +14,40 @@ import os
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Field
 
-from ms_create import __version__, import_asdm, reduction_log, report, sdm_summary
-from ms_inspect.util.dispatch import ToolResult, run_tool
+from ms_create import (
+    __version__,
+    import_asdm,
+    reduction_log,
+    report,
+    sdm_summary,
+    stage_decision,
+)
+from ms_inspect.util.dispatch import (
+    CASA_LOG_NOTE,
+    TOOL_AUTHORITY_NOTE,
+    ToolResult,
+    run_tool,
+    strip_schema_titles,
+)
 from ms_inspect.util.logs import init_server_logging
 
 # ---------------------------------------------------------------------------
 # Server initialisation
 # ---------------------------------------------------------------------------
+_mcp_host = os.environ.get("RADIO_MCP_HOST", "127.0.0.1")
+_mcp_port = int(os.environ.get("RADIO_MCP_PORT", "8002"))
+
 mcp = FastMCP(
     "radio_ms_create",
     instructions=(
         "Radio interferometric Measurement Set ingestion utilities. "
         "Tools in this server create new files on disk. "
+        f"{TOOL_AUTHORITY_NOTE}"
+        f"{CASA_LOG_NOTE}"
         f"Version: {__version__}"
     ),
+    host=_mcp_host,
+    port=_mcp_port,
 )
 
 
@@ -64,10 +84,7 @@ class ImportASDMInput(BaseModel):
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write import_asdm.py to workdir and return. "
-            "If True, run importasdm in-process."
-        ),
+        description="False writes script; True runs in-process.",
     )
 
 
@@ -120,6 +137,14 @@ class ReportInput(BaseModel):
         default="", description="What the result does not support; checks skipped and why."
     )
     image_path: str = Field(default="", description="CASA image to show (plane 0). Optional.")
+    reuse_saved: bool = Field(
+        default=False,
+        description=(
+            "Rebuild with the narrative saved by the previous call (report_inputs.json); "
+            "fields given here replace the saved ones. Default False: the narrative is "
+            "exactly what this call passes."
+        ),
+    )
 
 
 class SDMSummaryInput(BaseModel):
@@ -131,6 +156,43 @@ class SDMSummaryInput(BaseModel):
             "Path to the SDM directory (contains ASDM.xml) or a wrapper "
             "directory containing exactly one SDM."
         ),
+    )
+
+
+class RecordStageDecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    seq: int = Field(..., ge=1, description="Sequential stage-attempt number starting at 1.")
+    stage: str = Field(
+        ...,
+        description="Stage name: import|inspect|precal|calibrate|polcal|image|postcal|selfcal|image_iquv.",
+    )
+    attempt: int = Field(
+        ...,
+        alias="try",
+        ge=1,
+        le=5,
+        description="Attempt counter (1..5) for this stage.",
+    )
+    workdir: str = Field(..., min_length=1, description="Existing reduction workdir path.")
+    decision: str = Field(..., description="Decision: next|retry|stop_ask_user.")
+    deciding_metric: str = Field(
+        ...,
+        min_length=1,
+        description="Exact '<tool>.<field> = <value> vs <threshold> (<source>)' from tool output.",
+    )
+    reason: str = Field(
+        ...,
+        min_length=1,
+        description="1-2 sentences stating which check decided it (and on retry, what changes next).",
+    )
+    debug_directive: dict | None = Field(
+        default=None,
+        description="null, or {'call': '<tool>', 'params': {...}} when debug: allowed on retry.",
+    )
+    png_reviewed: str | None = Field(
+        default=None,
+        description="null on non-imaging stages; 1-sentence PNG summary on image/selfcal/image_iquv (or 'not_viewed').",
     )
 
 
@@ -216,9 +278,8 @@ async def ms_reduction_log(params: ReductionLogInput) -> ToolResult:
     name="ms_report",
     description=(
         "Write <workdir>/report.html: your summary, decisions and caveats, the ledger as a "
-        "table with a keep box per step (composes keep_steps for the replay), the reduce "
-        "hook's open items, links to the HTML plots in the workdir, and one image plane. "
-        "Re-run to rebuild it."
+        "table with a keep box per step (composes keep_steps for the replay), links to the "
+        "HTML plots in the workdir, and one image plane. Re-run to rebuild it."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": False},
 )
@@ -234,7 +295,7 @@ async def ms_report(params: ReportInput) -> ToolResult:
         params.image_path: CASA image to show (plane 0). Optional.
 
     Returns:
-        JSON envelope with report_path, n_steps, n_open_items, plots, image.
+        JSON envelope with report_path, n_steps, plots, image.
     """
     return await _run_tool(
         report.run,
@@ -243,6 +304,34 @@ async def ms_report(params: ReportInput) -> ToolResult:
         params.decisions,
         params.caveats,
         params.image_path,
+        params.reuse_saved,
+    )
+
+
+@mcp.tool(
+    name="ms_record_stage_decision",
+    description=(
+        "Record one orchestrator stage decision to "
+        "<workdir>/orchestrator/{seq:02d}_{stage}_try{try}.json. "
+        "Call this tool after checking every stage attempt instead of emitting "
+        "prose <stage_decision> XML."
+    ),
+    annotations={"readOnlyHint": False, "destructiveHint": False},
+)
+async def ms_record_stage_decision(params: RecordStageDecisionInput) -> ToolResult:
+    """Validate and persist one orchestrator stage decision JSON record."""
+    return await _run_tool(
+        stage_decision.run,
+        params.seq,
+        params.stage,
+        params.attempt,
+        params.workdir,
+        params.decision,
+        params.deciding_metric,
+        params.reason,
+        params.debug_directive,
+        params.png_reviewed,
+        _lock_path=params.workdir,
     )
 
 
@@ -287,16 +376,21 @@ async def ms_import_asdm(params: ImportASDMInput) -> ToolResult:
     )
 
 
+strip_schema_titles(mcp)
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 def main() -> None:
     init_server_logging("ms-create")
     transport = os.environ.get("RADIO_MCP_TRANSPORT", "stdio").lower()
-    port = int(os.environ.get("RADIO_MCP_PORT", "8002"))
 
     if transport == "http":
-        mcp.run(transport="streamable-http", host="127.0.0.1", port=port)
+        if hasattr(mcp, "settings"):
+            mcp.settings.host = os.environ.get("RADIO_MCP_HOST", _mcp_host)
+            mcp.settings.port = int(os.environ.get("RADIO_MCP_PORT", str(_mcp_port)))
+        mcp.run(transport="streamable-http")
     else:
         mcp.run(transport="stdio")
 

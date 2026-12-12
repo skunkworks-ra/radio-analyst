@@ -19,7 +19,7 @@ jobs:
           cache: true
 
       - name: Lint and format check
-        run: pixi run check
+        run: pixi run --frozen check
 
   plugin-validate:
     runs-on: ubuntu-latest
@@ -62,11 +62,20 @@ jobs:
       # needs EVP_md2, which failed to import on Ubuntu when casatools was
       # pip-installed after activation; commit 1146093 fixed the plugin smoke
       # test by resolving it through the lock instead.) osx-arm64 has no
-      # casatools in the lock, so install it with pip, as the plugin's
-      # environment build does on macOS.
+      # casatools in the lock, so install the pinned version with pip, as the
+      # plugin's environment build does on macOS. The pin must equal the task
+      # schemas' casatasks_version (tests/unit/test_casa_schemas.py).
       - name: Install casatools and casatasks (macOS, as the plugin does)
         if: runner.os == 'macOS'
-        run: pixi run pip install casatools casatasks
+        run: pixi run --frozen pip install "casatools==6.7.6.14" "casatasks==6.7.6.14"
+
+      # pixi.lock has bdsf for linux-64 only; macOS pip-installs the wheel, as
+      # the plugin's environment build does. The pin must equal RA_BDSF_VERSION
+      # in scripts/plugin/env-lib.sh (tests/unit/test_plugin_env_scripts.py).
+      - name: Install bdsf (macOS, as the plugin does)
+        if: runner.os == 'macOS'
+        run: |
+          pixi run --frozen pip install "bdsf==1.14.1" --only-binary=:all:
 
       - name: Import casatools
         # A failure here is a user-facing break, not a test problem: the
@@ -74,11 +83,43 @@ jobs:
         # pixi run, as below.
         run: |
           mkdir -p ~/.casa/data
-          pixi run python -c "import casatools, casatasks; print('casatools', casatools.version_string())"
+          pixi run --frozen python -c "import casatools, casatasks; print('casatools', casatools.version_string())"
+          pixi run --frozen python -c "import bdsf; from importlib.metadata import version; print('bdsf', version('bdsf'))"
 
       - name: Run unit tests
         # mkdir must be in the same run block as pixi run: separate steps put
         # the dir and the test process in different uid namespaces.
         run: |
           mkdir -p ~/.casa/data
-          pixi run test-unit
+          pixi run --frozen test-unit
+
+  # The plugin's build when pixi is missing: a uv venv from requirements-uv.txt.
+  uv-build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv (no pixi on this runner)
+        run: |
+          pipx install "uv==0.13.5"
+          ! command -v pixi
+
+      - name: Build the plugin environment with uv
+        run: |
+          mkdir -p ~/.casa/data
+          CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/plugin-data" bash scripts/plugin/ensure-env.sh --build \
+            || { cat "$RUNNER_TEMP/plugin-data/build.log"; exit 1; }
+
+      - name: Start each MCP server
+        run: |
+          req='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          for s in serve serve-modify serve-create; do
+            out="$(echo "$req" | CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/plugin-data" bash "scripts/plugin/$s.sh")"
+            grep -q '"result"' <<<"$out"
+            echo "$s ok"
+          done

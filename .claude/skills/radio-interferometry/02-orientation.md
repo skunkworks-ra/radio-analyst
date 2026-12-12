@@ -92,7 +92,7 @@ CASA uses a defined vocabulary for scan intents. The most common:
 | `CALIBRATE_BANDPASS#ON_SOURCE` | Bandpass shape calibration |
 | `CALIBRATE_PHASE#ON_SOURCE` | Complex gain (phase + amplitude) calibration |
 | `CALIBRATE_DELAY#ON_SOURCE` | Antenna-based delay calibration |
-| `CALIBRATE_POLARIZATION#ON_SOURCE` | D-term (leakage) calibration |
+| `CALIBRATE_POL_LEAKAGE#ON_SOURCE` | D-term (leakage) calibration |
 | `CALIBRATE_POL_ANGLE#ON_SOURCE` | Absolute polarisation angle calibration |
 | `OBSERVE_TARGET#ON_SOURCE` | Science target |
 | `SYSTEM_CONFIGURATION` | Slew, setup, dummy scan |
@@ -114,7 +114,7 @@ Key implications:
 - **Calibration:** all mosaic pointings share the same calibration solutions —
   do not calibrate each pointing independently.
 - **Primary beam:** the mosaic footprint must be planned around the primary beam
-  FWHM: θ_pb ≈ 1.02 λ / D where D is the dish diameter.
+  FWHM: θ_pb ≈ 1.15 λ / D for tapered Cassegrain dishes (vs 1.02 λ / D for an untapered uniform disk), where D is the dish diameter (use D_min on heterogeneous arrays; matches the sizing formula in 11-imaging.md).
   VLA (25 m): L-band θ_pb ≈ 27 arcmin.
   MeerKAT (13.5 m): L-band θ_pb ≈ 58 arcmin.
   uGMRT (45 m): L-band θ_pb ≈ 25 arcmin.
@@ -131,3 +131,4 @@ Key implications:
 | `total_duration_s < 600` | Very short track | Note that UV coverage and sensitivity will be poor |
 | All fields have `intents == []` and no catalogue match | UVFITS import from old system | Use field names as sole guide; flag all intents as UNAVAILABLE |
 | `n_spw == 1` and `n_channels == 1` | Heavily time-and-frequency averaged | No spectral analysis or per-channel bandpass possible |
+| Low flag fraction, but an antenna has `ratio_to_array_median << 0.1` in `ms_antenna_amp_stats(field=<cal>, datacolumn='DATA')` | Dead or parked antenna left unflagged (`FLAG=False`) | Do not infer dead antennas from row counts alone; verify with `ms_antenna_amp_stats` on calibrator scans and note for flagging / refant exclusion (see `03-instrument-sanity.md`) |

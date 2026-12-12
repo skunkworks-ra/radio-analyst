@@ -8,7 +8,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
 A Claude Code plugin for reducing radio interferometric data with CASA. It
-gives Claude 55 tools across three MCP servers, the reasoning of an
+gives Claude 64 tools across three MCP servers, the reasoning of an
 experienced interferometrist (skills), and step-by-step workflows (slash
 commands) for VLA/JVLA/EVLA, MeerKAT, and uGMRT Measurement Sets, from a raw
 ASDM to a first image.
@@ -50,7 +50,7 @@ report when a check fails. The commands are namespaced by the plugin:
 
 | Command | Takes you from → to |
 |---|---|
-| `/radio-analyst:reduce <ms>` | Raw MS → first image in one run: inspect, pre-calibration, calibration, optional post-cal flagging and polarisation, imaging, then the report. |
+| `/radio-analyst:orchestrate <ms> workdir=<dir> online_flags=<path>\|none [stokes=I\|IQUV]` | Raw MS → first Stokes I image: a driver runs each stage (inspect, precal, calibrate, image, then post-cal flagging or selfcal when its checks call for them) in its own stage agent, checks every stage with read-only tools before the next starts, and writes the report. `stokes=IQUV` adds polarisation calibration after calibrate and an IQUV cube at the end. |
 | `/radio-analyst:inspect <ms>` | A new MS → a data-quality report with a go/no-go for calibration (orientation + instrument sanity, 12 tools, nothing written). |
 | `/radio-analyst:precal <ms>` | Imported MS → pre-calibrated calibrators: online flags, deterministic preflag, prior caltables (gain curves, opacity, requantizer, antenna positions), flux models, reference antenna, initial bandpass, residual RFI flagging. |
 | `/radio-analyst:calibrate <ms>` | Pre-calibrated MS → calibrated target: initial phase → delay → bandpass → gain → fluxscale → applycal, with solution statistics checked after every solve. |
@@ -73,18 +73,14 @@ A typical first session on a new VLA dataset:
 
 ### Keep a reproducible record
 
-As a reduction proceeds, Claude records each call that actually worked, with
-its exact parameters and the reason for it, in `reduction_log.jsonl` in the
-working directory. Ask for it back at any point, as a step list or as a single
-replay script. Dead ends stay out, so the log is the clean path through your
-data, not the search for it.
+As a reduction proceeds, every write tool automatically records its script,
+parameters, and outputs in `stage_log.jsonl` in the working directory. Ask for
+the ledger back at any point as a step list or as a single replay script
+(`ms_reduction_log`), with superseded retries deduplicated automatically.
 
 At the end, `/radio-analyst:report` turns the log into `report.html`: the steps
 with a keep box each (to choose which steps go into the replay script), the
-decisions and caveats, plots and the image. During a `/radio-analyst:reduce`
-run, a hook logs every tool call and, when Claude stops, lists the checks the
-reduction skipped and sends Claude back once to do them or explain why not. It
-never blocks a call.
+decisions and caveats, plots and the image.
 
 ---
 
@@ -106,9 +102,9 @@ the read-only tools.
 
 **Three servers, by what they can touch:**
 
-- **ms-inspect**: read-only inspection and diagnostics (34 tools).
-- **ms-modify**: flagging, calibration, imaging (17 tools, script-first).
-- **ms-create**: ASDM inspection and import, the reduction log and the report (4 tools).
+- **ms-inspect**: read-only inspection and diagnostics (39 tools).
+- **ms-modify**: flagging, calibration, imaging (20 tools, script-first).
+- **ms-create**: ASDM inspection and import, reduction log, stage decisions, and report (5 tools).
 
 ---
 
@@ -128,7 +124,8 @@ claude plugin install radio-analyst@radio-analyst
   The plugin does not install pixi for you. CI uses pixi v0.81.0; `pixi.lock`
   is lockfile version 7, so use a pixi that reads it.
 - Linux x86_64 or macOS arm64 (the platforms `pixi.toml` targets). On macOS,
-  casatools isn't in `pixi.lock`, so the environment build installs it with pip.
+  casatools isn't in `pixi.lock`, so the environment build installs the pinned
+  version (6.7.6.14) with pip.
 - Roughly 1 GB of free disk for the Python/CASA environment.
 
 **First run.** Start Claude Code. A `SessionStart` hook starts building the
@@ -200,7 +197,7 @@ Loaded automatically when relevant. No need to invoke them yourself.
 | `radio-interferometry` | Interferometrist reasoning across the reduction: band tables, intent vocabulary, elevation/PA/flag thresholds, calibrator science, failure modes and recovery, and the execution playbooks the commands follow. |
 | `ms-simulator` | Turns a conversational description into a `casatools.simulator` script and a validated MS. |
 | `casa-docs` | Answers CASA task and parameter questions from the fetched casadocs page or casa6 source, never from memory. |
-| `reduce` | The end-to-end run behind `/radio-analyst:reduce`: stages, checks before and after each step, and the contract (`stages.json`) the hook reconciles against. |
+| `orchestrate` | The end-to-end run behind `/radio-analyst:orchestrate`: the stage order, what each stage agent is given, the checks after each stage, retries, and a JSON record of every attempt. |
 | `report` | Builds the summary and `report.html` at the end of a reduction. |
 
 ### Tools
@@ -208,20 +205,20 @@ Loaded automatically when relevant. No need to invoke them yourself.
 The per-tool inventory is in [`design_docs/DESIGN.md`](design_docs/DESIGN.md)
 (§8 ms-inspect, §8b ms-modify, §8c ms-create). Summary:
 
-- **ms-inspect (34)**:
+- **ms-inspect (39)**:
   - Orientation (6): observation info, fields, scans, scan intents, SpWs, correlator setup.
-  - Instrument sanity (7): antennas, baselines, elevation and parallactic angle vs. time, shadowing, flag preflight, per-antenna flag fraction.
+  - Instrument sanity (8): antennas, baselines, elevation and parallactic angle vs. time, shadowing, flag preflight, per-antenna flag fraction, per-antenna visibility amplitude stats.
   - Calibration inspection (6): caltable statistics and detail, single and batch caltable plots, gaincal SNR prediction, caltable checks.
   - Pre-calibration checks (5): import, model, prior caltables, online flag stats, flag summary.
-  - Instrument and RFI (7): reference antenna ranking, RFI channel stats, SpW amplitude severity, pol-cal conditions, residual and corrected-data statistics, phase-calibrator lookup.
-  - Imaging (1): image RMS, peak, dynamic range, beam.
+  - Instrument and RFI (8): reference antenna ranking, RFI channel stats, SpW amplitude severity, pol-cal conditions, residual and corrected-data statistics, visibility amplitude vs. time stats, phase-calibrator lookup.
+  - Imaging and sensitivity (2): radiometer thermal noise estimate, image RMS/peak/dynamic range/beam.
   - Workflow state (1).
-  - CASA docs lookup (1).
-- **ms-modify (17)**: intents, preflag, prior caltables, setjy / pol setjy,
+  - CASA docs and task/tool specs (3).
+- **ms-modify (20)**: intents, preflag, prior caltables, setjy / pol setjy,
   initial bandpass, gaincal (incl. KCROSS), bandpass, polcal, fluxscale,
   applycal, residual and post-cal RFI flagging, caltable autoflag, manual flag
-  of a named MS selection, tclean.
-- **ms-create (4)**: ASDM summary, ASDM → MS import, reduction log, report.
+  of a named MS selection, tclean, PyBDSF CASA mask generation, guarded generic CASA task and tool runners.
+- **ms-create (5)**: ASDM summary, ASDM -> MS import, reduction log, stage decisions, report.
 
 ### Environment variables
 
@@ -243,7 +240,7 @@ Clone the repo and build the environment:
 ```bash
 git clone https://github.com/skunkworks-ra/radio-analyst.git
 cd radio-analyst
-pixi install && pixi run pip install casatools casatasks
+pixi install && pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf
 ```
 
 **Claude Desktop** launches each server itself and talks to it over stdio.
@@ -283,12 +280,12 @@ RADIO_MCP_TRANSPORT=http RADIO_MCP_PORT=8002 pixi run serve-create
 ### opencode
 
 [opencode](https://opencode.ai) gets the same tools, skills, workflow commands
-and reduce hook from a clone; there is no marketplace install. Build the
+and stage agents from a clone; there is no marketplace install. Build the
 environment as above, then start opencode from the repo directory:
 
 ```bash
 cd radio-analyst
-pixi install && pixi run pip install casatools casatasks   # once, before the first start
+pixi install && pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf   # once, before the first start
 opencode
 ```
 
@@ -298,8 +295,6 @@ What the clone provides:
   started by `scripts/plugin/serve*.sh` from the repo's pixi environment.
 - `.opencode/commands/radio-analyst-<name>.md` link to `.claude/commands/`.
 - `.claude/skills/` are picked up by opencode's `skill` tool.
-- `.opencode/plugins/reduce-hook.js` feeds opencode events to the same
-  `scripts/plugin/reduce_hook.py` the Claude Code plugin uses.
 
 How it differs from the Claude Code plugin:
 
@@ -307,10 +302,9 @@ How it differs from the Claude Code plugin:
 |---|---|---|
 | Install | `claude plugin install` | `git clone` |
 | Environment | built by the hook under `~/.claude/plugins/data/` | the repo's own `.pixi/`; pixi is needed every time a server starts |
-| First start | servers report "still being built" until done | run `pixi install` first: a cold install takes longer than the 60 s server timeout in `opencode.json` |
-| Commands | `/radio-analyst:reduce` | `/radio-analyst-reduce` |
+| First start | servers report "still being built" until done | run `pixi install` first: a cold install can exceed the 600 s server timeout in `opencode.json` |
+| Commands | `/radio-analyst:orchestrate` | `/radio-analyst-orchestrate` |
 | Python for generated scripts | given to Claude by the session-start hook | `pixi run python <script>` from the repo |
-| Stop hook | sends Claude back once with the open items | writes them to `.reduce_stop_reason`; nothing sends the model back in an interactive session |
 | Working directory | anywhere | the repo directory, so opencode finds `opencode.json` and `.opencode/` |
 
 Tested with opencode 1.19.0 in `scripts/dev/run-isolated.sh --harness opencode`,
@@ -328,8 +322,8 @@ of the plugin install.
 git clone https://github.com/skunkworks-ra/radio-analyst.git
 cd radio-analyst
 pixi install
-pixi run pip install casatools casatasks   # first time only
-pixi run install-mcp                       # removes a plugin install first, if any
+pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf   # first time only
+pixi run install-mcp   # removes a plugin install first, if any
 ```
 
 `install-mcp` (`scripts/dev/install-local.sh`) registers the three servers at
@@ -348,9 +342,10 @@ pixi run check         # ruff lint + format check (CI gate)
 claude plugin validate .claude-plugin/plugin.json
 ```
 
-[`CLAUDE.md`](CLAUDE.md) holds the contributor contract and conventions, and
-[`design_docs/DESIGN.md`](design_docs/DESIGN.md) the architecture. Read both
-before a non-trivial change.
+[`CLAUDE.md`](CLAUDE.md) holds the core contributor contract,
+[`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) the developer reference and tool
+inventory, and [`design_docs/DESIGN.md`](design_docs/DESIGN.md) the
+architecture. Read them before a non-trivial change.
 
 ---
 

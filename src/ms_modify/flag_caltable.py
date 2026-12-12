@@ -28,7 +28,7 @@ ms_calsol_stats reads):
 Gain tables (G, T) are flagged along time, so rflag needs enough solution
 intervals per antenna to have neighbours to compare against. With solint='inf'
 and a handful of scans there are only 2-3 points per antenna per field, and rflag
-flags real solutions (24A-376: 3C147 went 16% -> 28% flagged on 2 scans). The
+flags real solutions (observed: a flux calibrator went 16% -> 28% flagged on 2 scans). The
 tool counts solution intervals per (field, SpW, antenna) and reports them; when
 the median is below min_intervals (default 10) auto-routing refuses, and an
 explicit mode= override runs with a warning quoting the counts.
@@ -51,9 +51,13 @@ from ms_inspect.util.casa_context import open_table
 from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import response_envelope
 from ms_inspect.util.logs import write_script
+from ms_modify import debug_mode
 from ms_modify.manual_selection import validate_manual_selection
+from ms_modify.pathguard import next_script_path
 
 TOOL_NAME = "ms_flag_caltable"
+#: CASA tasks this tool calls; the valid debug_params keys (debug_mode.py).
+DEBUG_TASKS = ("flagdata",)
 
 # VisCal type (first token, ' Jones' stripped) → autoflag mode.
 _MODE_BY_TYPE: dict[str, str] = {
@@ -223,8 +227,11 @@ def _build_script(
     flagbackup: bool,
     selection: dict[str, str] | None = None,
     reason: str = "",
+    workdir: str = "",
 ) -> str:
     """Return a self-contained flag_caltable.py driver script."""
+    from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
+
     kwargs = _flag_kwargs(mode, sigma, selection or {})
     flag_kwargs = ", ".join(f"{k}={v!r}" for k, v in kwargs.items())
     if mode == "manual":
@@ -238,10 +245,19 @@ def _build_script(
         what = (
             f"Autoflags caltable solutions (mode={mode!r}, datacolumn={datacolumn!r}) at\n"
             f"sigma={sigma}. Prints the flagged fraction before and after so you can decide\n"
-            "whether the a-priori flagging was sufficient (> 30% flagged → improve preflag\n"
+            "whether the a-priori flagging was sufficient (> 30% flagged -> improve preflag\n"
             "and redo the solve rather than loosening sigma)."
         )
         datacol_kwarg = f"\n    datacolumn={datacolumn!r},"
+
+    record_block = f"\n{record}\n" if workdir else ""
+    record_call = (
+        f'\n_record_stage({workdir!r}, "flag_caltable", caltable, '
+        f'{{"mode": {mode!r}, "flagged_frac_before": round(_frac(before), 4), '
+        f'"flagged_frac_after": round(_frac(after), 4)}})'
+        if workdir
+        else ""
+    )
 
     return f"""\
 #!/usr/bin/env python
@@ -252,7 +268,7 @@ Run with: python flag_caltable.py
 {what}
 \"\"\"
 from casatasks import flagdata
-
+{record_block}
 caltable = {caltable_str!r}
 
 
@@ -274,7 +290,7 @@ flagdata(
 
 after = flagdata(vis=caltable, mode="summary", datacolumn={datacolumn!r})
 print(f"Flagged fraction after:  {{_frac(after):.4f}}")
-print(f"Delta: {{_frac(after) - _frac(before):.4f}}")
+print(f"Delta: {{_frac(after) - _frac(before):.4f}}"){record_call}
 """
 
 
@@ -294,6 +310,8 @@ def run(
     timerange: str = "",
     observation: str = "",
     reason: str = "",
+    debug: bool = False,
+    debug_params: dict | None = None,
 ) -> dict:
     """
     Generate (and optionally execute) an autoflag pass on a caltable's solutions.
@@ -364,7 +382,7 @@ def run(
     if interval_warn:
         warnings.append(interval_warn)
 
-    script_path = str(workdir_path / "flag_caltable.py")
+    script_path = str(next_script_path(workdir_path, "flag_caltable.py"))
     script_content = _build_script(
         caltable_str=caltable_str,
         mode=resolved_mode,
@@ -373,8 +391,13 @@ def run(
         flagbackup=flagbackup,
         selection=sel,
         reason=reason,
+        workdir=str(workdir_path),
     )
+    _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
+    if _debug:
+        warnings.append(debug_mode.note(_debug))
     write_script(script_path, script_content)
+    debug_mode.inject_file(script_path, _debug)
     casa_calls.append(f"write_script → {script_path}")
 
     base_data: dict = {
@@ -412,6 +435,8 @@ def run(
     # execute=True: run in-process
     try:
         from casatasks import flagdata  # type: ignore[import]
+
+        flagdata = debug_mode.wrap("flagdata", flagdata, _debug)
     except ImportError:
         from ms_inspect.exceptions import CASANotAvailableError
 
@@ -452,6 +477,18 @@ def run(
     frac_before = _frac(before)
     frac_after = _frac(after)
     delta = frac_after - frac_before
+    from ms_inspect.util.stage_log import record_stage
+
+    record_stage(
+        str(workdir_path),
+        "flag_caltable",
+        caltable_str,
+        {
+            "mode": resolved_mode,
+            "flagged_frac_before": round(frac_before, 4),
+            "flagged_frac_after": round(frac_after, 4),
+        },
+    )
     base_data["flagged_frac_before"] = fmt_field(round(frac_before, 4))
     base_data["flagged_frac_after"] = fmt_field(round(frac_after, 4))
     base_data["flagged_frac_delta"] = fmt_field(round(delta, 4))

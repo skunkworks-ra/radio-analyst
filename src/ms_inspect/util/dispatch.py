@@ -14,6 +14,11 @@ the read, write, and ingest servers:
    one at a time, so a read never overlaps a write on the same MS.
 3. **A uniform error envelope.** RadioMSError becomes the documented error
    dict (design_docs/DESIGN.md §7.2); anything else propagates to FastMCP.
+4. **One CASA log per call, read back.** CASA can return normally from a failed
+   step and report the failure only in its log. Each call gets its own CASA
+   log (util/logs.py); a SEVERE line logged inside a casatasks task makes the
+   result SUSPECT, with the lines in a warning. Some tasks log SEVERE and still
+   succeed, so SUSPECT asks the caller to read the lines; it is not a failure.
 
 The envelope goes out twice in one result: as ``structuredContent`` for a
 client that reads structured output, and as compact JSON text for one that
@@ -33,12 +38,37 @@ import signal
 import sys
 import time
 import weakref
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, ConfigDict
 
-from ms_inspect.util.logs import LOGFILE_ENV, casa_log_path, log_event
+from ms_inspect.util.formatting import worst_flag
+from ms_inspect.util.logs import LOGFILE_ENV, call_log_path, log_event
+from ms_inspect.util.stage_log import casa_task_log
+
+#: Most SEVERE lines copied into one result; the rest are in the CASA log.
+MAX_SEVERE_LINES = 20
+
+#: Part of every server's instructions: how to read flag_casa_severe's output.
+CASA_LOG_NOTE = (
+    "SUSPECT with 'CASA logged N SEVERE' lists lines in casa_severe "
+    "(some tasks log SEVERE and succeed -- read before acting; "
+    "ignore 'measures_update ... not maintained by casaconfig'). "
+)
+
+#: Shared tool-authority and anti-looping discipline for MCP server instructions.
+TOOL_AUTHORITY_NOTE = (
+    "Tool Authority: treat MCP inspection, diagnostic, and execution tool outputs as "
+    "authoritative. Never import or run casatasks or casatools in bash -- not even for "
+    "read-only inspection, diagnostics, or scratch-MS tests (use only the MCP tools, "
+    "including ms_casa_tool or ms_casa_task if an inspect/modify gap exists). Never pass "
+    "override flags to revert to remembered values, and only deviate from a tool output "
+    "if a second MCP tool measurement on the same MS contradicts it. "
+    "Anti-Looping: if two constraints appear to conflict on a sub-step, do not loop in "
+    "reasoning -- pick the closest dedicated MCP tool, execute it, inspect the output, "
+    "and proceed. "
+)
 
 
 # Loose on purpose: ``data`` differs per tool. The schema tells a client where
@@ -52,15 +82,54 @@ class ToolEnvelope(BaseModel):
     ms_path: str | None = None
     completeness_summary: str | None = None
     data: Any = None
+    field_flags: dict[str, Any] | None = None
     warnings: list[Any] = []
-    provenance: dict[str, Any] | None = None
     error_type: str | None = None
     message: str | None = None
 
 
-#: Return annotation for every ``@mcp.tool`` coroutine. FastMCP reads the
-#: second argument as the output schema and validates structuredContent against it.
-ToolResult = Annotated[CallToolResult, ToolEnvelope]
+#: Return annotation for every ``@mcp.tool`` coroutine. Bare ``CallToolResult``
+#: keeps ``outputSchema`` ``None`` on ``tools/list`` (saving ~50 KB across 61
+#: tools) while preserving ``structuredContent`` and ``TextContent`` on calls.
+ToolResult = CallToolResult
+
+
+def _strip_schema_titles_node(node: Any) -> int:
+    """Recursively remove JSON Schema ``title`` metadata keys in place.
+
+    Preserves parameter names inside ``properties`` dicts so a parameter
+    literally named ``title`` is never deleted; only schema metadata ``title``
+    keys are removed.
+    """
+    removed = 0
+    if isinstance(node, dict):
+        if "title" in node:
+            del node["title"]
+            removed += 1
+        for key, val in node.items():
+            if key == "properties" and isinstance(val, dict):
+                for prop_schema in val.values():
+                    removed += _strip_schema_titles_node(prop_schema)
+            else:
+                removed += _strip_schema_titles_node(val)
+    elif isinstance(node, list):
+        for item in node:
+            removed += _strip_schema_titles_node(item)
+    return removed
+
+
+def strip_schema_titles(mcp_server: Any) -> int:
+    """Strip Pydantic-generated JSON Schema ``title`` metadata from all registered tools."""
+    removed = 0
+    tools = getattr(getattr(mcp_server, "_tool_manager", None), "_tools", None)
+    if not isinstance(tools, dict):
+        return 0
+    for tool in tools.values():
+        params = getattr(tool, "parameters", None)
+        if isinstance(params, dict):
+            removed += _strip_schema_titles_node(params)
+    return removed
+
 
 # ---------------------------------------------------------------------------
 # Per-resource locks
@@ -120,7 +189,13 @@ def envelope_result(envelope: dict) -> CallToolResult:
     )
 
 
-async def run_tool(tool_fn, *args, _lock_path: str | None = None, **kwargs) -> CallToolResult:
+async def run_tool(
+    tool_fn,
+    *args,
+    _lock_path: str | list[str] | None = None,
+    _label: str | None = None,
+    **kwargs,
+) -> CallToolResult:
     """
     Execute a tool function in a child process; return the tool result.
 
@@ -136,6 +211,15 @@ async def run_tool(tool_fn, *args, _lock_path: str | None = None, **kwargs) -> C
 
     Tools with neither a positional argument nor `_lock_path` run unserialized.
 
+    `_lock_path` may be a list for a call that reads several resources (CASA
+    concat). Each distinct resource is locked once, in sorted order of its
+    resolved path, so two calls whose sets overlap take the shared locks in the
+    same order, and an alias of a path already in the set is not locked twice
+    (an asyncio.Lock is not reentrant). An empty list runs unlocked.
+
+    `_label` names the call in events.jsonl, for a generic tool function that
+    serves many tools.
+
     The convention is checked, not assumed: a key that is neither an existing
     path nor path-shaped raises, rather than silently locking on something
     meaningless. Failing open would drop serialization for that tool and surface
@@ -144,10 +228,16 @@ async def run_tool(tool_fn, *args, _lock_path: str | None = None, **kwargs) -> C
     passed through untouched, so a mistyped MS path still reaches the tool's own
     validation and returns the documented error envelope.
     """
-    lock_key = _lock_path if _lock_path is not None else (str(args[0]) if args else None)
+    if _lock_path is not None:
+        source = "_lock_path"
+        raw_keys = [_lock_path] if isinstance(_lock_path, str) else list(_lock_path)
+    else:
+        source = "first positional argument"
+        raw_keys = [str(args[0])] if args else []
 
-    if lock_key is not None and not _is_plausible_lock_key(lock_key):
-        source = "_lock_path" if _lock_path is not None else "first positional argument"
+    for lock_key in raw_keys:
+        if _is_plausible_lock_key(lock_key):
+            continue
         raise ValueError(
             f"run_tool: lock key from {source} is not a resource path: {lock_key!r} "
             f"(tool {getattr(tool_fn, '__module__', '?')}."
@@ -158,13 +248,25 @@ async def run_tool(tool_fn, *args, _lock_path: str | None = None, **kwargs) -> C
 
     started = time.monotonic()
     status, error_type = "crash", None
+    provenance: dict[str, Any] | None = None
+    casa_log = call_log_path()
+    drop_log = False
     try:
         async with contextlib.AsyncExitStack() as stack:
-            if lock_key is not None:
+            for lock_key in sorted({os.path.realpath(k) for k in raw_keys}):
                 await stack.enter_async_context(path_lock(lock_key))
-            envelope = json.loads(await _run_in_child(tool_fn, args, kwargs))
+            raw_json, provenance = await _run_in_child(tool_fn, args, kwargs, casa_log)
+            envelope = json.loads(raw_json)
+        if isinstance(envelope, dict) and "provenance" in envelope:
+            provenance = provenance or envelope.pop("provenance", None)
         status, error_type = envelope.get("status", "ok"), envelope.get("error_type")
-        return envelope_result(envelope)
+        result = envelope_result(flag_casa_severe(envelope, casa_log))
+        tasks, severe, _ = casa_task_log(casa_log)
+        # Keep the CASA log when a casatasks task ran, when CASA logged SEVERE
+        # (including casatools SEVERE lines outside any task), or when the call
+        # failed: those logs carry diagnostic evidence referenced by the output.
+        drop_log = status == "ok" and not tasks and not severe
+        return result
     except asyncio.CancelledError:
         status = "cancelled"
         raise
@@ -172,14 +274,49 @@ async def run_tool(tool_fn, *args, _lock_path: str | None = None, **kwargs) -> C
         error_type = type(exc).__name__
         raise
     finally:
+        logged_casa_log: str | None = casa_log
+        if drop_log:
+            with contextlib.suppress(OSError):
+                os.unlink(casa_log)
+            logged_casa_log = None
+        extra_event: dict[str, Any] = {}
+        if provenance is not None:
+            extra_event["provenance"] = provenance
         log_event(
-            tool=f"{getattr(tool_fn, '__module__', '?')}.{getattr(tool_fn, '__qualname__', '?')}",
-            resource=lock_key,
+            tool=_label
+            or f"{getattr(tool_fn, '__module__', '?')}.{getattr(tool_fn, '__qualname__', '?')}",
+            resource=raw_keys[0] if len(raw_keys) == 1 else (raw_keys or None),
             status=status,
             error_type=error_type,
             duration_s=round(time.monotonic() - started, 3),
-            casa_log=casa_log_path(),
+            casa_log=logged_casa_log,
+            **extra_event,
         )
+
+
+def flag_casa_severe(envelope: dict, casa_log: str) -> dict:
+    """Mark a successful result SUSPECT when CASA logged SEVERE lines.
+
+    Reads the call's own CASA log (both casatasks and casatools SEVERE lines,
+    ignoring only the benign casaconfig import notice). Error envelopes and
+    clean calls are returned unchanged.
+    """
+    if envelope.get("status") != "ok":
+        return envelope
+    tasks, severe, _ = casa_task_log(casa_log)
+    if not severe:
+        return envelope
+    current = envelope.get("completeness_summary") or "COMPLETE"
+    envelope["completeness_summary"] = worst_flag([current, "SUSPECT"])
+    where = f" during {', '.join(dict.fromkeys(tasks))}" if tasks else ""
+    envelope["warnings"] = [
+        *(envelope.get("warnings") or []),
+        f"CASA logged {len(severe)} SEVERE line(s){where}; "
+        "see casa_severe. Some tasks log SEVERE and still succeed: read the lines "
+        "before acting on the result.",
+    ]
+    envelope["casa_severe"] = {"casa_log": casa_log, "lines": severe[:MAX_SEVERE_LINES]}
+    return envelope
 
 
 def _tool_ref(tool_fn) -> tuple[str, str]:
@@ -194,14 +331,16 @@ def _tool_ref(tool_fn) -> tuple[str, str]:
     return module, qualname
 
 
-async def _run_in_child(tool_fn, args: tuple, kwargs: dict) -> str:
-    """Run one tool call in a fresh process (util/worker.py) and return its JSON result."""
+async def _run_in_child(
+    tool_fn, args: tuple, kwargs: dict, casa_log: str
+) -> tuple[str, dict[str, Any] | None]:
+    """Run one tool call in a fresh process (util/worker.py) and return (wire_json, provenance)."""
     module, qualname = _tool_ref(tool_fn)
     request = json.dumps({"module": module, "qualname": qualname, "args": args, "kwargs": kwargs})
 
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
-    env[LOGFILE_ENV] = casa_log_path()
+    env[LOGFILE_ENV] = casa_log
 
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -226,12 +365,12 @@ async def _run_in_child(tool_fn, args: tuple, kwargs: dict) -> str:
         tail = " | ".join(err.decode(errors="replace").strip().splitlines()[-5:])
         raise RuntimeError(
             f"{name} ended in its worker process with {cause}; the server is still "
-            f"running and other calls are unaffected. CASA log: {casa_log_path()}. "
+            f"running and other calls are unaffected. CASA log: {casa_log}. "
             f"Last stderr: {tail or '(none)'}"
         )
 
     reply = json.loads(out)
     if "exception" in reply:
         exc = reply["exception"]
-        raise RuntimeError(f"{exc['type']}: {exc['message']} (CASA log: {casa_log_path()})")
-    return reply["result"]
+        raise RuntimeError(f"{exc['type']}: {exc['message']} (CASA log: {casa_log})")
+    return reply["result"], reply.get("provenance")

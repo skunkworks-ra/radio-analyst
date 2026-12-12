@@ -14,13 +14,19 @@ No interpretation — numbers and flags only.
 from __future__ import annotations
 
 import math
+import warnings as _pywarnings
 from pathlib import Path
 
 import numpy as np
 
 from ms_inspect.util.casa_context import open_table
+from ms_inspect.util.formatting import (
+    CompletionFlag,
+    _collect_flags,
+    resolve_sidecar_path,
+    response_envelope,
+)
 from ms_inspect.util.formatting import field as fmt_field
-from ms_inspect.util.formatting import response_envelope
 
 TOOL_NAME = "ms_calsol_stats"
 
@@ -35,6 +41,26 @@ _SUPPORTED_TYPES = {"G", "B", "K", "Kcross", "KCROSS", "Df", "D", "Dflls", "Xf",
 def _is_delay_type(table_type: str) -> bool:
     """True for delay tables (real FPARAM): K (per-antenna) and KCROSS (cross-hand)."""
     return table_type.startswith("K")
+
+
+def _is_kcross_type(table_type: str) -> bool:
+    """True for cross-hand delay tables (KCROSS), where corr 0 holds the R-L/X-Y
+    delay and corr 1 is CASA's structural 0.0 placeholder."""
+    return "KCROSS" in table_type.upper()
+
+
+def _signed_max_abs_per_ant(arr: np.ndarray, decimals: int = 3) -> list[float | None]:
+    """Per-antenna signed value with largest |value| across (spw, field[, active_corr])."""
+    out: list[float | None] = []
+    for i in range(arr.shape[0]):
+        vals = arr[i]
+        vals = vals[np.isfinite(vals)]
+        if vals.size == 0:
+            out.append(None)
+        else:
+            best = float(vals[int(np.argmax(np.abs(vals)))])
+            out.append(round(best, decimals))
+    return out
 
 
 def _is_freq_dependent_type(table_type: str) -> bool:
@@ -137,12 +163,21 @@ def _read_field_names(caltable_path: str) -> dict[int, str]:
     return {i: n for i, n in enumerate(names)}
 
 
-def _read_table_type(caltable_path: str) -> str:
-    """Read VisCal keyword and strip ' Jones' suffix."""
+def _read_table_type_and_cols(caltable_path: str) -> tuple[str, list[str]]:
+    """Read VisCal keyword (stripped of ' Jones') and main-table column names in one open."""
     with open_table(caltable_path) as tb:
         keywords = tb.getkeywords()
+        raw_cols = tb.colnames()
     viscal = keywords.get("VisCal", "")
-    return viscal.replace(" Jones", "").strip()
+    table_type = viscal.replace(" Jones", "").strip()
+    colnames = [str(c) for c in raw_cols] if isinstance(raw_cols, (list, tuple, set)) else []
+    return table_type, colnames
+
+
+def _read_table_type(caltable_path: str) -> str:
+    """Read VisCal keyword and strip ' Jones' suffix."""
+    table_type, _ = _read_table_type_and_cols(caltable_path)
+    return table_type
 
 
 def _read_axis_ids(caltable_path: str) -> tuple[list[int], list[int]]:
@@ -189,6 +224,21 @@ def _process_slice(
             snr = sub.getcol("SNR")  # [n_corr, n_chan, n_rows]
 
             param_col = "FPARAM" if _is_delay_type(table_type) else "CPARAM"
+            raw_sub_cols = sub.colnames()
+            sub_cols = (
+                [str(c) for c in raw_sub_cols]
+                if isinstance(raw_sub_cols, (list, tuple, set))
+                else []
+            )
+            if sub_cols and param_col not in sub_cols:
+                from ms_inspect.exceptions import ComputationError
+
+                raise ComputationError(
+                    f"Calibration table '{Path(caltable_path).name}' (VisCal='{table_type or 'unknown'}') "
+                    f"does not have expected column '{param_col}'. "
+                    f"Available columns: [{', '.join(sorted(sub_cols))}].",
+                    ms_path=caltable_path,
+                )
             param = sub.getcol(param_col)  # [n_corr, n_chan, n_rows]
         finally:
             sub.close()
@@ -231,11 +281,21 @@ def _process_slice(
             phase = np.angle(p_f)  # radians
 
             amp_flat = amp.ravel()
-            phase_flat = phase.ravel()
+            corr_phase_means = np.array(
+                [_phase_mean_deg(phase[c].ravel()) for c in range(phase.shape[0])],
+                dtype=float,
+            )
+            finite_cm = corr_phase_means[np.isfinite(corr_phase_means)]
+            slice_phase_mean = (
+                float(finite_cm[int(np.argmax(np.abs(finite_cm)))])
+                if finite_cm.size > 0
+                else math.nan
+            )
 
             entry["amp_mean"] = _safe_mean(amp_flat)
+            entry["amp_values"] = amp_flat[np.isfinite(amp_flat)]
             entry["amp_std"] = _safe_std(amp_flat)
-            entry["phase_mean_deg"] = _phase_mean_deg(phase_flat)
+            entry["phase_mean_deg"] = slice_phase_mean
             per_corr, axes = _phase_scatter_deg(phase)
             entry["phase_rms_deg_per_corr"] = per_corr.tolist()
             entry["phase_rms_axes"] = [a for a in axes if a]
@@ -274,6 +334,11 @@ _OUTLIER_DETAIL_CAP = 15
 # Minimum finite values for a robust (median, MAD) reference.
 _MIN_GROUP_N = 3
 
+# An amplitude outlier must also sit this far from its group median, as a
+# fraction of the median. Antennas often agree to well under 1%, and a MAD-sigma
+# that small turns a harmless few-percent offset into a many-sigma outlier.
+AMP_FRAC_MIN = 0.30
+
 
 def _rollup(entries: list[dict]) -> dict:
     """Per-antenna count rollup, ordered by count descending."""
@@ -299,6 +364,7 @@ def amp_outlier_scan(
     spw_ids,
     field_names,
     amp_sigma: float,
+    amp_frac_min: float = AMP_FRAC_MIN,
 ) -> tuple[list[dict], list[dict]]:
     """Amplitude outliers on amp[ant, spw, field], judged per (field, SpW).
 
@@ -306,7 +372,8 @@ def amp_outlier_scan(
     cal's spectral index tilts that level across a wide band, so one pooled
     median flags whole fields. Each antenna is judged against the median and
     1.4826*MAD of its own (field, SpW) group; n_sigma_field gives the same
-    against the whole field.
+    against the whole field. An outlier must exceed amp_sigma in that sigma AND
+    deviate from the group median by more than amp_frac_min of the median.
 
     Returns (rows, reference). rows: outliers worst first, each with the
     group and field reference values. reference: one entry per field with
@@ -347,7 +414,8 @@ def amp_outlier_scan(
                 if not np.isfinite(val):
                     continue
                 n_sigma = abs(val - g_med) / g_sig
-                if n_sigma <= amp_sigma:
+                frac_dev = abs(val - g_med) / abs(g_med) if g_med else math.inf
+                if n_sigma <= amp_sigma or frac_dev <= amp_frac_min:
                     continue
                 rows.append(
                     {
@@ -356,6 +424,7 @@ def amp_outlier_scan(
                         "field": fname,
                         "amp": round(float(val), 4),
                         "n_sigma": round(float(n_sigma), 2),
+                        "frac_dev": round(float(frac_dev), 4),
                         "ref_median": round(g_med, 4),
                         "ref_sigma": round(g_sig, 4),
                         "n_sigma_field": (round(abs(val - f_med) / f_sig, 2) if fref else None),
@@ -435,6 +504,7 @@ def _compute_outliers(
         "thresholds": {
             "snr_min": snr_min,
             "amp_sigma": amp_sigma_thresh,
+            "amp_frac_min": AMP_FRAC_MIN,
         },
     }
 
@@ -469,7 +539,11 @@ def _save_raw_npz(
 
 
 def run(
-    caltable_path: str, snr_min: float = 3.0, amp_sigma: float = 5.0, verbosity: str = "compact"
+    caltable_path: str,
+    snr_min: float = 3.0,
+    amp_sigma: float = 5.0,
+    verbosity: str = "compact",
+    workdir: str | None = None,
 ) -> dict:
     """
     Inspect a CASA calibration table and return per-(antenna, SPW, field) stats.
@@ -495,8 +569,26 @@ def run(
     warnings: list[str] = []
 
     # --- metadata ---
-    table_type = _read_table_type(caltable_path)
+    table_type, colnames = _read_table_type_and_cols(caltable_path)
     casa_calls.append(f"tb.getkeywords() → VisCal='{table_type} Jones'")
+
+    expected_col = "FPARAM" if _is_delay_type(table_type) else "CPARAM"
+    if colnames and expected_col not in colnames:
+        from ms_inspect.exceptions import ComputationError
+
+        avail = ", ".join(sorted(colnames))
+        fparam_note = (
+            " (real-valued FPARAM table such as a gain-curve or opacity priorcal; "
+            "ms_calsol_stats computes complex CPARAM statistics for G/B/D/X tables "
+            "and delay FPARAM statistics for K/KCROSS tables)"
+            if "FPARAM" in colnames and expected_col == "CPARAM"
+            else ""
+        )
+        raise ComputationError(
+            f"Calibration table '{p.name}' (VisCal='{table_type or 'unknown'}') does not have "
+            f"expected column '{expected_col}'{fparam_note}. Available columns: [{avail}].",
+            ms_path=caltable_path,
+        )
 
     if table_type not in _SUPPORTED_TYPES:
         warnings.append(
@@ -565,6 +657,8 @@ def run(
     # phase scatter per correlation, same lazy allocation
     phase_rms_corr_arr: np.ndarray | None = None
     phase_rms_axes: set[str] = set()
+    # every unflagged |CPARAM|, for one median over the whole table
+    amp_values: list[np.ndarray] = []
 
     # --- iterate (spw, field) slices ---
     for spw in spw_ids:
@@ -583,6 +677,7 @@ def run(
 
                 if _complex:
                     amp_mean_arr[a_idx, si, fi] = entry["amp_mean"]
+                    amp_values.append(entry["amp_values"])
                     amp_std_arr[a_idx, si, fi] = entry["amp_std"]
                     phase_mean_arr[a_idx, si, fi] = entry["phase_mean_deg"]
                     phase_rms_arr[a_idx, si, fi] = entry["phase_rms_deg"]
@@ -599,24 +694,59 @@ def run(
                     n_corr = delay_data.shape[0]
                     if delay_arr is None:
                         delay_arr = np.full((n_ant, n_spw, n_field, n_corr), math.nan)
-                    delay_arr[a_idx, si, fi, :] = np.nanmean(delay_data, axis=1)
+                    with _pywarnings.catch_warnings():
+                        _pywarnings.simplefilter("ignore", category=RuntimeWarning)
+                        delay_arr[a_idx, si, fi, :] = np.nanmean(delay_data, axis=1)
 
     # --- scalar summaries ---
-    overall_flagged_frac = float(np.nanmean(flagged_frac_arr))
+    with _pywarnings.catch_warnings():
+        _pywarnings.simplefilter("ignore", category=RuntimeWarning)
+        overall_flagged_frac = float(np.nanmean(flagged_frac_arr))
     lost_mask = np.all(flagged_frac_arr == 1.0, axis=(1, 2))  # [n_ant]
     antennas_lost = [ant_names[i] for i in range(n_ant) if lost_mask[i]]
     n_antennas_lost = len(antennas_lost)
 
-    delay_rms_ns = None
+    delay_rms_arr: np.ndarray | None = None
+    delay_rms_ns: list[list[float | None]] | None = None
+    delay_median_arr: np.ndarray | None = None
+    delay_median_ns: list[list[float | None]] | None = None
+    active_delay: np.ndarray | None = None
     if _is_delay_type(table_type) and delay_arr is not None:
-        # RMS across antennas per (spw, field) → [n_spw, n_field]
-        delay_rms_ns = np.sqrt(np.nanmean(delay_arr**2, axis=(0, 3))).tolist()  # [n_spw, n_field]
+        # For KCROSS tables, corr 0 holds the cross-hand delay and corr 1 is
+        # CASA's structural 0.0 placeholder -- exclude corr 1 from summaries.
+        active_delay = delay_arr[..., :1] if _is_kcross_type(table_type) else delay_arr
+        # RMS and signed median across antennas and active correlations per (spw, field) -> [n_spw, n_field]
+        with _pywarnings.catch_warnings(), np.errstate(invalid="ignore"):
+            _pywarnings.simplefilter("ignore", category=RuntimeWarning)
+            delay_rms_arr = np.sqrt(np.nanmean(active_delay**2, axis=(0, 3)))
+            delay_median_arr = np.nanmedian(active_delay, axis=(0, 3))
+        delay_rms_ns = [
+            [float(x) if np.isfinite(x) else None for x in row] for row in delay_rms_arr
+        ]
+        delay_median_ns = [
+            [float(x) if np.isfinite(x) else None for x in row] for row in delay_median_arr
+        ]
+
+    # Table-wide scalars, so a check copies one number instead of reducing an
+    # array by hand. amp_median is over every unflagged solution, not over the
+    # per-antenna means. delay_abs_max_ns is the largest |delay| across active
+    # delay correlations.
+    amp_median = None
+    if _complex and amp_values:
+        all_amp = np.concatenate(amp_values)
+        amp_median = float(np.median(all_amp)) if all_amp.size else None
+    phase_mean_abs_max_deg = None
+    if _complex and phase_mean_arr is not None and np.any(np.isfinite(phase_mean_arr)):
+        phase_mean_abs_max_deg = float(np.nanmax(np.abs(phase_mean_arr)))
+    delay_abs_max_ns = None
+    if active_delay is not None and np.any(np.isfinite(active_delay)):
+        delay_abs_max_ns = float(np.nanmax(np.abs(active_delay)))
 
     # --- build response data ---
-    def _flag(arr: np.ndarray | None) -> str:
-        if arr is None:
+    def _flag(arr: np.ndarray | None) -> CompletionFlag:
+        if arr is None or (arr.size > 0 and bool(np.all(np.isnan(arr)))):
             return "UNAVAILABLE"
-        return "PARTIAL" if np.any(np.isnan(arr)) else "COMPLETE"
+        return "PARTIAL" if bool(np.any(np.isnan(arr))) else "COMPLETE"
 
     data: dict = {
         "table_type": fmt_field(
@@ -637,9 +767,29 @@ def run(
     }
 
     if _complex:
+        data["amp_median"] = (
+            fmt_field(amp_median, note="Median of every unflagged |CPARAM| in the table.")
+            if amp_median is not None
+            else fmt_field(None, flag="UNAVAILABLE", note="No unflagged solutions.")
+        )
+        data["phase_mean_abs_max_deg"] = (
+            fmt_field(
+                phase_mean_abs_max_deg,
+                note="Largest |phase_mean_deg| over every antenna/SPW/field slice.",
+            )
+            if phase_mean_abs_max_deg is not None
+            else fmt_field(None, flag="UNAVAILABLE", note="No unflagged solutions.")
+        )
         data["amp_mean"] = fmt_field(amp_mean_arr.tolist(), flag=_flag(amp_mean_arr))
         data["amp_std"] = fmt_field(amp_std_arr.tolist(), flag=_flag(amp_std_arr))
-        data["phase_mean_deg"] = fmt_field(phase_mean_arr.tolist(), flag=_flag(phase_mean_arr))
+        data["phase_mean_deg"] = fmt_field(
+            phase_mean_arr.tolist(),
+            flag=_flag(phase_mean_arr),
+            note=(
+                f"Shape [n_ant={n_ant}, n_spw={n_spw}, n_field={n_field}]. Signed "
+                "largest-|circular mean phase| across correlations in degrees."
+            ),
+        )
         data["phase_rms_deg"] = fmt_field(
             phase_rms_arr.tolist(),
             flag=_flag(phase_rms_arr),
@@ -667,22 +817,51 @@ def run(
         )
 
     if _is_delay_type(table_type):
-        if delay_arr is not None:
+        if delay_arr is not None and active_delay is not None:
             data["delay_ns"] = fmt_field(
                 delay_arr.tolist(),
-                flag=_flag(delay_arr),
+                flag=_flag(active_delay),
                 note=f"Shape [n_ant={n_ant}, n_spw={n_spw}, n_field={n_field}, n_corr]. Mean delay per antenna/SPW/field/corr.",
             )
             data["delay_rms_ns"] = fmt_field(
                 delay_rms_ns,
-                flag="COMPLETE",
-                note=f"Shape [n_spw={n_spw}, n_field={n_field}]. RMS across antennas per SPW/field.",
+                flag=_flag(delay_rms_arr),
+                note=(
+                    f"Shape [n_spw={n_spw}, n_field={n_field}]. RMS across antennas "
+                    "(and active correlations; corr 0 only for KCROSS) per SPW/field."
+                ),
+            )
+            data["delay_median_ns"] = fmt_field(
+                delay_median_ns,
+                flag=_flag(delay_median_arr),
+                note=(
+                    f"Shape [n_spw={n_spw}, n_field={n_field}]. Signed median across antennas "
+                    "(and active correlations; corr 0 only for KCROSS) per SPW/field."
+                ),
+            )
+            data["delay_abs_max_ns"] = (
+                fmt_field(
+                    delay_abs_max_ns,
+                    note="Largest |delay| over every antenna/SPW/field/active-corr (corr 0 only for KCROSS).",
+                )
+                if delay_abs_max_ns is not None
+                else fmt_field(None, flag="UNAVAILABLE", note="No unflagged delays.")
             )
         else:
             data["delay_ns"] = fmt_field(None, flag="UNAVAILABLE", note="No delay solutions found.")
             data["delay_rms_ns"] = fmt_field(None, flag="UNAVAILABLE")
+            data["delay_median_ns"] = fmt_field(None, flag="UNAVAILABLE")
+            data["delay_abs_max_ns"] = fmt_field(None, flag="UNAVAILABLE")
 
     # --- outliers block (always present) ---
+    # CASA leaves the SNR column of a delay table at 0, so its SNR is no
+    # evidence of anything: no low_snr gate and no SNR in the sidecar.
+    if _is_delay_type(table_type):
+        snr_mean_arr = None
+        data["snr_mean"] = fmt_field(
+            None, flag="UNAVAILABLE", note="Delay (K) tables carry no solution SNR."
+        )
+
     data["outliers"] = _compute_outliers(
         snr_mean_arr,
         amp_mean_arr if _complex else None,
@@ -693,45 +872,70 @@ def run(
         amp_sigma,
     )
 
-    # --- raw NPZ sidecar (always written; full uncapped detail) ---
-    npz_path = str(p.parent / f"{p.name}.calsol_stats.npz")
+    # --- raw NPZ sidecar (always written when writable; full uncapped detail) ---
+    npz_arrays = {
+        "flagged_frac": flagged_frac_arr,
+        "snr_mean": snr_mean_arr,
+        "amp_mean": amp_mean_arr,
+        "amp_std": amp_std_arr,
+        "phase_mean_deg": phase_mean_arr,
+        "phase_rms_deg": phase_rms_arr,
+        "phase_rms_deg_per_corr": phase_rms_corr_arr,
+        "amp_array": amp_array_4d,
+        "delay_ns": delay_arr,
+    }
+    npz_thresholds = {"snr_min": snr_min, "amp_sigma": amp_sigma}
+    npz_filename = f"{p.name}.calsol_stats.npz"
+    sidecar_cand = resolve_sidecar_path(npz_filename, workdir)
+    target_cand = sidecar_cand if sidecar_cand is not None else str(p.parent / npz_filename)
+
+    npz_path: str | None = None
+    npz_err: OSError | None = None
     try:
         _save_raw_npz(
-            npz_path,
+            target_cand,
             ant_names,
             spw_ids,
             field_ids,
             field_names,
-            {
-                "flagged_frac": flagged_frac_arr,
-                "snr_mean": snr_mean_arr,
-                "amp_mean": amp_mean_arr,
-                "amp_std": amp_std_arr,
-                "phase_mean_deg": phase_mean_arr,
-                "phase_rms_deg": phase_rms_arr,
-                "phase_rms_deg_per_corr": phase_rms_corr_arr,
-                "amp_array": amp_array_4d,
-                "delay_ns": delay_arr,
-            },
-            {"snr_min": snr_min, "amp_sigma": amp_sigma},
+            npz_arrays,
+            npz_thresholds,
         )
-        casa_calls.append(f"np.savez → {npz_path}")
+        npz_path = target_cand
+        casa_calls.append(f"np.savez -> {npz_path}")
     except OSError as exc:
-        warnings.append(f"Could not write raw NPZ sidecar to {npz_path}: {exc}")
-        npz_path = None
-    data["npz_path"] = fmt_field(npz_path, flag="COMPLETE" if npz_path else "UNAVAILABLE")
+        npz_err = exc
+        warnings.append(f"Could not write raw NPZ sidecar: {exc}")
+
+    if npz_path is not None:
+        data["npz_path"] = fmt_field(npz_path, flag="COMPLETE")
+    elif sidecar_cand is None and npz_err is not None:
+        data["npz_path"] = fmt_field(
+            None,
+            flag="COMPLETE",
+            note=(
+                "Caltable directory is read-only; pass workdir or set RADIO_MCP_DIR "
+                "to write NPZ sidecar."
+            ),
+        )
+    else:
+        data["npz_path"] = fmt_field(
+            None,
+            flag="UNAVAILABLE",
+            note=f"Could not write NPZ sidecar to {target_cand}: {npz_err}" if npz_err else None,
+        )
 
     # --- compact verbosity: per-antenna scalar arrays, no per-channel dumps ---
     # The full-mode output carries [n_ant, n_spw, n_field] arrays plus, for B
-    # tables, a [n_ant, n_spw, n_field, n_chan] amplitude cube — tens of
+    # tables, a [n_ant, n_spw, n_field, n_chan] amplitude cube -- tens of
     # thousands of nested floats. Compact mode collapses every quantity to one
     # value per antenna (averaged over spw/field) returned as a flat array
-    # aligned to ant_names, and drops the per-channel amp_array entirely. Use
-    # ms_calsol_plot for per-channel bandpass shape.
+    # aligned to ant_names, and drops the per-channel amp_array entirely.
+    full_flags = _collect_flags(data)
     if verbosity == "compact":
 
         def _per_ant(arr: np.ndarray | None) -> list | None:
-            """Collapse [n_ant, n_spw, field, ...] → one rounded value per antenna."""
+            """Collapse [n_ant, n_spw, field, ...] -> one rounded value per antenna."""
             if arr is None:
                 return None
             out: list = []
@@ -741,31 +945,59 @@ def run(
             return out
 
         compact_data: dict = {
-            "table_type": table_type,
-            "n_antennas": n_ant,
-            "n_spw": n_spw,
-            "n_field": n_field,
-            "ant_names": ant_names,
-            "spw_ids": spw_ids,
-            "field_ids": field_ids,
-            "field_names": field_names,
-            "overall_flagged_frac": round(overall_flagged_frac, 4),
-            "n_antennas_lost": n_antennas_lost,
-            "antennas_lost": antennas_lost,
-            "per_antenna_note": (
-                "Arrays are aligned to ant_names and averaged over spw/field. "
-                "Per-channel bandpass shape is omitted here — use ms_calsol_plot."
+            "table_type": data["table_type"],
+            "n_antennas": data["n_antennas"],
+            "n_spw": data["n_spw"],
+            "n_field": data["n_field"],
+            "ant_names": data["ant_names"],
+            "spw_ids": data["spw_ids"],
+            "field_ids": data["field_ids"],
+            "field_names": data["field_names"],
+            "overall_flagged_frac": fmt_field(round(overall_flagged_frac, 4)),
+            "n_antennas_lost": data["n_antennas_lost"],
+            "antennas_lost": data["antennas_lost"],
+            "flagged_frac": fmt_field(_per_ant(flagged_frac_arr), flag=_flag(flagged_frac_arr)),
+            "snr_mean": (
+                data["snr_mean"]
+                if _is_delay_type(table_type)
+                else fmt_field(_per_ant(snr_mean_arr), flag=_flag(snr_mean_arr))
             ),
-            "flagged_frac": _per_ant(flagged_frac_arr),
-            "snr_mean": _per_ant(snr_mean_arr),
             "outliers": data["outliers"],
-            "npz_path": npz_path,
+            "npz_path": data["npz_path"],
         }
         if _complex:
-            compact_data["amp_mean"] = _per_ant(amp_mean_arr)
-            compact_data["amp_std"] = _per_ant(amp_std_arr)
-            compact_data["phase_rms_deg"] = _per_ant(phase_rms_arr)
-            compact_data["phase_rms_axis"] = sorted(phase_rms_axes)
+            compact_data["amp_median"] = (
+                fmt_field(
+                    round(amp_median, 5),
+                    note="Median of every unflagged |CPARAM| in the table.",
+                )
+                if amp_median is not None
+                else data["amp_median"]
+            )
+            compact_data["phase_mean_abs_max_deg"] = (
+                fmt_field(
+                    round(phase_mean_abs_max_deg, 4),
+                    note="Largest |phase_mean_deg| over every antenna/SPW/field slice.",
+                )
+                if phase_mean_abs_max_deg is not None
+                else data["phase_mean_abs_max_deg"]
+            )
+            compact_data["amp_mean"] = fmt_field(_per_ant(amp_mean_arr), flag=_flag(amp_mean_arr))
+            compact_data["amp_std"] = fmt_field(_per_ant(amp_std_arr), flag=_flag(amp_std_arr))
+            compact_data["phase_mean_deg"] = fmt_field(
+                _signed_max_abs_per_ant(phase_mean_arr, decimals=4),
+                flag=_flag(phase_mean_arr),
+                note=(
+                    "Signed largest-|phase_mean_deg| per antenna across (spw, field) "
+                    "(circular mean per slice; avoids cross-field/SpW sign cancellation)."
+                ),
+            )
+            compact_data["phase_rms_deg"] = fmt_field(
+                _per_ant(phase_rms_arr),
+                flag=_flag(phase_rms_arr),
+                note=data["phase_rms_deg"].get("note"),
+            )
+            compact_data["phase_rms_axis"] = data["phase_rms_axis"]
             if phase_rms_corr_arr is not None:
                 pc_ant = np.full((n_ant, phase_rms_corr_arr.shape[3]), math.nan)
                 for i in range(n_ant):
@@ -774,13 +1006,47 @@ def run(
                         v = v[np.isfinite(v)]
                         if v.size:
                             pc_ant[i, c] = np.mean(v)
-                compact_data["phase_rms_deg_per_corr"] = [
+                pc_rows = [
                     [round(float(x), 4) if np.isfinite(x) else None for x in row] for row in pc_ant
                 ]
-        if _is_delay_type(table_type) and delay_arr is not None:
-            da = np.nanmean(delay_arr, axis=(1, 2, 3))  # [n_ant]
-            compact_data["delay_ns"] = [round(float(x), 3) if np.isfinite(x) else None for x in da]
-            compact_data["delay_rms_ns"] = delay_rms_ns
+                compact_data["phase_rms_deg_per_corr"] = fmt_field(
+                    pc_rows,
+                    flag=_flag(phase_rms_corr_arr),
+                    note=f"Shape [n_ant={n_ant}, n_corr].",
+                )
+        if _is_delay_type(table_type):
+            if active_delay is not None:
+                compact_data["delay_ns"] = fmt_field(
+                    _signed_max_abs_per_ant(active_delay),
+                    flag=_flag(active_delay),
+                    note=(
+                        "Signed largest-|delay| per antenna across (spw, field, active_corr) "
+                        "(corr 0 only for KCROSS)."
+                    ),
+                )
+                compact_data["delay_rms_ns"] = fmt_field(
+                    delay_rms_ns,
+                    flag=_flag(delay_rms_arr),
+                    note=data["delay_rms_ns"].get("note"),
+                )
+                compact_data["delay_median_ns"] = fmt_field(
+                    delay_median_ns,
+                    flag=_flag(delay_median_arr),
+                    note=data["delay_median_ns"].get("note"),
+                )
+                compact_data["delay_abs_max_ns"] = (
+                    fmt_field(
+                        round(delay_abs_max_ns, 4),
+                        note=data["delay_abs_max_ns"].get("note"),
+                    )
+                    if delay_abs_max_ns is not None
+                    else data["delay_abs_max_ns"]
+                )
+            else:
+                compact_data["delay_ns"] = data["delay_ns"]
+                compact_data["delay_rms_ns"] = data["delay_rms_ns"]
+                compact_data["delay_median_ns"] = data["delay_median_ns"]
+                compact_data["delay_abs_max_ns"] = data["delay_abs_max_ns"]
         data = compact_data
 
     return response_envelope(
@@ -789,4 +1055,5 @@ def run(
         data=data,
         warnings=warnings,
         casa_calls=casa_calls,
+        extra_flags=full_flags,
     )

@@ -7,66 +7,44 @@ allowed-tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status,
                mcp__plugin_radio-analyst_ms-inspect__ms_antenna_list,
                mcp__plugin_radio-analyst_ms-inspect__ms_baseline_lengths,
                mcp__plugin_radio-analyst_ms-inspect__ms_scan_list,
+               mcp__plugin_radio-analyst_ms-inspect__ms_radiometer_estimate,
+               mcp__plugin_radio-analyst_ms-inspect__ms_spw_amp_severity,
+               mcp__plugin_radio-analyst_ms-modify__ms_make_mask,
                mcp__plugin_radio-analyst_ms-modify__ms_tclean,
+               mcp__plugin_radio-analyst_ms-modify__ms_casa_task,
                mcp__plugin_radio-analyst_ms-inspect__ms_image_stats,
                Bash,
-               Read,
-               Write
+               Read
 ---
 
 Run first-pass imaging on this calibrated MS: $ARGUMENTS
+Prerequisite: CORRECTED_DATA populated on target (`/calibrate`, plus `/polcal` for IQUV).
 
-Load the `radio-interferometry` skill (`radio-analyst:radio-interferometry` when
-installed as a plugin), then read its `11-imaging.md` supporting
-file (a sibling of that skill's `SKILL.md`) before starting.
-Prerequisite: CORRECTED_DATA populated on the target field(s) — run
-`/calibrate` (and `/polcal` for IQUV) first if not.
+If your task prompt contains `SKILL EXCERPT FILE:` lines, Read each named file once before starting and do not load the skill. Otherwise load `radio-interferometry` (`radio-analyst:radio-interferometry`) and Read `bundles/image.md` (plus `bundles/image_iquv.md` for `stokes='IQUV'`).
 
-**Workflow:**
+MCP tools take one arg `params`; writes log to `<workdir>/stage_log.jsonl`; every "-> run" uses `run-step.sh --wait 240` per bundle until `status=done` (`rc=0`); confirm `.image.pbcor` / `.image.tt0.pbcor` exists before `ms_image_stats`.
+**Tool Authority & Provenance:** Never import or run `casatasks` or `casatools` directly in bash -- not even for read-only inspection, diagnostics, or scratch-MS tests (use only MCP tools and MCP-generated scripts via `run-step.sh`). Before every `ms_tclean`/`ms_make_mask` call, write a one-line provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`) for `field`, `spw`, `phasecenter`, `cell`, `imsize`, `deconvolver`, and `threshold`/`nsigma`. If two constraints appear to conflict, pick the closest dedicated MCP tool, execute it, inspect the output, and proceed.
 
-1. `ms_workflow_status(ms_path, workdir)` — confirm CORRECTED is populated.
+**Workflow (per `bundles/image.md` Steps 0-9, `bundles/image_iquv.md` for Step 8):**
+1. `ms_workflow_status(ms_path, workdir)` -- STOP unless `corrected_populated_target` is True and `next_recommended_step` is past `applycal_target`.
+2. **Step 0 -- overrides & routing:** Honor EVERY explicit arg (`stokes:`, `field:`, `spw:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `cube_width:`, `imagename:`, `passes: 1`, `constraints:`). Forward every override into `ms_radiometer_estimate`, `ms_spw_amp_severity`, `ms_tclean`, `ms_make_mask` (`pb_level=(user pbmask or 0.1)`), and `ms_image_stats`.
+   - `<name>` = `imagename:` else target name. `passes: 1`: Phase A only with `savemodel='none'` (preserves MODEL_DATA; radiometer estimate is for that field).
+   - Stokes: `I` -> steps 3-7; `IQUV` -> 3, 4, 8; omitted -> 3-7 then 8 if polcal ran. Report both.
+3. Placeholders & continuum target spectrum gate: `ms_field_list(ms_path)` (mosaics: `mosaic_groups[].bbox_center_j2000`, `extent_ra/dec_arcmin`, `central_field_id/name/offset_arcmin`); `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field, spw=<spw or ''>, workdir=workdir)` (continuum SPWs only, exempt line/maser SPWs: verify `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; STOP for `/postcal` if elevated); `ms_radiometer_estimate(ms_path, field, spw=<spw or ''>, stokes, weighting='briggs', robust=0.5)`; `ms_antenna_list(ms_path)` (smallest active `D_min`); `ms_baseline_lengths(ms_path)`; `ms_spectral_window_list(ms_path)` (step 8).
+4. Derive tclean params per bundle Steps 1-7 (compute Steps 3-5 via `python -c`, no mental math):
+   - `specmode='mfs'` (never `'mvc'` for wideband `mtmfs`); `fractional_span > 0.2` -> `mtmfs` `nterms=2`; report `scales` with beam & cell.
+   - `phasecenter = bbox_center_j2000` MANDATORY on multi-pointing mosaics (never `''`; `psfphasecenter=central_field_id` if `central_field_offset_arcmin > 0.5 * pb_fwhm`).
+   - `cell = 1 / (max_baseline_lambda * 4)` (`nu_cube_max` cube / `max_freq_hz` wideband / `center_freq_hz` narrowband) targeting `pixels_per_beam_minor >= 3.0` (floor `2.5`).
+   - `imsize`: tapered `pb_fwhm = 1.15 * lambda_max / D_min` padded `extent + 4.0 * pb_fwhm` (`2.0 * pb_fwhm`/side, never `2x`/`3x` fallback; rectangular `[nx, ny]` if RA/Dec differ > 20%; even `2^a*3^b*5^c` bounded by `free -b`; grow `+1.0 * pb_fwhm`/side if `edge_pb_max >= 0.02` persists).
+   - `gridder`: `'mosaic'` (check RAM + A-proj before `'awp2'` when `(B_max/lambda)*theta_fov^2 >= 1`); `'wproject'`/`'standard'` for single-pointing or no PB model.
+   - Decouple `pblimit` (`-0.01` mosaic / `-0.1` single) from `pbmask=0.1` & `pb_level=0.1` (never `0.01` with `mtmfs`). Unmasked `nsigma`: `5.0` `mtmfs` mosaic, `3.5` `hogbom` mosaic, `3.0` single; never raise threshold to hide divergence; `auto-multithresh` forbidden.
+5. **Passes (per bundle Step 2 & Step 8):**
+   - **Phase A (quick-look, `savemodel='none'`):** `ms_tclean` (`<name>_hogbom`, `phasecenter`, `usemask='pb'`, `pbmask=(user pbmask or 0.1)`, `savemodel='none'`) -> run, confirm `converged=True` (`stopcode in (2, 8)`), step 6. Stop if `passes: 1`. Phase B is MANDATORY whenever `residual_in_model_rms_ratio > 1.5` or `residual_rms_jy > 1.3 * thermal_rms_jy`.
+   - **Phase B (`N=1..4`, `savemodel='none'`):** `ms_make_mask` on flat-noise `<prev>.image[.tt0]` (never `.pbcor`, `pb_level=(user pbmask or 0.1)`, `prior_mask` for `N>1`) -> `ms_tclean` (`<name>_<deconvolver>_rN`, `phasecenter`, `usemask='user'`, `nsigma=2.5`, `savemodel='none'`) -> run, confirm `converged=True`, step 6. Check Stokes I `.model` positivity every pass; follow bundle Step 2 growth/`atrous_do`/stop rules.
+   - **Phase C (if inside-mask residuals stay high):** one `ms_tclean` (`<name>_<deconvolver>`, `phasecenter`, `usemask='user'`, `nsigma=1.5`, `savemodel=('modelcolumn' if selfcal_or_uvsub_needed else 'none')`) -> run, confirm `converged=True`, step 6. Set `savemodel='modelcolumn'` ONLY on the final converged Stokes I pass when selfcal (`DR >= 30`) or `uvsub` needs it.
+   - **Outer-PB source & convergence discipline:** if `residual_outer_pb_peak_snr >= 20` AND science-PB RMS `> 1.3 * thermal_rms_jy`, cross-match phasecal or run Version-1 baby-peel probe (bundle Step 2). Never deliver `converged=False` (`stopcode=1,5,6`), never coarsen `cell < 2.5` ppb or shrink `imsize`, cap failed-convergence retries `<= 2`, quarantine rejected passes into `<workdir>/rejected/`.
+6. `ms_image_stats` on `.image.pbcor` (or `.image.tt0.pbcor`/`.image.pbcor.tt0` + `.psf.tt0`, `pb_level=(user pbmask or 0.1)`, `png_path=<imagename>.png`) -- rely on programmatic metrics (`edge_pb_max`, `pixels_per_beam_minor`, `.model` positivity, outer-PB peak, residual metrics); `Read(png_path)` only if vision is available.
+7. Apply bundle Step 9 gates to the final converged prefix ONLY (`converged==True`, `edge_pb_max < 0.02`, `pixels_per_beam_minor >= 2.5`, `.model` positivity, `residual_in_model_rms_ratio < 1.5`, 2x thermal, 20% beam tolerance, outer-PB diagnostic); report first-pass & mask-growth numbers alongside.
+8. **IQUV cube (`bundles/image_iquv.md`):** one-pass `ms_tclean` (`<name>_iquv`, `phasecenter`, `stokes='IQUV'`, `specmode='cube'`, `savemodel='none'`, gap-aware channelization for non-contiguous `spw`, `cell` at `nu_cube_max` /4, `imsize` at `nu_cube_min` `extent + 4.0 * pb_fwhm`, plane-scaled threshold) -> run; `ms_image_stats` reporting `edge_pb_max`, `pixels_per_beam_minor`, and `planes` vs per-plane gates.
 
-2. **Step 0 — field and Stokes** per 11-imaging.md §0: the run's named
-   targets (else all target fields, a mosaic for pointings of one source);
-   Stokes='IQUV' if polcal ran, else 'I'. State both in the report.
-
-3. Gather placeholders from tool outputs (no hand math):
-   - `ms_observation_info(ms_path)` → telescope, center_freq_hz
-   - `ms_spectral_window_list(ms_path)` → bandwidth_hz
-   - `ms_antenna_list(ms_path)` → dish_diameter_m, n_ant
-   - `ms_baseline_lengths(ms_path)` → max_baseline_m, expected_beam_major_arcsec
-   - `ms_scan_list(ms_path)` → t_on_source_s for the target field
-
-4. Derive tclean parameters per 11-imaging.md §Steps 1–7:
-   - specmode (§1): 'mfs' unless user asks for a cube
-   - deconvolver (§2): 'mtmfs' with nterms=2 if bw/freq > 0.2, else 'hogbom'
-   - cell (§3): 1 / (max_baseline_lambda × 3), rounded to 1 sf
-   - imsize (§4): primary-beam-FWHM / cell, rounded up to composite number
-   - Fresnel check (§5) → wprojplanes
-   - gridder (§6): 'mosaic' for a first-pass mosaic (A-configuration: memory
-     check first), 'wproject' single-pointing + W, else 'standard'
-   - threshold (§7): 3 × the OSS equation-1 noise (eta_c, n_pol, per-pointing t_int
-     for a mosaic, robust factor 1.2); format as mJy
-
-5. `ms_tclean(ms_path, imagename, field, stokes, specmode, deconvolver,
-   nterms, gridder, wprojplanes, cell, imsize, weighting='briggs',
-   robust=0.5, niter=50000, threshold, savemodel='modelcolumn',
-   workdir, execute=False)` → run the generated script. Wait for completion.
-
-6. `ms_image_stats(imagename.image.pbcor, psf_path=imagename.psf,
-   pb_level=abs(pblimit), png_path=imagename.png)` — quality metrics; open the
-   PNG per 11-imaging.md §Step 9.
-
-7. Apply 11-imaging.md §Step 9 gates:
-   - residual_rms_jy vs. radiometer prediction (2× tolerance)
-   - residual_dynamic_range thresholds per field type
-   - beam_major_arcsec vs. expected_beam_major_arcsec (20% tolerance)
-   - peak_jy sanity check
-
-If `residual_rms_jy > 3 ×` radiometer estimate, escalate — the problem is calibration,
-not imaging. `ms_residual_stats` on the target's CORRECTED column before
-re-imaging.
-
-**Output:** the derived tclean parameters, image paths, image-quality metrics
-with pass/fail per gate, and a recommendation (ship, re-image with different
-parameters, or go back to calibration).
+**Output:** exact delivered converged prefix, derived tclean params (`phasecenter`, `spw`, `thermal_rms_jy`), mask paths/growth, and all `ms_image_stats` metrics (`edge_pb_max`, `pixels_per_beam_minor`, `.model` positivity, out/in-mask & in-model residual metrics, outer-PB peak, `residual_rms_jy`, `rms_jy`, `peak_jy`, `flat_noise_min_jy`, `negative_to_peak_ratio`, `residual_dynamic_range`, `dynamic_range`, `detection`, restoring beam) vs Step 9 gates. Report numbers only -- do not recommend skipping re-imaging, calibration review, or downstream stages.

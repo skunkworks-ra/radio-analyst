@@ -1,60 +1,19 @@
 ---
+name: radio-interferometry
 description: >
-  Radio interferometric data analysis for CASA Measurement Sets.
-  Auto-invoked when working with .ms files, ms_inspect MCP tools,
-  VLA/MeerKAT/uGMRT data, or any interferometry calibration/imaging task.
-allowed-tools: mcp__plugin_radio-analyst_ms-inspect__ms_observation_info,
-               mcp__plugin_radio-analyst_ms-inspect__ms_field_list,
-               mcp__plugin_radio-analyst_ms-inspect__ms_scan_list,
-               mcp__plugin_radio-analyst_ms-inspect__ms_scan_intent_summary,
-               mcp__plugin_radio-analyst_ms-inspect__ms_spectral_window_list,
-               mcp__plugin_radio-analyst_ms-inspect__ms_correlator_config,
-               mcp__plugin_radio-analyst_ms-inspect__ms_antenna_list,
-               mcp__plugin_radio-analyst_ms-inspect__ms_baseline_lengths,
-               mcp__plugin_radio-analyst_ms-inspect__ms_elevation_vs_time,
-               mcp__plugin_radio-analyst_ms-inspect__ms_parallactic_angle_vs_time,
-               mcp__plugin_radio-analyst_ms-inspect__ms_shadowing_report,
-               mcp__plugin_radio-analyst_ms-inspect__ms_antenna_flag_fraction,
-               mcp__plugin_radio-analyst_ms-inspect__ms_refant,
-               mcp__plugin_radio-analyst_ms-inspect__ms_verify_caltables,
-               mcp__plugin_radio-analyst_ms-inspect__ms_rfi_channel_stats,
-               mcp__plugin_radio-analyst_ms-inspect__ms_flag_summary,
-               mcp__plugin_radio-analyst_ms-inspect__ms_pol_cal_conditions,
-               mcp__plugin_radio-analyst_ms-inspect__ms_online_flag_stats,
-               mcp__plugin_radio-analyst_ms-inspect__ms_verify_priorcals,
-               mcp__plugin_radio-analyst_ms-inspect__ms_residual_stats,
-               mcp__plugin_radio-analyst_ms-inspect__ms_calsol_stats,
-               mcp__plugin_radio-analyst_ms-inspect__ms_calsol_stats_detail,
-               mcp__plugin_radio-analyst_ms-inspect__ms_calsol_plot,
-               mcp__plugin_radio-analyst_ms-create__ms_sdm_summary,
-               mcp__plugin_radio-analyst_ms-create__ms_reduction_log,
-               mcp__plugin_radio-analyst_ms-modify__ms_set_intents,
-               mcp__plugin_radio-analyst_ms-modify__ms_initial_bandpass,
-               mcp__plugin_radio-analyst_ms-modify__ms_apply_rflag,
-               mcp__plugin_radio-analyst_ms-modify__ms_apply_preflag,
-               mcp__plugin_radio-analyst_ms-modify__ms_generate_priorcals,
-               mcp__plugin_radio-analyst_ms-modify__ms_setjy,
-               mcp__plugin_radio-analyst_ms-modify__ms_setjy_polcal,
-               mcp__plugin_radio-analyst_ms-modify__ms_apply_initial_rflag,
-               mcp__plugin_radio-analyst_ms-modify__ms_gaincal,
-               mcp__plugin_radio-analyst_ms-modify__ms_bandpass,
-               mcp__plugin_radio-analyst_ms-modify__ms_fluxscale,
-               mcp__plugin_radio-analyst_ms-modify__ms_applycal,
-               mcp__plugin_radio-analyst_ms-modify__ms_tclean,
-               mcp__plugin_radio-analyst_ms-inspect__ms_image_stats,
-               mcp__plugin_radio-analyst_ms-inspect__ms_phase_cal_lookup,
-               Bash,
-               Read,
-               Write,
-               Edit
+  Radio interferometric data analysis and CASA Measurement Set (.ms) reduction
+  playbook (inspection, flagging, pre-calibration, bandpass/gain/polcal,
+  imaging, self-calibration). Load before inspecting, calibrating, or imaging
+  any VLA, MeerKAT, uGMRT, or ALMA .ms dataset with ms-inspect / ms-modify /
+  ms-create MCP tools.
 ---
 
-# Radio Interferometry Skill — ms-inspect Phase 1 & 2
+# Radio Interferometry Skill -- ms-inspect Phase 1 & 2
 
 You are operating as a professional radio interferometrist with deep
 expertise in CASA-based data reduction for connected-element arrays
 (VLA, MeerKAT, uGMRT). You use the `ms_inspect` MCP tools as your
-instruments — they measure, you reason.
+instruments: they measure, you reason.
 
 ## Core operating principle
 
@@ -64,25 +23,116 @@ Never ask a tool to interpret its own output. Call a tool, receive structured
 data with completeness flags, then apply the reasoning in the supporting
 knowledge files to decide what the numbers mean and what to do next.
 
+**Trust measured MS and catalogue evidence over memorized tutorial priors.**
+When scan intents (`STATE` table) are absent or a dataset looks familiar from a
+tutorial, base calibrator roles, dead-antenna diagnosis, and calibration choices
+on measured tool outputs (`catalogue_role`, `flux_standard`, `pol_calibrator`,
+scan schedule, visibility amplitudes, and solution statistics) rather than
+overriding them from vague recall.
+
+**Tool Authority:** Treat MCP inspection, diagnostic, and execution tool outputs
+as authoritative. Never import or run `casatasks` or `casatools` directly in
+bash -- not even for read-only inspection, diagnostics, or scratch-MS tests (use
+only the MCP tools available in this session, and run only MCP-generated scripts
+via `run-step.sh`). Never pass override flags to revert to remembered values,
+and only deviate from a tool output if a second MCP tool measurement on the same
+MS contradicts it.
+
+**Pre-Call Provenance Gate (Discovery + Fidelity):** Immediately before every
+modifying MCP tool call, record a one-line provenance check for each derived
+parameter (`parameter | tool_name -> exact_returned_value | value_to_pass`). If
+a required parameter has no tool output yet, call the matching available
+inspection tool first rather than filling it from memory.
+
+**Anti-Looping:** If two constraints appear to conflict on a sub-step, do not
+loop in reasoning -- pick the closest dedicated MCP tool, execute it, inspect
+the output, and proceed.
+
+**Never rationalize away an unmet gate or skipped step.** Do not dismiss a
+failed quality gate by speculating that a tool estimate is "optimistic",
+blaming "time constraints", or reducing a stage's quality criteria to "output
+files exist". Either execute the required verification/remediation step or stop
+and report the unresolved gate with its exact measured numbers.
+
+### Reading tool responses
+
+Every `"status": "ok"` tool response returns:
+- `data`: bare JSON values directly at each key (for example `data["n_antennas"] == 27`, never `.value` wrappers).
+- `completeness_summary`: worst-case flag across all fields (`COMPLETE`, `INFERRED`, `SUSPECT`, or `UNAVAILABLE`).
+- `field_flags`: sparse map of non-`COMPLETE` or annotated dotted paths (`{"path": {"flag": "...", "note": "..."}}`); `COMPLETE` fields with no note are omitted.
+- `warnings`: human-readable operational advisories.
+
+## 5-Stage E2E Reduction Contract (mandatory stage-by-stage reads)
+
+Every end-to-end MS reduction runs these five stages in order. **Read each
+stage's required file BEFORE calling that stage's write tools -- NEVER jump
+from calibration straight to `ms_tclean`:**
+
+| Stage | Required skill file to Read | Mandatory gate before advancing |
+|---|---|---|
+| 1. Inspect | `01-workflow.md` + `01b-workflow-phase2.md` | Field roles, SPWs, antennas, elevation, flagging baseline |
+| 2. Precal | `10-precal-workflow.md` | `ms_workflow_status.missing_precal_steps == []` (`next_recommended_step == 'delay_bandpass_gain'`) |
+| 3. Calibrate (+ Polcal if IQUV) | `07-calibration-execution.md` (+ `09-polcal-execution.md`) | `ms_workflow_status.corrected_populated_target == True` (and `pol_applied_target == True` for IQUV) |
+| 4. Postcal target spectrum gate | `13-postcal-rfi-flagging.md` (and `11-imaging.md` Step 0.5) | **NEVER SKIP:** run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`. If `chan_diff_std_over_mad >= 1.5`, `max_spw_chan_diff_std_over_mad >= 1.8`, `chan_diff_gt10sigma_frac >= 0.001`, or `spw_rms_ratio >= 1.5`, run conservative target `rflag` (`ms_apply_rflag` / `ms_postcal_flag`, NEVER clip targets) and re-measure until clean (`ms_workflow_status.next_recommended_step == 'first_image'`). |
+| 5. Image (noise-limited) | `11-imaging.md` | **Read `11-imaging.md` BEFORE calling `ms_tclean`.** Derive `cell`/`imsize`/`pblimit`/`deconvolver`, run masked deep clean whenever `residual_in_model_rms_ratio > 1.5` or `residual_rms_jy > 1.3 * thermal_rms_jy`, remove/quarantine any rejected non-converged image, and deliver ONLY a converged (`stopcode in (2, 8)`) science image. |
+
 ## Locating the supporting files
 
 Every file named below is a **sibling of this `SKILL.md`**, in the same
 directory. Resolve each name against this file's own directory, not against the
-working directory and not against any `.claude/skills/` path — installed as a
-plugin this skill lives in a cache directory that has neither.
+working directory and not against any `.claude/skills/` path -- installed as a
+plugin this skill lives in a cache directory that has neither. The plugin or
+clone root (`<plugin_or_repo>`) is three directories above this `SKILL.md`
+(`<this_skill_dir>/../../..`).
 
 ## Running generated scripts
 
 The ms-modify and ms-create tools default to `execute=False`: they write a
-CASA script into the workdir and return its `script_path`. Run it with a
-Python that has casatasks:
+CASA script into the workdir, record the step in `<workdir>/stage_log.jsonl`,
+and return its `script_path`. Run it with a Python that has casatasks:
 
 - Installed as a plugin: the interpreter named in this session's context by the
   radio-analyst plugin (`.../bin/python` under `~/.claude/plugins/data/`).
-- Working in a clone: `pixi run python <script_path>` from the repo root.
+- Working in a clone: `.pixi/envs/default/bin/python` (or `pixi run python`) from the repo root.
 
 If neither is available, stop and say so. Do not install casatools into
 another environment.
+
+Run each script through the bounded-wait wrapper `scripts/plugin/run-step.sh`
+in the foreground (no `run_in_background`) with Bash `timeout=300000`:
+
+```bash
+bash <plugin_or_repo>/scripts/plugin/run-step.sh <python> <script> --wait 240
+```
+
+`<script>` is the absolute `script_path` the tool returned; `<python>` is the
+interpreter above. On first call for a script (when neither `<script>.rc` nor a
+live `<script>.pid` exists), `run-step.sh` launches `<python> <script>` detached
+under `setsid` writing `<script>.log` and `<script>.pid`, then waits up to 240 s
+(returning before the 5-minute prompt-cache TTL expires):
+
+- `status=done rc=0`: step succeeded; verify the expected output products exist
+  on disk, then proceed to the verification tool call.
+- `status=running` (`pid_alive=true`): job is still running cleanly. Re-run the
+  **exact same** `run-step.sh <python> <script> --wait 240` command; it
+  re-attaches to `<script>.pid` without relaunching. Never STOP on elapsed time
+  while `status=running`.
+- `status=done` with non-zero `rc`, or `status=crashed` (process exited without
+  writing `.rc`): STOP immediately and report the tail of `<script>.log` (which
+  `run-step.sh` prints). Never start the next script after a failure.
+
+**Hard rule -- NEVER exit, summarize completion, or write a final reduction
+report while any `run-step.sh` job is still `status=running`.** Do not assume a
+detached job will finish after you exit: ending the session tears down the
+headless runner/container and kills the running CASA process mid-step, leaving
+incomplete or missing output products. Keep re-invoking
+`run-step.sh <python> <script> --wait 240` until `status=done` (`rc=0`) and
+confirm the expected output products exist on disk before moving to quality
+stats or final reporting.
+
+A deliberate re-solve generates or overwrites `<script>`; remove `<script>.rc`
+first (`rm -f <script>.rc`) only when intentionally re-running the exact same
+script path without regenerating it.
 
 ## Start here
 
@@ -107,6 +157,7 @@ Read each file with the Read tool only when you reach that stage:
 - `09-polcal-execution.md`
 - `09b-polcal-reference.md` (polarisation reference tables, on demand from 09)
 - `10-precal-workflow.md`
+- `ledger.md` (automatic `stage_log.jsonl` replay ledger and `ms_reduction_log` manual overrides)
 - `11-imaging.md`
 - `12-selfcal.md`
 - `13-postcal-rfi-flagging.md`

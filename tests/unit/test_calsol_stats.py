@@ -524,6 +524,7 @@ class TestRunG:
             result = calsol_stats.run(str(tbl))
         assert "delay_ns" not in result["data"]
         assert "delay_rms_ns" not in result["data"]
+        assert "delay_median_ns" not in result["data"]
 
     def test_g_table_has_amp_phase_fields(self, tmp_path):
         tbl = tmp_path / "gain.g"
@@ -596,3 +597,305 @@ class TestAmpOutlierScan:
         assert ref[0]["spw_median"][0] is None and ref[0]["spw_n"][0] == 2
         assert ref[0]["spw_median"][1] is None
         assert not any(r["field"] == "flux" and r["spw"] in (0, 1) for r in rows)
+
+
+class TestAmpFracFloor:
+    """An amplitude outlier needs both the sigma test and a fractional deviation."""
+
+    ANTS = [f"ea{i:02d}" for i in range(1, 27)]
+
+    def _tight(self):
+        # 26 antennas agreeing to ~0.2%, the spread seen on a real phase cal.
+        rng = np.random.default_rng(1)
+        return (1.517 * (1 + rng.normal(0, 0.002, len(self.ANTS)))).reshape(-1, 1, 1)
+
+    def test_many_sigma_small_offset_is_not_an_outlier(self):
+        from ms_inspect.tools.calsol_stats import amp_outlier_scan
+
+        amp = self._tight()
+        amp[11, 0, 0] = 1.476  # 2.7% low: many sigma on a 0.2% spread
+        rows, _ = amp_outlier_scan(amp, self.ANTS, [0], ["phase"], 5.0)
+        assert rows == []
+
+    def test_large_offset_is_an_outlier(self):
+        from ms_inspect.tools.calsol_stats import amp_outlier_scan
+
+        amp = self._tight()
+        amp[11, 0, 0] = 1.517 * 0.6  # 40% low
+        rows, _ = amp_outlier_scan(amp, self.ANTS, [0], ["phase"], 5.0)
+        assert [r["antenna"] for r in rows] == ["ea12"]
+        assert rows[0]["frac_dev"] > 0.30
+
+    def test_threshold_reported(self):
+        from ms_inspect.tools.calsol_stats import AMP_FRAC_MIN, _compute_outliers
+
+        out = _compute_outliers(None, self._tight(), self.ANTS, [0], ["phase"], 3.0, 5.0)
+        assert out["thresholds"]["amp_frac_min"] == AMP_FRAC_MIN
+
+
+def _patch_all_for_k(tbl_path):
+    """Mocks for calsol_stats.run() on a K table whose SNR column is all 0 (as CASA writes)."""
+    ant1, fparam, flag, _ = _k_table_data()
+    snr = np.zeros_like(fparam)
+    ant_tb = _make_tb(getcol_side={"NAME": np.array(_ANT_NAMES)})
+    field_tb = _make_tb(getcol_side={"NAME": np.array(["3C286"])})
+    kw_tb = _make_tb(keywords={"VisCal": "K Jones"})
+    axis_tb = _make_tb(
+        getcol_side={"SPECTRAL_WINDOW_ID": np.array([0, 0, 0]), "FIELD_ID": np.array([0, 0, 0])}
+    )
+    sub = _make_subtable(nrows=_N_ANT, ant1=ant1, fparam=fparam, flag=flag, snr=snr)
+    slice_tb = _make_tb(nrows=_N_ANT, query_result=sub)
+    calls = []
+
+    def _open_table(path, **kwargs):
+        p = str(path)
+        calls.append(p)
+        if p.endswith("ANTENNA"):
+            return ant_tb
+        if p.endswith("FIELD"):
+            return field_tb
+        if p == str(tbl_path):
+            n = sum(1 for c in calls if c == str(tbl_path))
+            return kw_tb if n == 1 else axis_tb if n == 2 else slice_tb
+        return slice_tb
+
+    return _open_table
+
+
+class TestRunKSnr:
+    def test_zero_snr_delay_table_reports_no_low_snr(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("RADIO_MCP_DIR", raising=False)
+        tbl = tmp_path / "delay.k"
+        tbl.mkdir()
+        ot = _patch_all_for_k(tbl)
+        with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+            result = calsol_stats.run(str(tbl), verbosity="full")
+        assert result["status"] == "ok"
+        out = result["data"]["outliers"]
+        assert out["low_snr"] == [] and out["low_snr_n_antennas"] == 0
+        assert result["data"]["snr_mean"]["flag"] == "UNAVAILABLE"
+        npz = np.load(str(tbl) + ".calsol_stats.npz")
+        assert "snr_mean" not in npz.files
+
+
+# ---------------------------------------------------------------------------
+# Table-wide scalars: amp_median and delay_abs_max_ns
+# ---------------------------------------------------------------------------
+
+
+class TestTableScalars:
+    def _cparam(self):
+        # Antenna 0 at 1.0 throughout; antennas 1 and 2 at 0.1, 0.1, 10.
+        # Median over every solution is 1.0; median of the per-antenna means is 3.4.
+        rows = [1.0, 1.0, 1.0, 0.1, 0.1, 10.0, 0.1, 0.1, 10.0]
+        return np.array([[rows], [rows]], dtype=complex)
+
+    def _run(self, tmp_path, verbosity):
+        tbl = tmp_path / "leak.d"
+        tbl.mkdir()
+        ant1, _, flag, snr = _g_table_data()
+        sub = _make_subtable(nrows=_N_ANT * 3, ant1=ant1, cparam=self._cparam(), flag=flag, snr=snr)
+        base = _patch_all_for_g(tbl)
+
+        def _open_table(path, **kwargs):
+            got = base(path, **kwargs)
+            got.query.return_value = sub
+            return got
+
+        with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=_open_table):
+            return calsol_stats.run(str(tbl), verbosity=verbosity)
+
+    def test_amp_median_is_over_every_solution_not_the_antenna_means(self, tmp_path):
+        d = self._run(tmp_path, "full")["data"]
+        # the custom solutions were read: antenna 1's mean is 3.4, not 1.0
+        assert d["amp_mean"]["value"][1][0][0] == pytest.approx(3.4)
+        assert d["amp_median"]["value"] == pytest.approx(1.0)
+
+    def test_default_compact_call_returns_amp_median(self, tmp_path):
+        tbl = tmp_path / "gain.g"
+        tbl.mkdir()
+        with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=_patch_all_for_g(tbl)):
+            d = calsol_stats.run(str(tbl))["data"]
+        assert d["amp_median"]["value"] == pytest.approx(1.0)
+        assert d["amp_median"]["flag"] == "COMPLETE"
+
+    def test_delay_abs_max_in_full_and_compact(self, tmp_path):
+        tbl = tmp_path / "delay.k"
+        tbl.mkdir()
+        for verbosity in ("full", "compact"):
+            with patch(
+                "ms_inspect.tools.calsol_stats.open_table", side_effect=_patch_all_for_k(tbl)
+            ):
+                d = calsol_stats.run(str(tbl), verbosity=verbosity)["data"]
+            got = d["delay_abs_max_ns"]
+            got = got["value"] if isinstance(got, dict) else got
+            assert got == pytest.approx(3.1)
+            assert "amp_median" not in d
+
+    def test_g_table_has_no_delay_abs_max(self, tmp_path):
+        tbl = tmp_path / "gain.g"
+        tbl.mkdir()
+        with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=_patch_all_for_g(tbl)):
+            d = calsol_stats.run(str(tbl), verbosity="full")["data"]
+        assert "delay_abs_max_ns" not in d
+
+
+class TestKcrossAndSignedCompactDelay:
+    """CR-2: KCROSS corr-1 structural zero exclusion and signed largest-|delay| in compact mode."""
+
+    def _mock_delay_table(self, tbl_path, viscal: str, spw_delays: dict[int, np.ndarray]):
+        """Build open_table side_effect for a K or KCROSS table with per-SPW FPARAM [n_corr, 1, n_ant]."""
+        spws = sorted(spw_delays.keys())
+        ant_tb = _make_tb(getcol_side={"NAME": np.array(_ANT_NAMES)})
+        field_tb = _make_tb(getcol_side={"NAME": np.array(["3C286"])})
+        kw_tb = _make_tb(keywords={"VisCal": viscal})
+        axis_tb = _make_tb(
+            getcol_side={
+                "SPECTRAL_WINDOW_ID": np.repeat(spws, _N_ANT),
+                "FIELD_ID": np.zeros(len(spws) * _N_ANT, dtype=int),
+            }
+        )
+        ant1 = np.arange(_N_ANT)
+        flag = np.zeros((2, 1, _N_ANT), dtype=bool)
+        snr = np.zeros((2, 1, _N_ANT), dtype=float)
+        subs = {
+            spw: _make_subtable(
+                nrows=_N_ANT, ant1=ant1, fparam=fparam, flag=flag.copy(), snr=snr.copy()
+            )
+            for spw, fparam in spw_delays.items()
+        }
+
+        calls: list[str] = []
+
+        def _open_table(path, **kwargs):
+            p = str(path)
+            calls.append(p)
+            if p.endswith("ANTENNA"):
+                return ant_tb
+            if p.endswith("FIELD"):
+                return field_tb
+            n = sum(1 for c in calls if c == str(tbl_path))
+            if n == 1:
+                return kw_tb
+            if n == 2:
+                return axis_tb
+            tb = _make_tb(nrows=len(spws) * _N_ANT)
+
+            def _query(expr):
+                for spw in spws:
+                    if f"SPECTRAL_WINDOW_ID == {spw}" in expr:
+                        return subs[spw]
+                raise AssertionError(f"Unexpected query: {expr}")
+
+            tb.query.side_effect = _query
+            return tb
+
+        return _open_table
+
+    def test_kcross_single_spw_excludes_corr1_structural_zero(self, tmp_path):
+        tbl = tmp_path / "kcross.K"
+        tbl.mkdir()
+        # Corr 0 holds 10.69 ns on every antenna; corr 1 holds CASA's structural 0.0.
+        fparam = np.array([[[10.69, 10.69, 10.69]], [[0.0, 0.0, 0.0]]], dtype=float)
+        for viscal in ("Kcross Jones", "KCROSS Jones"):
+            ot = self._mock_delay_table(tbl, viscal, {0: fparam})
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                compact = calsol_stats.run(str(tbl), verbosity="compact")["data"]
+            ot_full = self._mock_delay_table(tbl, viscal, {0: fparam})
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot_full):
+                full = calsol_stats.run(str(tbl), verbosity="full")["data"]
+
+            # No 0.5x compact dilution and no 1/sqrt(2) RMS dilution!
+            assert compact["delay_ns"]["value"] == pytest.approx([10.69, 10.69, 10.69])
+            assert compact["delay_rms_ns"]["value"] == [[pytest.approx(10.69)]]
+            assert compact["delay_abs_max_ns"]["value"] == pytest.approx(10.69)
+            assert full["delay_rms_ns"]["value"] == [[pytest.approx(10.69)]]
+            assert full["delay_abs_max_ns"]["value"] == pytest.approx(10.69)
+
+    def test_kcross_multi_spw_opposite_sign_no_cancellation(self, tmp_path):
+        tbl = tmp_path / "kcross2.K"
+        tbl.mkdir()
+        # SPW 0 = +10.69 ns, SPW 1 = -6.68 ns (run S3 sign-cancellation regression)
+        f0 = np.array([[[10.69, 10.69, 10.69]], [[0.0, 0.0, 0.0]]], dtype=float)
+        f1 = np.array([[[-6.68, -6.68, -6.68]], [[0.0, 0.0, 0.0]]], dtype=float)
+        ot = self._mock_delay_table(tbl, "Kcross Jones", {0: f0, 1: f1})
+        with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+            compact = calsol_stats.run(str(tbl), verbosity="compact")["data"]
+        assert compact["delay_ns"]["value"] == pytest.approx([10.69, 10.69, 10.69])
+
+        # Flip magnitudes so negative SPW dominates: sign of -10.69 must be preserved!
+        f0_neg = np.array([[[6.68, 6.68, 6.68]], [[0.0, 0.0, 0.0]]], dtype=float)
+        f1_neg = np.array([[[-10.69, -10.69, -10.69]], [[0.0, 0.0, 0.0]]], dtype=float)
+        ot_neg = self._mock_delay_table(tbl, "Kcross Jones", {0: f0_neg, 1: f1_neg})
+        with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot_neg):
+            compact_neg = calsol_stats.run(str(tbl), verbosity="compact")["data"]
+        assert compact_neg["delay_ns"]["value"] == pytest.approx([-10.69, -10.69, -10.69])
+
+    def test_standard_k_table_retains_both_parallel_hands(self, tmp_path):
+        tbl = tmp_path / "delay.K"
+        tbl.mkdir()
+        fparam = np.array([[[1.0, 2.0, 3.0]], [[1.1, -2.5, 0.0]]], dtype=float)
+        ot = self._mock_delay_table(tbl, "K Jones", {0: fparam})
+        with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+            compact = calsol_stats.run(str(tbl), verbosity="compact")["data"]
+        assert compact["delay_ns"]["value"] == pytest.approx([1.1, -2.5, 3.0])
+        assert compact["delay_abs_max_ns"]["value"] == pytest.approx(3.0)
+        # Both corr 0 and corr 1 contribute to K-table RMS (including legitimate 0.0 on ant 2 corr 1)
+        expected_rms = math.sqrt(np.mean(np.array([1.0, 2.0, 3.0, 1.1, -2.5, 0.0]) ** 2))
+        assert compact["delay_rms_ns"]["value"] == [[pytest.approx(expected_rms)]]
+
+    def test_delay_median_ns_present_in_compact_and_distinguishes_sign_flip(self, tmp_path):
+        """Signed delay_median_ns exposes -8.5 ns -> +8.5 ns SPW flips hidden by unsigned delay_rms_ns."""
+        tbl = tmp_path / "kcross_flip.K"
+        tbl.mkdir()
+        f_neg = np.array([[[-8.5, -8.5, -8.5]], [[0.0, 0.0, 0.0]]], dtype=float)
+        f_pos = np.array([[[8.5, 8.5, 8.5]], [[0.0, 0.0, 0.0]]], dtype=float)
+
+        for verbosity in ("compact", "full"):
+            ot = self._mock_delay_table(tbl, "Kcross Jones", {0: f_neg, 1: f_pos})
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                d = calsol_stats.run(str(tbl), verbosity=verbosity)["data"]
+
+            # Unsigned RMS is identical across both SPWs (8.5 ns), hiding the 17 ns sign flip.
+            assert d["delay_rms_ns"]["value"] == [[pytest.approx(8.5)], [pytest.approx(8.5)]]
+            # Signed delay_median_ns directly distinguishes -8.5 ns vs +8.5 ns in both modes!
+            assert d["delay_median_ns"]["flag"] == "COMPLETE"
+            assert d["delay_median_ns"]["value"] == [[pytest.approx(-8.5)], [pytest.approx(8.5)]]
+
+
+class TestFparamPriorcalHandling:
+    @pytest.mark.parametrize(
+        ("fname", "viscal"),
+        [
+            ("gain_curves.gc", "EGainCurve Jones"),
+            ("opacities.opac", "TOpac Jones"),
+        ],
+    )
+    def test_fparam_only_priorcal_raises_structured_computation_error(
+        self, tmp_path, fname, viscal
+    ):
+        from ms_inspect.exceptions import ComputationError
+
+        tbl = tmp_path / fname
+        tbl.mkdir()
+        tb = _make_tb(keywords={"VisCal": viscal})
+        tb.colnames.return_value = [
+            "TIME",
+            "FIELD_ID",
+            "SPECTRAL_WINDOW_ID",
+            "ANTENNA1",
+            "FPARAM",
+            "FLAG",
+            "SNR",
+        ]
+        with (
+            patch("ms_inspect.tools.calsol_stats.open_table", return_value=tb),
+            pytest.raises(ComputationError) as exc_info,
+        ):
+            calsol_stats.run(str(tbl))
+
+        msg = str(exc_info.value)
+        assert "CPARAM" in msg
+        assert "FPARAM" in msg
+        assert viscal.replace(" Jones", "") in msg
+        assert "Available columns" in msg

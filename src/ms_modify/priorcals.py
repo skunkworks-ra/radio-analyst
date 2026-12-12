@@ -27,8 +27,11 @@ from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import response_envelope
 from ms_inspect.util.logs import write_script
 from ms_inspect.util.stage_log import record_stage
+from ms_modify import debug_mode
 
 TOOL_NAME = "ms_generate_priorcals"
+#: CASA tasks this tool calls; the valid debug_params keys (debug_mode.py).
+DEBUG_TASKS = ("gencal",)
 
 
 def _table_nrows(path: str) -> int:
@@ -155,8 +158,8 @@ if _table_nrows(ms_path + "/SYSPOWER") > 0:
             print("  rq: empty — skipped")
 else:
     skipped.append("requantizer.rq")
-    skip_reasons["requantizer.rq"] = "no SYSPOWER subtable (pre-WIDAR data)"
-    print("  rq: skipped (no SYSPOWER subtable — pre-WIDAR data)")
+    skip_reasons["requantizer.rq"] = "no SYSPOWER rows in MS"
+    print("  rq: skipped (no SYSPOWER rows in MS)")
 
 # 4 — Antenna positions
 print("Generating antenna position corrections...")
@@ -177,7 +180,7 @@ if "antpos.ap" not in skip_reasons:
         print("  antpos: empty — skipped (no corrections needed)")
 
 # Record only the tables that were produced and are non-empty. A skipped
-# prior is legitimate here — pre-WIDAR data has no SYSPOWER subtable, and an
+# prior is legitimate here — an MS with no SYSPOWER rows gets no rq table, and an
 # antpos table with no corrections is correctly empty — so absence must not
 # raise the way it does in the single-caltable tools. The skip reasons above
 # stay in this script's stdout; only the successes become durable record.
@@ -195,6 +198,8 @@ def run(
     ms_path: str,
     workdir: str,
     execute: bool = False,
+    debug: bool = False,
+    debug_params: dict | None = None,
 ) -> dict:
     """
     Generate prior calibration tables (gc, opac, rq, antpos).
@@ -237,7 +242,11 @@ def run(
         rq_table=rq_table,
         antpos_table=antpos_table,
     )
+    _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
+    if _debug:
+        warnings.append(debug_mode.note(_debug))
     write_script(script_path, script_content)
+    debug_mode.inject_file(script_path, _debug)
     casa_calls.append(f"write_script → {script_path}")
 
     if not execute:
@@ -262,6 +271,8 @@ def run(
     # execute=True: run gencal in-process
     try:
         from casatasks import gencal  # type: ignore[import]
+
+        gencal = debug_mode.wrap("gencal", gencal, _debug)
     except ImportError:
         from ms_inspect.exceptions import CASANotAvailableError
 
@@ -331,7 +342,7 @@ def run(
             skip_reasons["requantizer.rq"] = "gencal returned 0-row table"
     else:
         skipped.append("requantizer.rq")
-        skip_reasons["requantizer.rq"] = "no SYSPOWER subtable (pre-WIDAR data)"
+        skip_reasons["requantizer.rq"] = "no SYSPOWER rows in MS"
 
     # antpos
     if _run_gencal(antpos_table, "antpos", "antpos.ap"):

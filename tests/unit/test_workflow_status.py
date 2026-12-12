@@ -35,8 +35,8 @@ def fake_ms(tmp_path):
     return ms, workdir
 
 
-def _run(ms, workdir):
-    return workflow_status.run(str(ms), str(workdir))
+def _run(ms, workdir, stokes="I"):
+    return workflow_status.run(str(ms), str(workdir), stokes)
 
 
 class _Raiser:
@@ -123,7 +123,7 @@ def test_present_corrected_column_reads_true(fake_ms, monkeypatch):
     assert corrected["flag"] == "COMPLETE"
 
 
-def _log(workdir, *stages, product="/w/thing"):
+def _log(workdir, *stages, product="/w/thing", measurement=None):
     """Append a completed line per stage, the way a generated script does."""
     import json
 
@@ -131,17 +131,15 @@ def _log(workdir, *stages, product="/w/thing"):
 
     with open(workdir / STAGE_LOG_NAME, "a") as fh:
         for stage in stages:
-            fh.write(
-                json.dumps(
-                    {
-                        "stage": stage,
-                        "product": product,
-                        "at": "2026-09-02T00:00:00Z",
-                        "exists": True,
-                    }
-                )
-                + "\n"
-            )
+            entry = {
+                "stage": stage,
+                "product": product,
+                "at": "2026-09-02T00:00:00Z",
+                "exists": True,
+            }
+            if measurement is not None:
+                entry["measurement"] = measurement
+            fh.write(json.dumps(entry) + "\n")
 
 
 # --- helpers -----------------------------------------------------------------
@@ -246,7 +244,33 @@ def test_final_solves_advance_once_corrected_and_flagged(fake_ms, monkeypatch):
     monkeypatch.setattr(workflow_status, "open_table", _open)
     _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
 
-    assert _run(ms, workdir)["data"]["next_recommended_step"] == "delay_bandpass_gain"
+    res = _run(ms, workdir)
+    assert res["data"]["next_recommended_step"] == "delay_bandpass_gain"
+    assert res["data"]["missing_precal_steps"] == []
+
+
+def test_precal_missing_steps_track_setjy_initial_bandpass_and_initial_rflag(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    (ms / "STATE").mkdir()
+
+    def _open(path, *_args, **_kwargs):
+        if path.endswith("/STATE"):
+            return _table(nrows=3, colnames=[])
+        return _table(colnames=["DATA"])
+
+    monkeypatch.setattr(workflow_status, "open_table", _open)
+    _log(workdir, "set_intents", "preflag", "priorcals")
+    r1 = _run(ms, workdir)["data"]
+    assert r1["next_recommended_step"] == "setjy"
+    assert r1["missing_precal_steps"] == ["setjy", "initial_bandpass", "initial_rflag"]
+
+    _log(workdir, "setjy")
+    r2 = _run(ms, workdir)["data"]
+    assert r2["next_recommended_step"] == "initial_bandpass"
+    assert r2["missing_precal_steps"] == ["initial_bandpass", "initial_rflag"]
 
 
 # ---------------------------------------------------------------------------
@@ -333,3 +357,351 @@ def test_products_recorded_reports_the_paths_the_run_actually_used(fake_ms, monk
         "/w/delay.K",
         "/w/gain.g",
     ]
+
+
+# ---------------------------------------------------------------------------
+# stokes='IQUV': the same presence rule, two more steps
+# ---------------------------------------------------------------------------
+
+
+def _stokes_i_done(ms, workdir, monkeypatch):
+    """A workdir where the Stokes I chain has reached first_image."""
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(workdir, "gaincal", product="/w/delay.K", measurement={"gaintype": "K"})
+    _log(workdir, "bandpass", "fluxscale")
+    # calibrate's Stokes I apply on the target: parang is True by default, and
+    # no pol table is in the gaintable.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={"field": "T", "corrected_data": True, "parang": True, "pol_types": []},
+    )
+
+
+def _kcross(workdir):
+    _log(workdir, "gaincal", product="/w/kcross.K", measurement={"gaintype": "KCROSS"})
+
+
+def _dterms(workdir, poltype="Df"):
+    _log(workdir, "polcal", product="/w/dterms.D", measurement={"poltype": poltype})
+
+
+def _pol_apply(workdir, ms, pol_types=("Kcross", "Df")):
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "corrected_data": True,
+            "parang": True,
+            "pol_types": list(pol_types),
+        },
+    )
+
+
+def test_stokes_i_chain_is_unchanged_and_says_which_stokes(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    data = _run(ms, workdir)["data"]
+    assert data["next_recommended_step"] == "postcal_target_rfi"
+    assert data["target_spectrum_checked"]["value"] is False
+    assert data["stokes"] == "I"
+    assert "polcal_solves_completed" not in data
+    assert "pol_applied_target" not in data
+
+
+def test_postcal_target_rfi_advances_to_first_image_only_after_applycal(fake_ms, monkeypatch):
+    """Target spectrum check or rflag must happen on target MS AFTER applycal_target."""
+    ms, workdir = fake_ms
+    # Early rflag or DATA-only spw_amp_severity BEFORE applycal must not satisfy the gate.
+    _log(workdir, "rflag", product=str(ms))
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _log(workdir, "spw_amp_severity", product=str(ms), measurement={"datacolumn": "DATA"})
+    _log(workdir, "postcal_flag", product=str(workdir / "calibrators.ms"))
+    data = _run(ms, workdir)["data"]
+    assert data["target_spectrum_checked"]["value"] is False
+    assert data["next_recommended_step"] == "postcal_target_rfi"
+
+    # CORRECTED_DATA spectrum check on target MS advances to first_image.
+    _log(workdir, "spw_amp_severity", product=str(ms), measurement={"datacolumn": "CORRECTED_DATA"})
+    data2 = _run(ms, workdir)["data"]
+    assert data2["target_spectrum_checked"]["value"] is True
+    assert data2["next_recommended_step"] == "first_image"
+
+
+def test_postcal_flag_or_rflag_on_target_also_advances_to_first_image(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _log(workdir, "postcal_flag", product=str(ms))
+    data = _run(ms, workdir)["data"]
+    assert data["target_spectrum_checked"]["value"] is True
+    assert data["next_recommended_step"] == "first_image"
+
+
+def test_stokes_i_apply_on_calibrators_ms_does_not_satisfy_target_even_with_scratch_col(
+    fake_ms, monkeypatch
+):
+    """CASA applycal adds a scratch CORRECTED_DATA column before field selection;
+    if selectvis then fails, calibrators.ms applycal + target scratch column must
+    NOT report corrected_populated_target=True or advance to first_image."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(workdir, "gaincal", product="/w/delay.K", measurement={"gaintype": "K"})
+    _log(workdir, "bandpass", "fluxscale")
+    _log(
+        workdir,
+        "applycal",
+        product=str(cal_ms),
+        measurement={
+            "field": "J1331+3030",
+            "corrected_data": True,
+            "parang": True,
+            "pol_types": [],
+        },
+    )
+    res = _run(ms, workdir)
+    data = res["data"]
+    assert data["next_recommended_step"] == "applycal_target"
+    assert data["corrected_populated_target"]["value"] is False
+    assert data["corrected_populated_target"]["flag"] == "SUSPECT"
+    assert any("no completed applycal entry" in w for w in res["warnings"])
+
+
+def test_stokes_i_apply_matches_target_through_symlink(fake_ms, monkeypatch, tmp_path):
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(workdir, "gaincal", product="/w/delay.K", measurement={"gaintype": "K"})
+    _log(workdir, "bandpass", "fluxscale")
+    link = tmp_path / "target_link.ms"
+    link.symlink_to(ms)
+    _log(
+        workdir,
+        "applycal",
+        product=str(link),
+        measurement={"field": "3C391 C1", "corrected_data": True, "parang": True, "pol_types": []},
+    )
+    data = _run(ms, workdir)["data"]
+    assert data["corrected_populated_target"]["value"] is True
+    assert data["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_iquv_with_no_pol_solve_asks_for_polcal(fake_ms, monkeypatch):
+    """The Stokes I apply (parang True, no pol tables) must not satisfy it."""
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    data = _run(ms, workdir, "IQUV")["data"]
+    assert data["next_recommended_step"] == "polcal"
+    assert data["polcal_solves_completed"] == []
+    assert data["pol_applied_target"]["value"] is False
+
+
+def test_iquv_needs_both_kcross_and_dterms(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "polcal"
+
+
+def test_iquv_with_solves_asks_for_the_pol_apply(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir, "Df+QU")
+    data = _run(ms, workdir, "IQUV")["data"]
+    assert data["polcal_solves_completed"] == ["Kcross", "Df"]
+    assert data["next_recommended_step"] == "applycal_pol_target"
+
+
+def test_iquv_pol_apply_on_the_target_reaches_first_image(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    _pol_apply(workdir, ms)
+    data = _run(ms, workdir, "IQUV")["data"]
+    assert data["pol_applied_target"]["value"] is True
+    assert data["next_recommended_step"] == "postcal_target_rfi"
+    _log(workdir, "spw_amp_severity", product=str(ms), measurement={"datacolumn": "CORRECTED_DATA"})
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "first_image"
+
+
+def test_iquv_pol_apply_on_calibrators_ms_does_not_count(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    _pol_apply(workdir, workdir / "calibrators.ms")
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
+
+
+def test_iquv_pol_apply_matches_the_target_through_a_symlink(fake_ms, monkeypatch, tmp_path):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    link = tmp_path / "link.ms"
+    link.symlink_to(ms)
+    _pol_apply(workdir, link)
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_iquv_apply_without_dterms_table_does_not_count(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    _pol_apply(workdir, ms, pol_types=("Kcross",))
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
+
+
+def test_iquv_xf_is_reported_but_not_required(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    _log(workdir, "polcal", product="/w/polangle.X", measurement={"poltype": "Xf"})
+    _pol_apply(workdir, ms, pol_types=("Kcross", "Df", "Xf"))
+    data = _run(ms, workdir, "IQUV")["data"]
+    assert data["polcal_solves_completed"] == ["Kcross", "Df", "Xf"]
+    assert data["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_iquv_lines_without_the_solve_kind_do_not_count_and_warn(fake_ms, monkeypatch):
+    """Lines written by an older tool carry no gaintype/poltype/pol_types."""
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _log(workdir, "gaincal", product="/w/kcross.K")
+    _log(workdir, "polcal", product="/w/dterms.D")
+    result = _run(ms, workdir, "IQUV")
+    assert result["data"]["polcal_solves_completed"] == []
+    assert result["data"]["next_recommended_step"] == "polcal"
+    assert any("do not record the solve kind" in w for w in result["warnings"])
+
+
+def test_iquv_does_not_skip_an_earlier_missing_step(fake_ms, monkeypatch):
+    """Pol steps sit after the target applycal; they never jump the chain."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    monkeypatch.setattr(workflow_status, "open_table", _fake_main_table(colnames=["DATA"]))
+    _log(workdir, "set_intents")
+    _kcross(workdir)
+    _dterms(workdir)
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "apply_preflag"
+
+
+def test_unknown_stokes_is_refused(fake_ms):
+    from ms_inspect.exceptions import ComputationError
+
+    ms, workdir = fake_ms
+    with pytest.raises(ComputationError):
+        _run(ms, workdir, "QU")
+
+
+def test_iquv_plain_d_solve_is_not_a_dterm_solve(fake_ms, monkeypatch):
+    """The apply side counts only Df VisCal types, so the solve side must too:
+    otherwise a 'D' solve counts as done and its apply never does."""
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir, "D")
+    data = _run(ms, workdir, "IQUV")["data"]
+    assert data["polcal_solves_completed"] == ["Kcross"]
+    assert data["next_recommended_step"] == "polcal"
+
+
+def test_inplace_preflag_advances_through_precal_without_calibrators_ms_or_false_suspect(
+    fake_ms, monkeypatch
+):
+    """When preflag ran with do_split=False, workflow_status does not demand calibrators.ms
+    and does not flag in-place initial_bandpass CORRECTED_DATA as SUSPECT."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    colnames = ["DATA"]
+
+    def _open(path, *_args, **_kwargs):
+        if path.endswith("/STATE"):
+            return _table(nrows=3, colnames=[])
+        return _table(colnames=colnames)
+
+    monkeypatch.setattr(workflow_status, "open_table", _open)
+    _log(workdir, "set_intents")
+    _log(
+        workdir,
+        "preflag",
+        product=str(ms),
+        measurement={"flagged_fraction": 0.1, "do_split": False},
+    )
+
+    r1 = _run(ms, workdir)
+    assert r1["data"]["next_recommended_step"] == "generate_priorcals"
+    assert "preflag" not in r1["data"]["missing_precal_steps"]
+    assert not any("calibrators.ms is not present" in w for w in r1["warnings"])
+
+    _log(workdir, "priorcals", product=str(workdir / "gain_curves.gc"))
+    _log(workdir, "setjy", product=str(ms))
+    _log(workdir, "initial_bandpass", product=str(ms))
+    colnames.append("CORRECTED_DATA")
+
+    r2 = _run(ms, workdir)
+    assert r2["data"]["next_recommended_step"] == "apply_initial_rflag_then_applycal"
+    assert r2["data"]["corrected_populated_target"]["value"] is False
+    assert r2["data"]["corrected_populated_target"]["flag"] == "COMPLETE"
+    assert r2["completeness_summary"] == "COMPLETE"
+
+    _log(workdir, "initial_rflag", product=str(ms))
+    r3 = _run(ms, workdir)
+    assert r3["data"]["missing_precal_steps"] == []
+    assert r3["data"]["next_recommended_step"] == "delay_bandpass_gain"
+    assert r3["completeness_summary"] == "COMPLETE"
+
+
+def test_inplace_preflag_reports_probe_failed_corrected_target_when_main_unreadable(
+    fake_ms, monkeypatch
+):
+    """In-place precal must surface a failed target MAIN probe rather than falling through."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+
+    def _open(path, *_args, **_kwargs):
+        if path.endswith("/STATE"):
+            return _table(nrows=3, colnames=[])
+        raise RuntimeError("table lock held")
+
+    monkeypatch.setattr(workflow_status, "open_table", _open)
+    _log(workdir, "set_intents")
+    _log(
+        workdir,
+        "preflag",
+        product=str(ms),
+        measurement={"flagged_fraction": 0.1, "do_split": False},
+    )
+    _log(workdir, "priorcals", product=str(workdir / "gain_curves.gc"))
+    _log(workdir, "setjy", product=str(ms))
+    _log(workdir, "initial_bandpass", product=str(ms))
+
+    res = _run(ms, workdir)
+    assert res["data"]["next_recommended_step"] == "probe_failed_corrected_target"
+    assert res["data"]["corrected_populated_target"]["flag"] == "UNAVAILABLE"

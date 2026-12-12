@@ -1,5 +1,13 @@
 # 00 — Playbook (stage → next action)
 
+## Mandatory 5-Stage E2E Contract (read each stage's file before its write tools)
+
+1. **Inspect** -> Read `01-workflow.md` + `01b-workflow-phase2.md`
+2. **Precal** -> Read `10-precal-workflow.md` (`missing_precal_steps == []`)
+3. **Calibrate** (+ Polcal if IQUV) -> Read `07-calibration-execution.md` (+ `09-polcal-execution.md`)
+4. **Postcal target spectrum gate (`next_recommended_step == 'postcal_target_rfi'`)** -> Read `13-postcal-rfi-flagging.md` and run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`; flag with `rflag` only (never clip targets) and re-measure until clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`, `spw_rms_ratio < 1.5`)
+5. **Image (`next_recommended_step == 'first_image'`)** -> **MUST Read `11-imaging.md` before calling `ms_tclean`** (never ship an unmasked quick-look or a non-converged/rejected image)
+
 Find your current state in the left column. Run the right-column tool
 (or read the named skill file for decision tables).
 
@@ -7,13 +15,13 @@ Find your current state in the left column. Run the right-column tool
 
 | Current state | Next action |
 |---------------|-------------|
-| Starting from ASDM | `ms_import_asdm(..., execute=False)` → run script → `ms_verify_import` |
+| Starting from ASDM | Run `/import` (or `ms_sdm_summary` -> `ms_import_asdm(..., execute=False)` -> run -> `ms_verify_import`; split continuum SPWs if mixed line+continuum or setup SPWs exist) |
 | MS imported, no intents | `ms_set_intents(ms_path)` → proceed |
 | MS imported, intents present | Run `/inspect` or read `01-workflow.md` |
 | Phase 1 + 2 inspection done, go decision | Run `/precal` or read `10-precal-workflow.md` |
-| Pre-cal complete (rflag done, CORRECTED populated) | Run `/calibrate` or read `07-calibration-execution.md` |
-| Calibration solve done (G/B/K/fluxscale) | For pol: `/polcal` or read `09-polcal-execution.md`; else `/image` |
-| Polcal done | `/image` with stokes='IQUV' or read `11-imaging.md` |
+| Pre-cal complete (`ms_workflow_status.next_recommended_step == 'delay_bandpass_gain'`, `missing_precal_steps == []`) | Run `/calibrate` or read `07-calibration-execution.md` |
+| Calibration solve done (`next_recommended_step == 'postcal_target_rfi'`, or `'polcal'` for IQUV) | For pol: `/polcal` or read `09-polcal-execution.md`. Then **MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`** (read `13-postcal-rfi-flagging.md` if elevated: run `ms_apply_rflag` / `/postcal` and re-measure until clean) until `next_recommended_step == 'first_image'` |
+| Target spectrum verified clean (`next_recommended_step == 'first_image'`) | **MUST Read `11-imaging.md` before calling `ms_tclean`**, then run `/image` (`stokes='I'`, followed by `stokes='IQUV'` if polcal ran) |
 | First-pass image done | Read `12-selfcal.md` — one-pass phase selfcal with before/after assessment |
 | Final applycal done, RFI on target/phase cal | Read `13-postcal-rfi-flagging.md` — residual clip on the primaries, per-channel triage on the target |
 
@@ -21,41 +29,7 @@ Find your current state in the left column. Run the right-column tool
 
 ## Record every step that worked
 
-After each step you have **validated** — the script ran, the caltable or MS
-came out as expected, the diagnostic looked right — append it to the
-reduction ledger:
-
-```
-ms_reduction_log(action='append', workdir=<workdir>, tool=<tool name>,
-                 params=<the exact params that worked>,
-                 script_path=<the script you ran>,
-                 outputs=<paths and key numbers worth keeping>,
-                 rationale=<why, in one line>,
-                 skill_rule=<the file and step you followed, e.g. '07 Step 3'>)
-```
-
-Append the call that worked, not the one you meant to make, and only after
-its output has been checked. One entry per write call:
-
-- `tool` is the write tool's own name (`ms_gaincal`, not `ms_gaincal (G0)`);
-  three `ms_applycal` calls are three entries. Use `manual` for work done off
-  the tools.
-- `params` are the literal arguments of that call; `execute` is `true` or
-  `false`, as passed.
-- `script_path` is the script that actually ran: the generated one, the
-  generated one after your edit, or your own (`manual`). Required unless the
-  call ran with `execute=true`; always required for `ms_set_intents` (use the
-  `set_intents.py` it writes) and `manual`. The ledger stores its hash; replay
-  runs it.
-- Checks (`ms_calsol_stats`, `ms_flag_summary`, ...) are not entries. Put
-  their key numbers in the `outputs` of the step they verify.
-
-The tool refuses an entry it could not replay and says why. The ledger is the working record of this
-reduction: `action='list'` gives a compact step summary when you have lost
-the thread, and `action='render'` emits the ordered recipe plus a replay
-script, which is what makes the reduction reproducible by someone else (or
-by you, six months later). A step that is not appended did not happen as far
-as the record is concerned.
+See `ledger.md`.
 
 ## Load skill files on demand
 - 01-workflow.md / 01b-workflow-phase2.md — orientation + instrument sanity

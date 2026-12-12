@@ -6,6 +6,7 @@ Unit tests for ms_create/report.py — ms_report HTML builder. No CASA required
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -28,23 +29,19 @@ def workdir(tmp_path):
     )
     (tmp_path / "plots").mkdir()
     (tmp_path / "plots" / "caltables_overview.html").write_text("<html></html>")
-    hook = {"event": "stop", "session_id": "s", "open": ["[image] m2 ms_tclean: not called"]}
-    (tmp_path / "reduce_hooks.jsonl").write_text(json.dumps(hook) + "\n")
     return tmp_path
 
 
-def test_report_lays_out_ledger_items_plots_and_sections(workdir):
+def test_report_lays_out_ledger_plots_and_sections(workdir):
     env = report.run(
         str(workdir), summary="Para one.\n\nPara <two>.", decisions="No selfcal: DR 25."
     )
     page = (workdir / "report.html").read_text()
     assert env["data"]["n_steps"]["value"] == 2
-    assert env["data"]["n_open_items"]["value"] == 1
     assert page.count('class="keep"') == 2
     assert "G0 &lt;before&gt; bandpass" in page and "<before>" not in page
     assert "<p>Para one.</p><p>Para &lt;two&gt;.</p>" in page
     assert "No selfcal: DR 25." in page
-    assert "[image] m2 ms_tclean: not called" in page
     assert 'href="plots/caltables_overview.html"' in page
     assert 'href="gaincal_G0.py"' in page
     assert "keep_steps=[" in page  # the composer the boxes drive
@@ -60,9 +57,8 @@ def test_replay_script_is_linked_once_rendered(workdir):
     assert 'href="reduction_replay.py"' in page and "_run_script(" in page
 
 
-def test_no_hook_log_is_unavailable_not_zero(tmp_path):
+def test_empty_workdir_reports_zero_steps(tmp_path):
     env = report.run(str(tmp_path))
-    assert env["data"]["n_open_items"]["flag"] == "UNAVAILABLE"
     assert env["data"]["n_steps"]["value"] == 0
 
 
@@ -123,3 +119,74 @@ def test_dead_script_path_is_plain_text(tmp_path):
     steps = (tmp_path / "report.html").read_text().split("<h2>Steps")[1].split("<h2>Open")[0]
     assert "applycal.py" in steps
     assert 'href="applycal.py"' not in steps
+
+
+def test_workdir_pngs_are_embedded_in_order(workdir):
+    from ms_create.report import run
+
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360000002000100e221bc330000000049454e44ae426082"
+    )
+    (Path(workdir) / "img_hogbom.png").write_bytes(png)
+    (Path(workdir) / "plots").mkdir(exist_ok=True)
+    (Path(workdir) / "plots" / "gain.png").write_bytes(png)
+    out = run(workdir)
+    page = (Path(workdir) / "report.html").read_text()
+    assert page.count("data:image/png;base64,") == 2
+    assert "<figcaption>img_hogbom.png</figcaption>" in page
+    assert "<figcaption>plots/gain.png</figcaption>" in page
+    assert out["data"]["images_embedded"]["value"] == ["img_hogbom.png", "plots/gain.png"]
+
+
+def test_long_backtick_span_is_plain_text(workdir):
+    from ms_create.report import MAX_CODE_SPAN, run
+
+    long = "x " * MAX_CODE_SPAN
+    run(workdir, summary=f"- `refant = ea21` and `{long}`")
+    page = (Path(workdir) / "report.html").read_text()
+    assert "<code>refant = ea21</code>" in page
+    assert f"<code>{long}</code>" not in page and long in page
+
+
+def test_accounting_table_and_rebuild_without_inputs(workdir):
+    from ms_create.report import run
+
+    run(workdir, summary="- first pass")
+    acct = {
+        "total_cost_usd_estimate": 1.7,
+        "model_cost_usd_estimate": {"m-sonnet": 1.45, "m-haiku": 0.25},
+        "note": "measured tokens, estimated cost",
+        "sessions": [
+            {
+                "session": "main (orchestrator)",
+                "model": "m-sonnet",
+                "tool_calls": 40,
+                "output_tokens": 57204,
+                "cost_usd_estimate": 1.45,
+            },
+            {
+                "session": "radio-analyst:precal-stage",
+                "model": "m-haiku",
+                "tool_calls": 34,
+                "output_tokens": 13263,
+                "cost_usd_estimate": None,
+            },
+        ],
+    }
+    (Path(workdir) / "accounting.json").write_text(json.dumps(acct))
+    run(workdir, reuse_saved=True)  # rebuild with the saved narrative
+    page = (Path(workdir) / "report.html").read_text()
+    assert "first pass" in page
+    assert "Cost and sessions" in page and "radio-analyst:precal-stage" in page
+    assert "13263" in page and "1.4500<" in page and "<td>n/a</td>" in page
+
+
+def test_empty_call_does_not_replay_saved_narrative(workdir):
+    from ms_create.report import run
+
+    run(workdir, summary="- old narrative")
+    out = run(workdir)
+    page = (Path(workdir) / "report.html").read_text()
+    assert "old narrative" not in page
+    assert out["data"]["narrative_source"]["value"] == "this call"

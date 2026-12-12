@@ -10,10 +10,19 @@ Sequence: initial phase → delay → bandpass → gain (flux) → gain (phase, 
 
 ## Execution protocol
 
-Every `execute=False` tool call generates a CASA script that runs as a background
-job. **Wait for it to finish, however long it takes** — do not impose timeouts or
-retry counters; CASA solves on real data are long-running. Confirm success by the
-expected output (caltable on disk, return code 0) after the job exits.
+Every `execute=False` tool call generates a CASA script and records it in
+`stage_log.jsonl`. Run it via `run-step.sh` (`--wait 240`) as SKILL.md "Running
+generated scripts" says, re-running on `status=running` until `status=done` --
+do not impose retry caps on running CASA solves. Confirm success by `rc=0` and
+the expected caltable on disk after the job exits.
+
+Before every modifying call (`ms_gaincal`, `ms_bandpass`, `ms_fluxscale`,
+`ms_applycal`, `ms_flag_data`, `ms_flag_caltable`), record a one-line
+Pre-Call Provenance Gate check (`parameter | tool_name -> exact_returned_value | value_to_pass`)
+from the inspection tools below (`ms_field_list`, `ms_spectral_window_list`,
+`ms_antenna_list`, `ms_verify_priorcals`, `ms_refant`). Never import or run
+`casatasks` or `casatools` directly in bash (not even read-only, diagnostics, or
+scratch-MS tests) or fill parameters from memory.
 
 ---
 
@@ -23,20 +32,19 @@ Fill every `{PLACEHOLDER}` from Phase 1–2 tool outputs before calling any solv
 
 | Placeholder | Source tool | What to extract |
 |---|---|---|
-| `{VIS}` | `ms_observation_info` | absolute path to the calibrators MS |
+| `{VIS}` | provided in prompt | absolute path to the MS used for solving (`{FULL_MS}` when precal ran in-place with `do_split=False`, or `{WORKDIR}/calibrators.ms` if a helper calibrators MS was split) |
+| `{FULL_MS}` | provided in prompt | absolute path to the full MS holding all calibrator and target fields |
 | `{FLUX_FIELD}` | `ms_field_list` | field name of the primary flux/bandpass calibrator |
 | `{BP_FIELD}` | `ms_field_list` | same as FLUX_FIELD unless a dedicated BP cal is present |
 | `{PHASE_FIELD}` | `ms_field_list` | field name(s) of phase calibrators, comma-separated |
-| `{TARGET_FIELD}` | `ms_field_list` | field name of the science target |
-| `{CAL_FIELDS}` | `ms_field_list` | comma-separated names of ALL calibrators |
+| `{POL_ANGLE_FIELD}`, `{LEAKAGE_FIELD}` | `ms_field_list` | distinct polarization angle / leakage calibrator field name(s), if different from `{FLUX_FIELD}` and `{PHASE_FIELD}` (MUST be included in Step 4 `gain.G`, Step 6 `fluxscale`, and Step 7b `applycal` with `gainfield=<self>`) |
+| `{TARGET_FIELD}` | `ms_field_list` | field name(s) of the science target (for a mosaic: comma-separated `mosaic_groups[].field_names`, e.g. `'SRC C1,SRC C2,...'`, never `group_name`) |
+| `{CAL_FIELDS}` | `ms_field_list` | comma-separated names of ALL distinct calibrators (`{FLUX_FIELD},{PHASE_FIELD}` plus distinct `{POL_ANGLE_FIELD}` / `{LEAKAGE_FIELD}`) |
 | `{ALL_SPW}` | `ms_spectral_window_list` | spw selection string, e.g. `'0~15'` |
 | `{CENTER_CHANNELS}` | `ms_spectral_window_list` | from `ms_spectral_window_list.suggested.center_channels_string` |
 | `{WIDE_CHANNELS}` | `ms_spectral_window_list` | from `ms_spectral_window_list.suggested.wide_channels_string` |
-| `{CORRSTRING}` | `ms_correlator_config` | from `ms_correlator_config.corrstring_casa` |
-| `{REFANT}` | `ms_refant` | reference antenna name, e.g. `'ea09'` |
-| `{FLUX_STANDARD}` | `ms_field_list` + band | see §Flux standards |
+| `{REFANT}` | `ms_refant` | reference antenna name, e.g. `'eaNN'` |
 | `{MINBLPERANT}` | `ms_antenna_list` | from `ms_antenna_list.recommended_minblperant` |
-| `{INT_TIME_S}` | `ms_scan_list` | integration time in seconds |
 | `{PRIORCALS}` | `ms_verify_priorcals` | from `ms_verify_priorcals.priorcals_list` |
 | `{WORKDIR}` | provided in prompt | directory to write all caltables into |
 
@@ -54,6 +62,10 @@ IDs, convert to names before proceeding.
 ---
 
 ## Flux standards
+
+The flux model is set in precal (`ms_setjy`, `10-precal-workflow.md`); the
+calibrate stage does not call `ms_setjy`. This section is the reason behind the
+precal rule.
 
 **Do not pass `standard` to `ms_setjy`.** Leave it empty, which is the default.
 The tool then resolves a standard PER FIELD from that field's own observing
@@ -103,32 +115,6 @@ substitute standard. Supply `manual_flux={'<field>': {'fluxdensity': [I,Q,U,V],
 For VLA P-band, the ionosphere varies on timescales of seconds — see 08-pband-specifics.md
 for P-band-specific solint overrides.
 
-### solint SNR check — run before Step 4
-
-Before committing to `solint='inf'` for the gain solve, verify the predicted SNR
-is adequate. Use the flux density from `ms_setjy` output (`{FLUX_JY}`).
-
-```
-ms_gaincal_snr_predict(
-    ms_path        = {VIS},
-    field          = {FLUX_FIELD},
-    solint_seconds = -1,          # -1 = use full scan length (equivalent to solint='inf')
-    snr_threshold  = 3.0,
-    flux_jy        = {FLUX_JY},   # Stokes I flux density from ms_setjy
-)
-```
-
-Read `predicted_snr_per_spw[antenna, spw]` from the output:
-
-| Result | Action |
-|--------|--------|
-| All SPWs > 5.0 | Proceed with `solint='inf'` as planned |
-| Any SPW 3.0–5.0 | Proceed; note the low-SNR SPWs in the run log |
-| Any SPW < 3.0 | Try `solint_seconds` equal to your scan length / 2 in the tool; if still < 3.0, use `combine='scan'` in the gaincal call |
-
-If `flux_jy` is UNAVAILABLE (setjy was not run or the source is not in the catalogue),
-the tool returns UNAVAILABLE for all SNR fields. Skip the check and proceed; note it.
-
 ---
 
 ## Calibration table naming convention
@@ -157,7 +143,7 @@ solutions from propagating into every downstream solve.
 | `bandpass.B` | after Step 3, before Step 4 gain solve | tfcrop | 5.0 |
 | `gain.G` | after Step 4, before fluxscale — **only if ≥ 10 solution intervals per antenna per field** (see below) | rflag | 5.0 |
 | `dterms.D` (polcal) | after the D-term solve (skill 09) | rflag | 5.0 |
-| `delay.K` | — | — | **do not autoflag** — one value per antenna; inspect with `ms_calsol_stats`, flag the bad antenna's data and re-solve (below) |
+| `delay.K` | — | — | **do not autoflag** — one value per antenna; inspect with `ms_calsol_stats`, flag the bad antenna's data and re-solve (below; not for an antenna flagged under Dead antenna; an antenna with no solution at all is noted, not re-solved) |
 
 `ms_flag_caltable` auto-routes the mode from the table's VisCal type, so you
 normally pass only `caltable_path`, `workdir`, and `sigma`. Default `sigma=5.0`
@@ -165,8 +151,8 @@ is gentle — it catches the worst outliers without over-flagging.
 
 **Gain tables need enough time samples.** rflag judges each gain solution against
 its neighbours in time. With `solint='inf'` on a few calibrator scans there are
-only 2–3 points per antenna per field, and rflag flags real solutions (24A-376:
-3C147 on 2 scans went 16 % → 28 % flagged, other fields untouched).
+only 2–3 points per antenna per field, and rflag flags real solutions (observed:
+a flux calibrator on 2 scans went 16 % → 28 % flagged, other fields untouched).
 `ms_flag_caltable` reports `solution_intervals` (min / median / max per field,
 SpW, antenna) and refuses to auto-route a G/T table whose median is below
 `min_intervals` (default 10). In that case inspect with `ms_calsol_stats` and
@@ -174,11 +160,27 @@ flag the bad data by hand (next subsection); do not force `mode='rflag'` unless
 the counts justify it. Bandpass and D-term tables vary along frequency and are
 not affected.
 
+### Dead antenna: lost in G0 and K, flag it everywhere
+
+After the K solve, compare `antennas_lost` from the G0 and K
+`ms_calsol_stats`. An antenna in both lists has no solution in either table,
+on any field: it is dead for this observation. If more than 3 antennas are in
+both, stop and report; do not flag. Otherwise, before the bandpass solve, flag
+each one on `{VIS}` and on `{FULL_MS}`, all fields and times:
+`ms_flag_data(ms_path=<each>, workdir={WORKDIR}, antenna=<name>,
+reason="<name> in antennas_lost of G0 and K", execute=True)` (both calls record
+automatically to `stage_log.jsonl`). Do not re-solve.
+
+An antenna lost in only some tables (G0 or K alone, or first at B or G) is not
+flagged here: applycal (`applymode='calflag'`) flags its data where it has no
+solution. Name it and the tables that lost it in the report.
+
 ### Flagging by hand: flag the data, not the solution
 
 When `ms_calsol_stats` names a bad solution — an antenna whose amplitude drops
 on one scan, a phase jump, a delay outlier — **flag the visibilities behind it
 with `ms_flag_data` and re-solve.** Do not flag the solution in the caltable.
+An antenna flagged under Dead antenna is the exception: no re-solve.
 
 Why the data and not the table:
 
@@ -205,8 +207,8 @@ Procedure:
    MS. Read `selection_flagged_after` against `selection_total`. A selection
    matching 0 visibilities means the selection is wrong, not that the data is
    clean.
-3. Append the call to the ledger (`ms_reduction_log`), reason included. The
-   reason is the only record of why the data went.
+3. Put the exact measurement in `reason`: `stage_log.jsonl` records the call
+   and its `reason` automatically as the audit record of why the data went.
 4. Re-solve the table that showed the fault, and every table downstream of it
    that was solved with it as a prior.
 5. Re-run `ms_calsol_stats` on the new table. The outlier should be gone and
@@ -293,14 +295,14 @@ ms_gaincal(
 
 **Inspect G0 solutions:**
 ```
-ms_calsol_stats(caltable_path = {WORKDIR}/initial_phase.G0, verbosity = 'full')
+ms_calsol_stats(caltable_path = {WORKDIR}/initial_phase.G0)
 ```
 
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
-| `phase_rms_deg[ant, spw=0, field=0]` | all antennas | < 60° | > 60° on most antennas → suspect source model or data column; do not proceed |
+| `phase_rms_deg[ant]` | all antennas | < 60 deg | > 60 deg on most antennas -> suspect source model or data column; do not proceed |
 | `overall_flagged_frac` | scalar | < 0.15 | > 0.15 → check refant and CENTER_CHANNELS selection |
-| `antennas_lost` | list | empty or 1 | > 1 → note antenna names; re-examine flagging |
+| `antennas_lost` | list | empty or 1 | any → note it; compare with K (Dead antenna, above); > 1 → also note in the report |
 | `outliers.low_snr` | list | empty | non-empty → inspect named antennas; low SNR on G0 is a warning, not a hard stop |
 
 A single integration with a phase jump on one antenna is acceptable — do not re-solve.
@@ -334,15 +336,16 @@ ms_gaincal(
 
 **Inspect K solutions:**
 ```
-ms_calsol_stats(caltable_path = {WORKDIR}/delay.K, verbosity = 'full')
+ms_calsol_stats(caltable_path = {WORKDIR}/delay.K)
 ```
 
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
-| `delay_ns[ant, spw, field=0, corr]` | all antennas | abs value < 30 ns | > 50 ns on one antenna → hardware or cabling problem; note in summary |
-| `delay_rms_ns[spw, field=0]` | all SPWs | < 10 ns | > 10 ns → delay solve may have failed on that SPW |
+| `delay_ns[ant]` / `delay_abs_max_ns` | all antennas | abs value < 30 ns | > 50 ns on one antenna -> hardware or cabling problem; note in summary |
+| `delay_median_ns[spw, field=0]` & `delay_rms_ns[spw, field=0]` (cross-SPW phase-turn check) | all SPWs | No single-SPW outlier with `max(\|delay_median_ns[spw] - med_spw(delay_median_ns)\|, \|delay_rms_ns[spw] - med_spw(delay_rms_ns)\|) * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg` across the SPW; equivalently `* spw_bw_ghz > 0.25`) AND `> 5 * MAD_spw_ns` (checks BOTH signed median shift and symmetric antenna-scatter RMS blowup, since `gaintype='K'` antenna delays around `refant` have both signs) | Single-SPW outlier exceeding both `0.25` cycles across the SPW and `5 * MAD_spw_ns` -> narrowband RFI hijacked the FFT delay peak (even at low visibility flag fraction); flag that SPW's solutions via `ms_flag_caltable(caltable_path='{WORKDIR}/delay.K', mode='manual', spw='<bad_spw>', reason=...)` or flag the RFI visibilities and re-solve / exclude that SPW |
 | `overall_flagged_frac` | scalar | < 0.10 | > 0.10 → check WIDE_CHANNELS selection |
-| `outliers.low_snr` | list | empty | non-empty → inspect named antennas; a delay SNR outlier often signals a hardware problem worth noting |
+| `outliers.low_snr` | — | — | not reported for delay tables: CASA writes no solution SNR for K |
+| `antennas_lost` | list | empty | also in G0's list → flag it everywhere now (Dead antenna, above), no re-solve; only here → note it |
 
 VLA typically shows delays within ±5 ns after a recent configuration change.
 Delays of ±200+ ns on any antenna may indicate a polarization feed swap — escalate.
@@ -378,17 +381,17 @@ of a delay solution makes no physical sense and creates artifacts at scan edges.
 
 **Inspect B solutions:**
 ```
-ms_calsol_stats(caltable_path = {WORKDIR}/bandpass.B, verbosity = 'full')
+ms_calsol_stats(caltable_path = {WORKDIR}/bandpass.B)
 ```
 
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
-| `overall_flagged_frac` | scalar | < 0.10 | 0.10–0.20 → note; > 0.20 → loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries) |
-| `n_antennas_lost` | scalar | ≤ 1 | 2–3 → check refant and bp_field; > 3 → hard stop |
-| `phase_rms_deg[ant, spw, field=bp_field_idx]` | all antennas | < 10° | 10–30° → warn; > 30° → delay solve likely failed; re-run Step 2. On a single-solution bandpass `phase_rms_axis` is `channel`: scatter across the band about the mean, so a leftover delay slope shows here |
-| `amp_array[ant, spw, field=bp_field_idx, :]` | all antennas | smooth, ~1.0 | Large mid-band excursions → suspect antenna; edge roll-off is normal |
-| `outliers.low_snr` | list | empty | non-empty → inspect named antennas; SNR < 3 on BP is a hard concern |
-| `outliers.amp_outliers` | list | empty | non-empty → antenna has anomalous amplitude shape; check against `amp_array` for that antenna |
+| `overall_flagged_frac` | scalar | < 0.10 | 0.10-0.20 -> note; > 0.20 -> loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries) |
+| `n_antennas_lost` | scalar | <= 1 | 2-3 -> check refant and bp_field; > 3 -> hard stop |
+| `phase_rms_deg[ant]` | all antennas | < 10 deg | 10-30 deg -> warn; > 30 deg -> delay solve likely failed; re-run Step 2. On a single-solution bandpass `phase_rms_axis` is `channel`: scatter across the band about the mean, so a leftover delay slope shows here |
+| `amp_mean[ant]`, `amp_std[ant]` | all antennas | consistent across array, low scatter | Large mid-band excursions show in `outliers.amp_outliers` (call `ms_calsol_stats_detail` on named antennas); edge roll-off is normal |
+| `outliers.low_snr` | list | empty | non-empty -> inspect named antennas; SNR < 3 on BP is a hard concern |
+| `outliers.amp_outliers` | list | empty | non-empty -> antenna has anomalous amplitude shape; inspect with `ms_calsol_stats_detail` |
 
 Both polarizations on a given antenna should show the same amplitude shape within ~10%.
 
@@ -399,11 +402,14 @@ Both polarizations on a given antenna should show the same amplitude shape withi
 
 ## Step 4 — Gain calibration, all calibrators
 
-**Purpose:** solve for complex antenna gains on all calibrators in a single call.
-Solving all fields together produces one table that fluxscale can directly use
-to compare flux and phase calibrator solutions.
+**Purpose:** solve for complex antenna gains on **ALL distinct calibrators**
+(`{FLUX_FIELD}`, `{PHASE_FIELD}`, plus `{POL_ANGLE_FIELD}` and `{LEAKAGE_FIELD}`
+whenever distinct from `{FLUX_FIELD}`/`{PHASE_FIELD}`) in a single call.
+Solving every calibrator together ensures every calibrator has its own rows in
+`gain.G` and `gain.fluxscaled` -- NEVER omit a distinct polarization-angle or
+leakage calibrator from `gain.G` or transfer another calibrator's gains onto it.
 
-`solnorm=False` is required — we need the absolute amplitude scale. With
+`solnorm=False` is required -- we need the absolute amplitude scale. With
 `solnorm=False` the flux calibrator's gain amplitudes need not sit near 1.0;
 what matters is that they are stable, without jumps from scan to scan or
 between neighbouring solutions. Phase calibrator amplitudes will differ (its
@@ -412,22 +418,23 @@ model is the 1 Jy default); fluxscale rescales them in Step 6.
 **Call:**
 ```
 ms_gaincal(
-    ms_path     = {VIS},
-    field       = '{FLUX_FIELD},{PHASE_FIELD}',  # all calibrators in one call
-    spw         = {WIDE_CHANNELS},
-    caltable    = {WORKDIR}/gain.G,
-    gaintype    = 'G',
-    calmode     = 'ap',
-    solint      = 'inf',
-    solnorm     = False,
-    refant      = {REFANT},
-    minsnr      = 3.0,
-    minblperant = {MINBLPERANT},
-    gaintable   = {PRIORCALS} + [delay.K, bandpass.B],
-    interp      = [''] * len(PRIORCALS) + ['nearest,nearestflag', 'nearest'],
-    parang      = True,
-    workdir     = {WORKDIR},
-    execute     = False,
+    ms_path       = {VIS},
+    field         = '{CAL_FIELDS}',                   # ALL distinct calibrators: {FLUX_FIELD},{PHASE_FIELD} + distinct {POL_ANGLE_FIELD}/{LEAKAGE_FIELD}
+    target_fields = '{TRANSFER_CALS}',                # all non-reference calibrators: {PHASE_FIELD} + distinct {POL_ANGLE_FIELD}/{LEAKAGE_FIELD}
+    spw           = {WIDE_CHANNELS},
+    caltable      = {WORKDIR}/gain.G,
+    gaintype      = 'G',
+    calmode       = 'ap',
+    solint        = 'inf',
+    solnorm       = False,
+    refant        = {REFANT},
+    minsnr        = 3.0,
+    minblperant   = {MINBLPERANT},
+    gaintable     = {PRIORCALS} + [delay.K, bandpass.B],
+    interp        = [''] * len(PRIORCALS) + ['nearest,nearestflag', 'nearest'],
+    parang        = True,
+    workdir       = {WORKDIR},
+    execute       = False,
 )
 ```
 
@@ -442,24 +449,23 @@ the corresponding recovery tree to diagnose and retry with modified parameters.
 ### Source classification (pre-flight)
 
 **Assigning `{PHASE_FIELD}`:** If multiple phase calibrators are present, use
-`ms_field_list` and read `nearest_phase_cal.name` + `nearest_phase_cal.separation_deg`
+`ms_field_list` and read `nearest_phase_cal` + `separation_deg`
 for each target field. Assign the nearest phase calibrator to each target. If two targets
-share the same nearest cal, use that cal for both.
+share the same nearest cal, use that cal for both. A field with `pol_calibrator` set
+that is not `{FLUX_FIELD}` or `{BP_FIELD}` is its own phase calibrator: it is in
+`{PHASE_FIELD}` for the gain solve, fluxscale and its own 7b applycal, and it is never
+a target's phase calibrator.
 
 Before the gaincal call, classify each field in `{FLUX_FIELD},{PHASE_FIELD}` into
 one of four types. Use `ms_field_list` output and domain knowledge to decide.
-This classification determines acceptable flag thresholds and recovery strategies.
+This classification determines the recovery strategies.
 
-| Source type | Characteristics | Pre-solve flag threshold | Acceptable flag-jump threshold |
-|---|---|---|---|
-| Bright flux cal (3C286, 3C147) | Strong, point-like; model well-known | ≤ 5% | ≤ 8% |
-| Phase calibrator | Moderate strength; coherent structure expected | ≤ 10% | ≤ 12% |
-| Weak calibrator | Faint but point-like; SNR limit | ≤ 15% | ≤ 15% |
-| Resolved calibrator (Cas A, Cyg A, Tau A) | Extended structure; large UV range | ≤ 3% (high RFI sensitivity) | ≤ 6% |
-
-**Decision:** If a field's pre-solve flag fraction (from `ms_flag_summary` before
-gaincal call) exceeds the threshold for its type, see **Recovery 3: Excessive
-flag jump** below before attempting gaincal.
+| Source type | Characteristics |
+|---|---|
+| Bright flux cal (3C286, 3C147) | Strong, point-like; model well-known |
+| Phase calibrator | Moderate strength; coherent structure expected |
+| Weak calibrator | Faint but point-like; SNR limit |
+| Resolved calibrator (Cas A, Cyg A, Tau A) | Extended structure; large UV range |
 
 ### Pre-flight checklist
 
@@ -472,66 +478,40 @@ Before running the gaincal call in Step 4, verify:
    Confirm `{REFANT}` is in the returned ranked list (top 3 preferred).
    If not present, select the top-ranked antenna from the output.
 
-2. **Prior caltables:**
-   ```
-   ms_verify_caltables(
-       ms_path={VIS},
-       init_gain_table={WORKDIR}/initial_phase.G0,
-       bp_table={WORKDIR}/bandpass.B
-   )
-   ```
-   Confirm both tables exist and are valid (`caltables_valid=True`).
-
-3. **Pre-solve flag state:**
-   ```
-   ms_flag_summary(ms_path={VIS}, field={FLUX_FIELD},{PHASE_FIELD})
-   ```
-   Record `per_field.flag_fraction` for each calibrator. Use as baseline to
-   detect flag jump post-solve (see **Post-flight validation** below).
-
 ### Post-flight validation (after gaincal completes)
 
-After the gaincal script finishes, run these four checks:
+After the gaincal script finishes, run these three checks. Gaincal writes only a
+caltable and never changes the MS flags; the flag check is at applycal (Step 7,
+"Flag jump at applycal").
 
 **Check 1: Caltable existence and coverage**
 ```
 ms_calsol_stats(caltable_path={WORKDIR}/gain.G)
 ```
 Look for:
-- `n_total_solutions` > 0 (solutions were actually computed)
-- `n_flagged_solutions` / `n_total_solutions` < 0.5 (at least 50% coverage)
-- If either fails → **Recovery 1: Caltable Not Produced**
+- `n_antennas_lost` < `n_antennas` and `antennas_lost` reviewed (unflagged solutions exist)
+- `overall_flagged_frac` < 0.5 (at least 50% unflagged solution coverage; per-antenna `flagged_frac`)
+- If empty/missing -> **Recovery 1: Caltable Not Produced**; if `overall_flagged_frac` >= 0.5 -> **Recovery 4: Low Coverage**
 
 **Check 2: SNR quality**
 ```
 # From ms_calsol_stats output, inspect:
-overall_snr_mean                 # Should be > 3.0, ideally > 5.0
+snr_mean                         # Per-antenna mean SNR; typical > 3.0, ideally > 5.0
 outliers.low_snr                 # List of {antenna, spw, field, snr} entries below snr_min
 ```
-- If `snr_mean < 3.0` → **Recovery 2: Low SNR**
-- If `outliers.low_snr` is non-empty and covers > 20% of antennas → **Recovery 2: Low SNR** (refant retry)
+- If typical `snr_mean < 3.0` -> **Recovery 2: Low SNR**
+- If `outliers.low_snr` is non-empty and covers > 20% of antennas -> **Recovery 2: Low SNR** (refant retry)
 
-**Check 3: Flag state comparison (delta check)**
-```
-ms_flag_summary(ms_path={VIS}, field={FLUX_FIELD},{PHASE_FIELD})
-# Compare per_field.flag_fraction before and after gaincal
-flag_delta = flag_after - flag_before
-```
-- For each field, calculate `flag_delta`
-- Bright cal: acceptable if `flag_delta` ≤ 8%
-- Phase cal: acceptable if `flag_delta` ≤ 12%
-- Weak source: acceptable if `flag_delta` ≤ 15%
-- Resolved: acceptable if `flag_delta` ≤ 6%
-- If any field exceeds threshold → **Recovery 3: Excessive flag jump**
-
-**Check 4: Solution distribution (outlier check)**
+**Check 3: Solution distribution (outlier check)**
 ```
 # From ms_calsol_stats, inspect:
-outliers.amp_outliers            # {antenna, spw, field, amp, n_sigma, ref_median, ref_sigma, n_sigma_field}
+outliers.amp_outliers            # {antenna, spw, field, amp, n_sigma, frac_dev, ref_median, ref_sigma, n_sigma_field}
 outliers.amp_reference           # per field: spw_median, spw_sigma, spw_offset_n_sigma_field
 ```
 `n_sigma` is against the antenna's own (field, SpW) group, so a phase
-calibrator's pre-fluxscale level is not an outlier. A whole SpW moving shows in
+calibrator's pre-fluxscale level is not an outlier. An antenna is listed only if
+it is past `thresholds.amp_sigma` AND `frac_dev` (its deviation as a fraction of
+the group median) exceeds `thresholds.amp_frac_min` (0.30). A whole SpW moving shows in
 `amp_reference.spw_offset_n_sigma_field`, not in `amp_outliers`: a large offset
 in one SpW with no antenna outliers points to wideband RFI in that SpW.
 - Expected: `outliers.amp_outliers` is empty; antenna-to-antenna amplitude variation ~20–30% is normal
@@ -539,16 +519,16 @@ in one SpW with no antenna outliers points to wideband RFI in that SpW.
   (refant dependency issue) OR **Recovery 4: Low Coverage**
 
 **If a post-flight check above routed you to a Recovery Tree, or to Escalation,
-read `07b-gaincal-recovery.md`** — it holds the diagnostic procedures for Recovery
-Trees 1–4 (Caltable Not Produced, Low SNR, Excessive Flag Jump, Low Coverage) and
-the hard-stop Escalation criteria. The happy path does not need it.
+Read `07b-gaincal-recovery.md` (sibling of `07-calibration-execution.md`, or
+`../07b-gaincal-recovery.md` relative to `bundles/calibrate.md`)** -- Recovery
+Trees 1-4 and hard-stop Escalation criteria live there; the happy path skips it.
 
 ---
 
-## Step 5 — Inspect gain solutions
+## Step 5 -- Inspect gain solutions
 
 ```
-ms_calsol_stats(caltable_path = {WORKDIR}/gain.G, verbosity = 'full')
+ms_calsol_stats(caltable_path = {WORKDIR}/gain.G)
 ```
 
 The `gain.G` table contains solutions for both flux and phase calibrators. Use
@@ -565,10 +545,10 @@ place will bias the fluxscale transfer.
 |---|---|---|---|
 | `overall_flagged_frac` | scalar | < 0.08 | 0.08–0.15 → note; > 0.15 → loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries) |
 | `n_antennas_lost` | scalar | ≤ 1 | > 3 → check data quality and refant |
-| `amp_std[ant, spw, field=flux_idx]` | flux cal | < 5% of `amp_mean` | > 15% → suspect antenna or RFI |
-| `phase_rms_deg[ant, spw, field=flux_idx]` | flux cal | < 20° | > 45° → ionospheric or bad data |
-| `amp_std[ant, spw, field=flux_idx]` over time | flux cal | stable; no jumps between solutions | A jump on one antenna → that antenna; on all antennas at once → the model or the data at that time. The level itself need not be 1.0 (`solnorm=False`) |
-| `amp_mean[ant, spw, field=phase_idx]` | phase cal | on its own level, offset from the flux cal | Expected (its model is the 1 Jy default) — fluxscale will correct this |
+| `amp_std[ant]` / `outliers.amp_reference` | all cals | < 5% of `amp_mean` | > 15% -> suspect antenna or RFI (call `ms_calsol_stats_detail` on outlying antennas) |
+| `phase_rms_deg[ant]` | all cals | < 20 deg | > 45 deg -> ionospheric or bad data |
+| `amp_std[ant]` over time | flux cal | stable; no jumps between solutions | A jump on one antenna -> that antenna; on all antennas at once -> the model or the data at that time. The level itself need not be 1.0 (`solnorm=False`) |
+| `outliers.amp_reference` (`field_median`) | per field | phase cal on its own level, offset from flux cal | Expected (its model is the 1 Jy default) -- fluxscale will correct this |
 | `outliers.low_snr` | list | empty | non-empty → inspect named antennas; use Recovery Tree 2 (07b) if > 20% of antennas listed |
 | `outliers.amp_outliers` | list | empty | non-empty → inspect named antennas; an amplitude outlier on the flux cal is a hard flag before applycal |
 
@@ -576,9 +556,10 @@ place will bias the fluxscale transfer.
 
 ## Step 6 — Flux scale transfer (fluxscale)
 
-**Purpose:** rescale the phase calibrator gain amplitudes using the known flux
-density of the primary calibrator. Produces `gain.fluxscaled` in which both
-calibrators share the same amplitude scale.
+**Purpose:** rescale all non-reference calibrator gain amplitudes (`{PHASE_FIELD}`
+plus any distinct `{POL_ANGLE_FIELD}` / `{LEAKAGE_FIELD}`) using the known flux
+density of the primary calibrator `{FLUX_FIELD}`. Produces `gain.fluxscaled` in
+which every calibrator shares the same amplitude scale.
 
 **Call:**
 ```
@@ -587,12 +568,27 @@ ms_fluxscale(
     caltable    = {WORKDIR}/gain.G,
     fluxtable   = {WORKDIR}/gain.fluxscaled,
     reference   = {FLUX_FIELD},
-    transfer    = [{PHASE_FIELD}],
+    transfer    = [{TRANSFER_CALS}],  # {PHASE_FIELD} plus any distinct {POL_ANGLE_FIELD} / {LEAKAGE_FIELD}
     incremental = False,
     workdir     = {WORKDIR},
     execute     = False,
 )
 ```
+
+**CRITICAL distinction -- pre-modeled calibrators (`setjy` / `setjy_polcal`) vs.
+1-Jy-default transfer calibrators:**
+When a transfer calibrator ALREADY has a physical `setjy` or `setjy_polcal`
+model in `MODEL_DATA` (for example, a distinct polarization-angle calibrator
+whose physical model was written by `setjy_polcal` in precal), CASA
+`fluxscale` still assumes a 1 Jy transfer model and therefore reports the
+**dimensionless ratio $S_{\text{obs}} / S_{\text{model}} \approx 1.0$** (e.g.
+`~0.97` to `1.03`), **NOT** its total Jy flux density, while still rescaling
+its `gain.fluxscaled` amplitudes cleanly onto the primary flux scale. Do
+**NOT** compare that `~1.0` ratio against a catalogued total flux density or
+trigger the `~10x low` `usescratch` HARD STOP below on a pre-modeled calibrator
+-- `derived_flux_jy ~ 1.0` is the exact expected healthy result for a calibrator
+with a physical `MODEL_DATA`! Apply the `flux_estimate` / `~10x low` check below
+ONLY to 1-Jy-default transfer calibrators (phase calibrators).
 
 **Check the returned flux density** against an expected value you fetch, not one
 you remember:
@@ -619,15 +615,15 @@ difference over 20% as a prompt to check the prior caltables and the flux
 calibrator model, then proceed; an order-of-magnitude difference is the `usescratch` signature
 below. Quote the derived flux, the estimate and its inputs in the report.
 
-**An order-of-magnitude-low flux (e.g. ~10× low) is the signature of a mixed
+**An order-of-magnitude-low flux (e.g. ~10x low) is the signature of a mixed
 `usescratch` MODEL_DATA collision, not a calibration problem.** It happens when
-`ms_setjy_polcal` (always `usescratch=True`) created the physical `MODEL_DATA`
-column while the flux/bandpass cals were set with `ms_setjy(usescratch=False)`
-(virtual) — leaving their `MODEL_DATA` at the default 1 Jy. fluxscale then
+precal's polarized `setjy` (always `usescratch=True`) created physical `MODEL_DATA`
+while the flux/bandpass cals were set with `setjy(usescratch=False)`
+(virtual) -- leaving their `MODEL_DATA` at the default 1 Jy. fluxscale then
 bootstraps off a 1 Jy reference instead of the true model flux. If you see this,
-do not retune the solve: re-run `ms_setjy` with `usescratch=True` for the flux
-cal so the whole MS uses one consistent physical model, then redo the gain solve
-and fluxscale. The rule: all setjy calls on one MS must share the same
+do not retune the solve. STOP and report: the fix is a precal step (re-run
+flux `setjy` with `usescratch=True` for the flux cal, skill 10) so the whole MS
+uses one consistent physical model; then redo the gain solve and fluxscale here. The rule: all setjy calls on one MS must share the same
 `usescratch` (see skill 09 Step 1).
 
 After fluxscale, gain amplitudes for both calibrators should be similar in
@@ -685,15 +681,15 @@ Advance to applycal only when all of the following hold:
 | BP flagged fraction | < 0.20 |
 | Gain flagged fraction | < 0.15 |
 | Antennas lost | ≤ 3 |
-| fluxscale derived flux density | not an order of magnitude off `flux_estimate` (> 20% off: check priorcals and flux cal model, then proceed) |
+| Every antenna in `antennas_lost` of both G0 and K | flagged on `{VIS}` and `{FULL_MS}` (Dead antenna) |
+| fluxscale derived flux density | 1-Jy-default transfer calibrators (phase cals): not an order of magnitude off `flux_estimate` (> 20% off: check priorcals and flux cal model, then proceed); pre-modeled calibrators with a physical `setjy`/`setjy_polcal` model in `MODEL_DATA`: dimensionless $S_{\text{obs}}/S_{\text{model}} \approx 1.0$ is expected (NOT a `~10x low` failure) |
 | `gain.fluxscaled` exists on disk | confirmed |
 
 If BP or gain flagged fraction exceeds threshold: loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries).
 More RFI excision in the DATA column is needed before the solutions will be usable.
 
-If `n_antennas_lost > 3`: do not loop blindly. Check whether the lost antennas
-are consistently absent across all solve steps — if so, they are hardware-dead
-for this observation. Flag them globally and re-solve.
+If `n_antennas_lost > 3`: stop and report, naming the lost antennas and the
+tables that lost them; find the cause (refant, setup) before going on.
 
 ---
 
@@ -703,8 +699,8 @@ applycal applies a *stack* of caltables to each visibility. With `applymode='cal
 a visibility is flagged if it has no usable solution in **any** table in the stack, so
 the antennas that survive applycal are the **intersection** of the surviving antenna
 sets across all stacked tables — not any single table's set. Each table can pass its
-own `n_antennas_lost ≤ 3` gate while the intersection still collapses (observed on
-AB1345: a target applycal reduced to a 5-antenna intersection). Nothing else in this
+own `n_antennas_lost ≤ 3` gate while the intersection still collapses (observed in
+practice: a target applycal reduced to a 5-antenna intersection). Nothing else in this
 workflow intersects the sets, so the collapse is otherwise silent until it shows up as
 gutted CORRECTED data — by which point the FLAG damage is done and there is no
 flagversions rollback in this build.
@@ -736,8 +732,8 @@ Gate on `fraction` (denominator is the full array, from `ms_antenna_list`):
   - a-priori flagging — `ms_flag_summary` per field/antenna, to find an antenna or SPW
     flagged out across the board;
   - the calibration solution logs and per-table `ms_calsol_stats`, to find an antenna
-    that died across multiple solves (e.g. a bad refant, a feed swap, a hardware-dead
-    antenna). Resolve the root cause and re-solve before applycal — switching
+    that died across multiple solves (e.g. a bad refant, a feed swap; a dead
+    antenna is flagged as in Dead antenna, no re-solve). Resolve the root cause and re-solve before applycal — switching
     `applymode` will not recover antennas that have no solution at all.
 
 ---
@@ -756,11 +752,40 @@ gain solutions are interpolated correctly for each.
   read 14 to 16 Jy against a 19 to 22 Jy model). `'calonly'` is only for interim
   applies inside a flagging loop.
 
+### Flag jump at applycal
+
+Applycal is where calibration flags data: `calflag` flags every visibility whose
+solution is flagged. A large jump means the solutions are missing for much of a
+field — an antenna or scans lost in a solve — and the data behind it is gone.
+
+Around each of 7a, 7b and 7c, run `ms_flag_summary` on the fields that call
+writes, before and after it: on `{FULL_MS}` (and `{VIS}` when a separate
+`calibrators.ms` was split) for the calibrators, and on `{FULL_MS}` for the
+target. Read `per_field.flag_fraction`.
+
+| Jump (after − before), any field | Action |
+|---|---|
+| < 15 percentage points | Proceed. Quote both numbers in the report. |
+| ≥ 15 percentage points | Retry. Find which solutions are flagged (`ms_calsol_stats`, then `ms_calsol_stats_detail` on the antennas it names). Flag the bad data with `ms_flag_data` (see "Flagging by hand"), re-solve the table that showed it and every table downstream of it, and apply again (not for an antenna flagged under Dead antenna). |
+
+One fully lost antenna of 26 adds about 4 points, so it does not trip this
+check; `ms_calsol_stats` `antennas_lost` names it.
+
+**Which MS receives calibrator `applycal` (7a and 7b):**
+- When precal ran in-place (`do_split=False`, so `{VIS} == {FULL_MS}`), every
+  calibrator call (7a, 7b) and target call (7c) runs directly on `{FULL_MS}`.
+- Even when a helper `{WORKDIR}/calibrators.ms` (`{VIS} != {FULL_MS}`) was
+  split for solving, also apply the calibrator calls (7a, 7b) to `{FULL_MS}`
+  whenever downstream inspection, imaging (e.g. point-source phase-calibrator
+  check), or deliverables expect calibrated `CORRECTED_DATA` across all fields
+  in `{FULL_MS}` -- applying calibrators only to `calibrators.ms` leaves
+  calibrator `CORRECTED_DATA` uncalibrated in `{FULL_MS}`.
+
 ### 7a — Flux calibrator
 
 ```
 ms_applycal(
-    ms_path    = {VIS},
+    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
     field      = {FLUX_FIELD},
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled],
     gainfield  = [''] * len(PRIORCALS) + ['', '', {FLUX_FIELD}],
@@ -773,14 +798,20 @@ ms_applycal(
 )
 ```
 
-### 7b — Phase calibrator
+### 7b -- Phase and other distinct calibrators (`gainfield=<self>`)
+
+Every non-reference calibrator (`{PHASE_FIELD}` plus any distinct
+`{POL_ANGLE_FIELD}` / `{LEAKAGE_FIELD}`), one call each, each with its **own**
+gains (`<cal>` below is one name from that list -- NEVER transfer a phase
+calibrator's gain onto another calibrator, and never leave `gainfield=''` for
+`gain.fluxscaled`):
 
 ```
 ms_applycal(
-    ms_path    = {VIS},
-    field      = {PHASE_FIELD},
+    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
+    field      = <cal>,
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled],
-    gainfield  = [''] * len(PRIORCALS) + ['', '', {PHASE_FIELD}],
+    gainfield  = [''] * len(PRIORCALS) + ['', '', <cal>],
     interp     = [''] * len(PRIORCALS) + ['nearest,nearestflag', 'nearest', 'nearest'],
     calwt      = False,
     applymode  = 'calflag',
@@ -790,18 +821,18 @@ ms_applycal(
 )
 ```
 
-### 7c — Science target
+### 7c -- Science target
 
 ```
 ms_applycal(
-    ms_path    = {VIS},
-    field      = {TARGET_FIELD},
+    ms_path    = {FULL_MS},
+    field      = {TARGET_FIELD},  # for a mosaic: comma-separated mosaic_groups[].field_names, never group_name
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled],
-    gainfield  = [''] * len(PRIORCALS) + ['', '', {PHASE_FIELD}],
+    gainfield  = [''] * len(PRIORCALS) + ['', '', <the target's phase cal>],  # see Assigning {PHASE_FIELD}
     interp     = [''] * len(PRIORCALS) + ['nearest,nearestflag', 'nearest', 'linear'],
     calwt      = False,
     applymode  = 'calflag',
-    flagbackup = False,
+    flagbackup = True,
     workdir    = {WORKDIR},
     execute    = False,
 )
@@ -816,7 +847,7 @@ of the gain at the target's observation time. Do not use 'nearest' for the targe
 
 ## Post-applycal assessment
 
-After all three applycal calls complete, inspect the CORRECTED_DATA column:
+After all applycal calls (7a, each 7b, 7c) complete, inspect the CORRECTED_DATA column:
 
 | Check | Expected | Problem if not met |
 |---|---|---|
@@ -846,8 +877,18 @@ Every solve and apply in the final chain needs `parang=True`. It costs nothing,
 and is required for correct polarization calibration later: a chain solved
 without it forces a full recalibration from scratch once polcal is added.
 
-`ms_gaincal`, `ms_bandpass`, `ms_polcal` and `ms_applycal` default to
+`ms_gaincal`, `ms_bandpass`, and `ms_applycal` (plus polarisation `polcal`) default to
 `parang=True`, so the templates in this file leave it out. Never pass
-`parang=False`. `ms_initial_bandpass` does not set it, which is fine: its
+`parang=False`. Precal's initial bandpass bootstrap does not set it, which is fine: its
 tables (`init_gain.g`, `BP0.b`) only drive the residual rflag, and the final
 solves replace them.
+
+---
+
+## Next stage
+
+Once Step 7c target `applycal` completes and `ms_workflow_status` advances past
+`applycal_target`:
+- If polarization calibration is in scope: **Read `09-polcal-execution.md` and call `ms_pol_cal_conditions`** before calling `ms_polcal` (use `leakage_calibrator` + `recommended_df_poltype` for `Df`/`Df+QU` and `pol_angle_calibrator` for `Xf`; never guess polarization calibrator roles from memory).
+- **Mandatory pre-imaging continuum target spectrum gate (NEVER skip on continuum SPWs, `specmode='mfs'`; exempt spectral-line / maser SPWs and rest-frequency line windows):** BEFORE calling `ms_tclean` on continuum target SPWs, you MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<target fields>, spw=<surviving_spws or ''>)` and confirm the SEFD-invariant within-SPW Gaussianity metrics are clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; treat bandwidth-normalized `spw_noise_density_ratio` / `spw_rms_ratio` strictly as a secondary smoothness diagnostic for discontinuous single-SPW jumps vs smooth `T_sys(nu)` / atmospheric / sky-temperature gradients). If ANY primary metric exceeds threshold on continuum SPWs, run bounded `postcal` (`<= 2` `ms_apply_rflag(..., spw=<continuum_spws>)` rounds on continuum SPWs only, `datacolumn='corrected'`, never amplitude-clipping targets, never running automatic `freqdev` `rflag` or `surviving_spws` dropping on spectral-line / maser SPWs, and never destructively flagging whole SPWs) and RE-RUN `ms_spw_amp_severity(..., spw=<surviving_spws>)` to verify the surviving continuum SPWs are clean BEFORE calling `ms_tclean`.
+- **Read `11-imaging.md`** before calling `ms_tclean` for any target or calibrator imaging (never guess `specmode`, `deconvolver`, `cell`, `imsize`, `gridder`, `threshold`, `nsigma`, `pblimit`, `pbmask`, or masking parameters from memory).

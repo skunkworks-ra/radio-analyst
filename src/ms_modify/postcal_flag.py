@@ -43,8 +43,12 @@ from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import normalize_field_sel, normalize_spw_sel, response_envelope
 from ms_inspect.util.logs import write_script
 from ms_inspect.util.selection import match_field_names, parallel_corr_by_ddid
+from ms_modify import debug_mode
+from ms_modify.pathguard import NEXT_FLAG_VERSION_SNIPPET, next_flag_version, next_script_path
 
 TOOL_NAME = "ms_postcal_flag"
+#: CASA tasks this tool calls; the valid debug_params keys (debug_mode.py).
+DEBUG_TASKS = ("flagdata",)
 
 _FLAG_VERSION = "before_postcal_flag"
 
@@ -324,11 +328,12 @@ redundant per-call backups.
 from casatasks import flagdata, flagmanager
 
 {record}
-
+{NEXT_FLAG_VERSION_SNIPPET}
 ms_path = {ms_str!r}
 
 # One versioned backup of the pre-flag FLAG state.
-flagmanager(vis=ms_path, mode="save", versionname={_FLAG_VERSION!r})
+_ver = _next_flag_version(ms_path, {_FLAG_VERSION!r})
+flagmanager(vis=ms_path, mode="save", versionname=_ver)
 
 {call_blocks}
 
@@ -362,6 +367,8 @@ def run(
     timecutoff: float = 4.0,
     freqcutoff: float = 4.0,
     execute: bool = False,
+    debug: bool = False,
+    debug_params: dict | None = None,
 ) -> dict:
     """
     Generate (and optionally execute) post-calibration RFI flagging.
@@ -429,7 +436,7 @@ def run(
             ms_path=ms_path,
         )
 
-    script_path = str(workdir_path / "postcal_flag.py")
+    script_path = str(next_script_path(workdir_path, "postcal_flag.py"))
 
     from ms_inspect.exceptions import ComputationError
 
@@ -484,7 +491,11 @@ def run(
     )
 
     script_content = _build_script(ms_str, flag_calls, workdir=str(workdir_path))
+    _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
+    if _debug:
+        warnings.append(debug_mode.note(_debug))
     write_script(script_path, script_content)
+    debug_mode.inject_file(script_path, _debug)
     casa_calls.append(f"write_script → {script_path}")
 
     base_data: dict = {
@@ -521,6 +532,8 @@ def run(
 
     try:
         from casatasks import flagdata, flagmanager  # type: ignore[import]
+
+        flagdata = debug_mode.wrap("flagdata", flagdata, _debug)
     except ImportError:
         from ms_inspect.exceptions import CASANotAvailableError
 
@@ -530,19 +543,27 @@ def run(
         ) from None
 
     try:
-        # One versioned backup, then a direct action='apply' pass per command —
+        # One versioned backup, then a direct action='apply' pass per command --
         # never mode='list' (CASA 6.7.5 aborts it with KeyError 'nreport').
-        casa_calls.append(f"flagmanager(mode='save', versionname={_FLAG_VERSION!r})")
-        flagmanager(vis=ms_str, mode="save", versionname=_FLAG_VERSION)
+        _ver = next_flag_version(ms_str, _FLAG_VERSION)
+        casa_calls.append(f"flagmanager(mode='save', versionname={_ver!r})")
+        flagmanager(vis=ms_str, mode="save", versionname=_ver)
         for kw in flag_calls:
             casa_calls.append(f"flagdata(mode={kw['mode']!r}, field={field!r}, action='apply')")
             flagdata(vis=ms_str, action="apply", flagbackup=False, **kw)
+        summary = flagdata(vis=ms_str, mode="summary")
+        flagged_frac = (
+            float(summary["flagged"]) / float(summary["total"]) if summary.get("total") else None
+        )
     except Exception as exc:
         raise ComputationError(
             f"post-cal flagging failed: {exc}",
             ms_path=ms_path,
         ) from exc
 
+    from ms_inspect.util.stage_log import record_stage
+
+    record_stage(str(workdir_path), "postcal_flag", ms_str, {"flagged_fraction": flagged_frac})
     base_data["flags_applied"] = fmt_field(True)
     return response_envelope(
         tool_name=TOOL_NAME,

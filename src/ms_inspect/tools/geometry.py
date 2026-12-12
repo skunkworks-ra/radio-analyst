@@ -19,11 +19,17 @@ the cross-validation test case (ref VLA observation) confirms the offset.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any
 
 from ms_inspect.util.casa_context import open_msmd, open_table, validate_ms_path
 from ms_inspect.util.conversions import bundled_iers, ecef_to_geodetic, mjd_seconds_to_unix
-from ms_inspect.util.formatting import field, offload_detail, response_envelope
+from ms_inspect.util.formatting import (
+    field,
+    offload_detail,
+    resolve_sidecar_path,
+    response_envelope,
+)
 
 TOOL_EL = "ms_elevation_vs_time"
 TOOL_PA = "ms_parallactic_angle_vs_time"
@@ -43,6 +49,34 @@ _MOUNT_PA_OFFSET_DEG: dict[str, float] = {
     "equatorial": 0.0,
     "SPACE": 0.0,
 }
+
+
+def circular_span_deg(angles_deg: Any) -> float:
+    """Minimum enclosing circular arc in degrees over finite angles in angles_deg.
+
+    Returns 0.0 when <= 1 unique finite angle is present. Handles the +-180 deg
+    meridian branch cut (e.g. northern-transit calibrators jumping from +177 to
+    -177 deg span 6.0 deg, not 354.0 deg).
+    """
+    import numpy as np
+
+    arr = np.asarray(angles_deg, dtype=float).ravel()
+    arr = arr[np.isfinite(arr)]
+    if arr.size <= 1:
+        return 0.0
+    angles_mod = np.sort(np.mod(arr, 360.0))
+    if np.unique(angles_mod).size <= 1:
+        return 0.0
+    gaps = np.empty(angles_mod.size, dtype=float)
+    gaps[:-1] = np.diff(angles_mod)
+    gaps[-1] = (angles_mod[0] + 360.0) - angles_mod[-1]
+    return max(0.0, 360.0 - float(np.max(gaps)))
+
+
+def wrap_angle_pm180(angle_deg: float) -> float:
+    """Wrap angle in degrees into (-180.0, +180.0], matching atan2 convention."""
+    wrapped = ((float(angle_deg) + 180.0) % 360.0) - 180.0
+    return 180.0 if wrapped == -180.0 else wrapped
 
 
 def _require_astropy() -> Any:
@@ -198,7 +232,11 @@ def _compute_el_pa(
     return el_deg, pa_sky
 
 
-def run_elevation_vs_time(ms_path: str, threshold_deg: float = DEFAULT_EL_THRESHOLD_DEG) -> dict:
+def run_elevation_vs_time(
+    ms_path: str,
+    threshold_deg: float = DEFAULT_EL_THRESHOLD_DEG,
+    workdir: str | None = None,
+) -> dict:
     """
     Return per-scan elevation statistics for each field.
 
@@ -323,7 +361,9 @@ def run_elevation_vs_time(ms_path: str, threshold_deg: float = DEFAULT_EL_THRESH
         "fields_summary": fields_summary,
         "fields": fields_out,
     }
-    data = offload_detail(data, ["fields"], ms_str + ".elevation_vs_time.json")
+    data = offload_detail(
+        data, ["fields"], resolve_sidecar_path(f"{Path(p).name}.elevation_vs_time.json", workdir)
+    )
 
     return response_envelope(
         tool_name=TOOL_EL,
@@ -425,11 +465,11 @@ def run_parallactic_angle_vs_time(ms_path: str) -> dict:
 
         pa_sky_start = pa_sky_values[0]
         pa_sky_end = pa_sky_values[-1]
-        pa_sky_range = max(pa_sky_values) - min(pa_sky_values)
+        pa_sky_range = circular_span_deg(pa_sky_values)
 
-        pa_feed_start = pa_sky_start + pa_offset_deg
-        pa_feed_end = pa_sky_end + pa_offset_deg
-        pa_feed_range = pa_sky_range  # range is identical, only zero-point shifts
+        pa_feed_start = wrap_angle_pm180(pa_sky_start + pa_offset_deg)
+        pa_feed_end = wrap_angle_pm180(pa_sky_end + pa_offset_deg)
+        pa_feed_range = pa_sky_range  # circular span is invariant under constant offset
 
         fields_out.append(
             {
@@ -439,14 +479,18 @@ def run_parallactic_angle_vs_time(ms_path: str) -> dict:
                 "pa_sky_start_deg": field(
                     round(pa_sky_start, 2),
                     flag="COMPLETE",
-                    note="astropy sky-frame PA, North through East",
+                    note="astropy sky-frame PA, North through East, in (-180, +180] deg",
                 ),
                 "pa_sky_end_deg": field(round(pa_sky_end, 2), flag="COMPLETE"),
-                "pa_sky_range_deg": field(round(pa_sky_range, 2), flag="COMPLETE"),
+                "pa_sky_range_deg": field(
+                    round(pa_sky_range, 2),
+                    flag="COMPLETE",
+                    note="Minimum enclosing circular arc over sampled PA values",
+                ),
                 "pa_feed_start_deg": field(
                     round(pa_feed_start, 2),
                     flag="COMPLETE",
-                    note=f"Feed-frame PA = PA_sky + ({pa_offset_deg}°), "
+                    note=f"Feed-frame PA = wrap(PA_sky + ({pa_offset_deg} deg)) in (-180, +180], "
                     f"CASA convention for {primary_mount} mount",
                 ),
                 "pa_feed_end_deg": field(round(pa_feed_end, 2), flag="COMPLETE"),

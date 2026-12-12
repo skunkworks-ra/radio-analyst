@@ -26,6 +26,10 @@ export _ANALYST_CASA_LOGFILE="${_ANALYST_CASA_LOGFILE:-/dev/null}"
 # shellcheck source=scripts/plugin/env-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env-lib.sh"
 
+# ms_casa_task_spec finds the casa-docs skill under this root. Under a plugin
+# install the server runs from a copy of src/ with no .claude/ next to it.
+export RADIO_ANALYST_ROOT="$RA_ROOT"
+
 need_pixi() {
     command -v pixi >/dev/null 2>&1 && return 0
     cat >&2 <<EOF
@@ -53,9 +57,14 @@ if [[ -z "$RA_DATA" ]]; then
     need_pixi
     MANIFEST="$RA_ROOT/pixi.toml"
     pixi install --manifest-path "$MANIFEST" --quiet
-    if ! pixi run --manifest-path "$MANIFEST" python -c "from casaconfig import config; config.logfile = '/dev/null'; import casatools" 2>/dev/null; then
-        echo "[$SERVER] Installing CASA tools (first run only)..." >&2
-        pixi run --manifest-path "$MANIFEST" python -m pip install casatools casatasks --quiet
+    if ! ra_casa_check pixi run --manifest-path "$MANIFEST" python 2>/dev/null; then
+        echo "[$SERVER] Installing CASA $RA_CASA_VERSION..." >&2
+        ra_casa_install pixi run --manifest-path "$MANIFEST" python
+    fi
+    if ! ra_bdsf_check pixi run --manifest-path "$MANIFEST" python 2>/dev/null; then
+        echo "[$SERVER] Installing bdsf $RA_BDSF_VERSION..." >&2
+        ra_bdsf_install pixi run --manifest-path "$MANIFEST" python ||
+            echo "[$SERVER] WARNING: bdsf install failed; ms_make_mask is unavailable" >&2
     fi
     exec pixi run --manifest-path "$MANIFEST" "$TASK"
 fi
@@ -65,7 +74,10 @@ if ! ra_platform_supported; then
     exit 1
 fi
 ra_ready && exec_server
-need_pixi
+if ! ra_installer >/dev/null; then
+    echo "[$SERVER] Neither pixi (https://pixi.sh) nor uv (https://docs.astral.sh/uv/) is on PATH, so this server cannot start. Install one, then restart Claude Code." >&2
+    exit 1
+fi
 
 ra_build_running || ra_spawn_build
 waited=0

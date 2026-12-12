@@ -23,9 +23,12 @@ from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import normalize_field_sel, normalize_spw_sel, response_envelope
 from ms_inspect.util.logs import write_script
 from ms_inspect.util.stage_log import record_stage
+from ms_modify import debug_mode
 from ms_modify.exceptions import GaincalFailedError
 
 TOOL_NAME = "ms_gaincal"
+#: CASA tasks this tool calls; the valid debug_params keys (debug_mode.py).
+DEBUG_TASKS = ("gaincal",)
 
 
 def _script_path(workdir: Path, caltable: str) -> Path:
@@ -90,7 +93,7 @@ gaincal(
 {gainfield_line}    interp={interp!r},
 {spwmap_line}    parang={parang},
 )
-_record_stage({workdir!r}, "gaincal", {caltable!r})
+_record_stage({workdir!r}, "gaincal", {caltable!r}, {{"gaintype": {gaintype!r}}})
 print("Done. Caltable written to: {caltable}")
 """
 
@@ -117,6 +120,8 @@ def run(
     target_fields: str = "",
     execute: bool = False,
     gainfield: list[str] | None = None,
+    debug: bool = False,
+    debug_params: dict | None = None,
 ) -> dict:
     """
     Solve for antenna gain calibration solutions.
@@ -150,7 +155,7 @@ def run(
                       If True, run gaincal in-process.
         gainfield:    Optional per-prior-table field selection (aligned to
                       gaintable): which field's solutions each prior applies,
-                      e.g. ['', '', 'J1822-0938'] to take a multi-field gain
+                      e.g. ['', '', '<phase_cal>'] to take a multi-field gain
                       table's rows from the phase calibrator only. Default
                       None → CASA default, solutions from every field.
 
@@ -216,6 +221,9 @@ def run(
             )
 
     script = _script_path(workdir_path, caltable)
+    _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
+    if _debug:
+        warnings.append(debug_mode.note(_debug))
     write_script(
         script,
         _build_script(
@@ -240,6 +248,7 @@ def run(
             gainfield=gainfield,
         ),
     )
+    debug_mode.inject_file(script, _debug)
     casa_calls.append(f"write_script → {script}")
 
     if not execute:
@@ -270,6 +279,8 @@ def run(
     # execute=True
     try:
         from casatasks import gaincal  # type: ignore[import]
+
+        gaincal = debug_mode.wrap("gaincal", gaincal, _debug)
     except ImportError:
         from ms_inspect.exceptions import CASANotAvailableError
 
@@ -320,7 +331,7 @@ def run(
     # way; the domain error is re-raised over it so the caller keeps the
     # diagnostic message rather than a bare RuntimeError.
     try:
-        record_stage(str(workdir_path), "gaincal", caltable)
+        record_stage(str(workdir_path), "gaincal", caltable, {"gaintype": gaintype})
     except RuntimeError as exc:
         raise GaincalFailedError(
             f"gaincal did not produce caltable at {caltable!r}. "

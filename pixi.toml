@@ -13,9 +13,10 @@ platforms   = ["linux-64", "osx-arm64"]
 # pixi resolves those via pip into this conda environment.
 # ---------------------------------------------------------------------------
 [dependencies]
-python     = ">=3.12,<3.13"   # casatools 6.7.x: cp313 wheels only on linux; pin cp312
+python     = ">=3.12,<3.13"   # casatools 6.7.6.14: no cp313 wheel for macOS 14; pin cp312
 pip        = ">=24"
 numpy      = ">=1.26"
+scipy      = ">=1.11"
 astropy    = ">=6.0"
 bokeh      = ">=3.4"
 pytest     = ">=8.0"
@@ -27,13 +28,23 @@ ruff       = ">=0.4"
 [pypi-dependencies]
 ms-inspect       = { path = ".", editable = true }   # this package
 mcp              = { version = ">=1.0,<2", extras = ["cli"] }   # 2.x removed mcp.server.fastmcp
-# casatools / casatasks: pinned for linux-64 below via [target.linux-64].
-# On osx-arm64, install manually (uv resolver doesn't handle macosx_15_0 tag).
+# casatools / casatasks: pinned below for linux-64 only (see the comment there).
 pytest-asyncio   = ">=0.23"
 
+# The CASA pin. It must equal casatasks_version in
+# src/casa_tasks/casa_task_schemas.json, the macOS pip pins (ci.yml,
+# scripts/plugin/env-lib.sh) and pyproject.toml; tests/unit/test_casa_schemas.py
+# checks this. osx-arm64 is not locked: pixi assumes macOS 13 and casatools ships
+# arm64 wheels for macOS 14 and later only, so macOS installs the pin with pip.
 [target.linux-64.pypi-dependencies]
-casatools = ">=6.6"
-casatasks = ">=6.6"
+# PyBDSF island masking (FITS-only; no python-casacore). linux-64 only: its
+# macOS arm64 wheels are tagged macOS 14+, pixi assumes macOS 13 and would lock
+# the sdist, which needs Boost to build. macOS pip-installs the wheel at
+# RA_BDSF_VERSION (scripts/plugin/env-lib.sh), which must equal the version
+# locked here (tests/unit/test_plugin_env_scripts.py checks this).
+bdsf      = ">=1.14"
+casatools = "==6.7.6.14"
+casatasks = "==6.7.6.14"
 
 # ---------------------------------------------------------------------------
 # Tasks — common developer workflows
@@ -61,6 +72,25 @@ serve-create-http = { cmd = "ms-create", env = { RADIO_MCP_TRANSPORT = "http", R
 # Tests
 test        = { cmd = "pytest tests/ -v" }
 test-unit   = { cmd = "pytest tests/unit/ -v" }
+
+# Regenerate src/casa_tasks/casa_task_schemas.json from the installed casatasks XML.
+# Run after every CASA version bump; the unit tests fail until you do.
+gen-casa-schemas = { cmd = "python -m casa_tasks.gen_schemas" }
+
+# Copy the CASA Docs task pages into .claude/skills/casa-docs/ (network; git).
+# Run after every CASA version bump, after gen-casa-schemas; review the diff.
+refresh-casadocs = { cmd = "python -m casa_tasks.refresh_casadocs" }
+
+# Regenerate .claude/skills/radio-interferometry/bundles/*.md from skill markdown.
+gen-stage-bundles = { cmd = "python -m ms_inspect.util.stage_bundles" }
+
+# Regenerate agents/*.md and .opencode/{agents,commands}/*.md from commands & orchestrate skill.
+gen-harness-files = { cmd = "python -m ms_inspect.util.harness_files" }
+
+# Regenerate requirements-uv.txt (the plugin's no-pixi install) pinned to this
+# environment's versions. Run after every pixi.lock change; a unit test checks it.
+lock-uv-constraints = { cmd = "pixi list --json > .pixi/pixi-list.json && python -c \"import json, re; m = {'matplotlib-base': 'matplotlib'}; ps = json.load(open('.pixi/pixi-list.json')); open('.pixi/uv-constraints.txt', 'w').write(''.join(m.get(p['name'], p['name']) + '==' + p['version'] + chr(10) for p in ps if p.get('version') and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', p['name']) and p['name'] not in ('ms-inspect', 'python')))\"" }
+lock-uv = { cmd = "pixi exec uv pip compile pyproject.toml --extra casa --universal --python-version 3.12 -c .pixi/uv-constraints.txt --overrides uv-overrides.txt --no-header --no-annotate -o requirements-uv.txt", depends-on = ["lock-uv-constraints"] }
 
 # Integration tests — requires a real MS.
 # Usage: RADIO_MCP_TEST_MS=/path/to/your.ms pixi run test-int

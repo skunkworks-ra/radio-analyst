@@ -19,6 +19,14 @@ Two kinds of fact, kept apart on purpose:
 A workdir with no stage log reads as nothing done. That is deliberate: the
 system assumes the reduction is driven end to end by these tools. It does mean
 a workdir created before the stage log existed cannot be resumed here.
+
+With stokes='IQUV' the chain gains two steps between the target applycal and
+the first image, by the same presence rule: 'polcal' until a cross-hand delay
+(gaincal, gaintype KCROSS) and a leakage solve (polcal, poltype Df*) are
+recorded, then 'applycal_pol_target' until an applycal on the target MS records
+both kinds of table in pol_types. The solve kind comes from the keys the tools
+record, never from a filename. The position-angle solve (Xf) is reported when
+present but is not required.
 """
 
 from __future__ import annotations
@@ -36,14 +44,143 @@ _IMPORT = "import_asdm"
 _INTENTS = "set_intents"
 _PREFLAG = "preflag"
 _PRIORCALS = "priorcals"
+_SETJY = "setjy"
+_SETJY_POLCAL = "setjy_polcal"
 _INITIAL_BANDPASS = "initial_bandpass"
 _INITIAL_RFLAG = "initial_rflag"
 _APPLYCAL = "applycal"
+_SPW_AMP_SEVERITY = "spw_amp_severity"
+_POSTCAL_FLAG = "postcal_flag"
+_RFLAG = "rflag"
+_POSTCAL_STAGES = frozenset({_SPW_AMP_SEVERITY, _POSTCAL_FLAG, _RFLAG})
 _TCLEAN = "tclean"
 
 #: Final-solve stages. The reduction has a delay, a bandpass and a gain when
 #: all three have recorded a product — by stage, never by filename.
 _FINAL_SOLVES = ("gaincal", "bandpass", "fluxscale")
+
+#: Polarisation steps, by the kind each recorded line names.
+_POL_KCROSS = "Kcross"
+_POL_DTERMS = "Df"
+_POL_XF = "Xf"
+_POLCAL = "polcal"
+_GAINCAL = "gaincal"
+
+
+def _measurement(entry: dict) -> dict:
+    m = entry.get("measurement")
+    return m if isinstance(m, dict) else {}
+
+
+def _pol_state(entries: list[dict], target: Path) -> tuple[list[str], bool, int]:
+    """(pol solves completed, pol apply on the target recorded, lines without keys).
+
+    A gaincal, polcal or applycal line written before these tools recorded the
+    solve kind has no key to read. It does not count, and it is counted so the
+    caller can say so.
+    """
+    solves: set[str] = set()
+    applied = False
+    unkeyed = 0
+    for e in entries:
+        if e.get("exists") is not True:
+            continue
+        stage, m = e.get("stage"), _measurement(e)
+        if stage == _GAINCAL:
+            if "gaintype" not in m:
+                unkeyed += 1
+            elif str(m["gaintype"]).upper() == "KCROSS":
+                solves.add(_POL_KCROSS)
+        elif stage == _POLCAL:
+            poltype = str(m.get("poltype", ""))
+            if "poltype" not in m:
+                unkeyed += 1
+            elif poltype.lower().startswith("df"):
+                solves.add(_POL_DTERMS)
+            elif poltype.upper().startswith("X"):
+                solves.add(_POL_XF)
+        elif stage == _APPLYCAL:
+            if "pol_types" not in m:
+                unkeyed += 1
+                continue
+            product = e.get("product")
+            if not isinstance(product, str):
+                continue
+            if Path(product).expanduser().resolve() != target:
+                continue
+            kinds = [str(k).lower() for k in m.get("pol_types") or []]
+            if any(k.startswith("kcross") for k in kinds) and any(
+                k.startswith("df") for k in kinds
+            ):
+                applied = True
+    order = (_POL_KCROSS, _POL_DTERMS, _POL_XF)
+    return [k for k in order if k in solves], applied, unkeyed
+
+
+def _target_applied(entries: list[dict], target: Path) -> bool:
+    """True when at least one completed applycal entry wrote to ``target``."""
+    for e in entries:
+        if e.get("exists") is not True or e.get("stage") != _APPLYCAL:
+            continue
+        product = e.get("product")
+        if isinstance(product, str) and Path(product).expanduser().resolve() == target:
+            return True
+    return False
+
+
+def _preflag_was_inplace(entries: list[dict]) -> bool:
+    """True when the latest completed preflag entry recorded ``do_split=False``."""
+    inplace = False
+    for e in entries:
+        if e.get("exists") is not True or e.get("stage") != _PREFLAG:
+            continue
+        m = e.get("measurement")
+        inplace = isinstance(m, dict) and m.get("do_split") is False
+    return inplace
+
+
+def _initial_bandpass_on(entries: list[dict], target: Path) -> bool:
+    """True when a completed initial_bandpass entry wrote ``CORRECTED_DATA`` to ``target``."""
+    for e in entries:
+        if e.get("exists") is not True or e.get("stage") != _INITIAL_BANDPASS:
+            continue
+        product = e.get("product")
+        if isinstance(product, str) and Path(product).expanduser().resolve() == target:
+            return True
+    return False
+
+
+def _target_postcal_checked(entries: list[dict], target: Path) -> bool:
+    """True when target spectrum check or postcal rflag ran on ``target`` after its last applycal."""
+    last_applycal_idx: int | None = None
+    last_postcal_idx: int | None = None
+    for idx, e in enumerate(entries):
+        if e.get("exists") is not True:
+            continue
+        product = e.get("product")
+        if not isinstance(product, str):
+            continue
+        try:
+            prod_path = Path(product).expanduser().resolve()
+        except Exception:
+            continue
+        if prod_path != target:
+            continue
+        stage = e.get("stage")
+        if stage == _APPLYCAL:
+            last_applycal_idx = idx
+        elif stage in _POSTCAL_STAGES:
+            if stage == _SPW_AMP_SEVERITY:
+                m = _measurement(e)
+                col = str(m.get("datacolumn", "CORRECTED_DATA")).upper()
+                if col != "CORRECTED_DATA":
+                    continue
+            last_postcal_idx = idx
+    return (
+        last_applycal_idx is not None
+        and last_postcal_idx is not None
+        and last_postcal_idx > last_applycal_idx
+    )
 
 
 def _probe_corrected(ms_str: str) -> tuple[bool | None, str | None]:
@@ -60,7 +197,7 @@ def _probe_corrected(ms_str: str) -> tuple[bool | None, str | None]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
-def run(ms_path: str, workdir: str) -> dict:
+def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
     # 1. MS valid.
     #
     # Probed, not validated — an absent path is the import_asdm stage, not an
@@ -70,6 +207,11 @@ def run(ms_path: str, workdir: str) -> dict:
     wd = Path(workdir)
     casa_calls: list[str] = []
     warnings: list[str] = []
+    if stokes not in ("I", "IQUV"):
+        from ms_inspect.exceptions import ComputationError
+
+        raise ComputationError(f"stokes must be 'I' or 'IQUV', not {stokes!r}", ms_path=ms_path)
+    pol = stokes == "IQUV"
 
     ms_valid = (p / "table.info").exists()
     if not ms_valid:
@@ -128,6 +270,32 @@ def run(ms_path: str, workdir: str) -> dict:
     # A failed probe stops the derivation there rather than falling through:
     # below a failed probe every later answer would be inferred from an unknown.
     final_solves_done = [s for s in _FINAL_SOLVES if s in done]
+    setjy_done = (_SETJY in done) or (_SETJY_POLCAL in done)
+    target_applied = _target_applied(entries, p)
+    target_postcal_checked = _target_postcal_checked(entries, p)
+    pol_solves_done, pol_applied_target, unkeyed = _pol_state(entries, p)
+    pol_solved = _POL_KCROSS in pol_solves_done and _POL_DTERMS in pol_solves_done
+    preflag_inplace = _preflag_was_inplace(entries)
+    inplace_cal_mode = preflag_inplace and not calibrators_ms_present
+    cal_corrected = corrected_target if inplace_cal_mode else corrected_calibrators
+    initial_bp_on_target = inplace_cal_mode and _initial_bandpass_on(entries, p)
+    preflag_missing = _PREFLAG not in done or (
+        not calibrators_ms_present and not preflag_inplace and _PRIORCALS not in done
+    )
+
+    missing_precal_steps: list[str] = []
+    if _INTENTS not in done and intents_populated is False:
+        missing_precal_steps.append("set_intents")
+    if preflag_missing:
+        missing_precal_steps.append("preflag")
+    if _PRIORCALS not in done:
+        missing_precal_steps.append("priorcals")
+    if not setjy_done and _INITIAL_BANDPASS not in done:
+        missing_precal_steps.append("setjy")
+    if _INITIAL_BANDPASS not in done:
+        missing_precal_steps.append("initial_bandpass")
+    if _INITIAL_RFLAG not in done or cal_corrected is False:
+        missing_precal_steps.append("initial_rflag")
 
     if _IMPORT not in done and not ms_valid:
         next_step = _IMPORT
@@ -135,22 +303,34 @@ def run(ms_path: str, workdir: str) -> dict:
         next_step = "probe_failed_intents"
     elif _INTENTS not in done and not intents_populated:
         next_step = _INTENTS
-    elif _PREFLAG not in done:
+    elif preflag_missing:
         next_step = "apply_preflag"
     elif _PRIORCALS not in done:
         next_step = "generate_priorcals"
+    elif not setjy_done and _INITIAL_BANDPASS not in done:
+        next_step = "setjy"
     elif _INITIAL_BANDPASS not in done:
         next_step = _INITIAL_BANDPASS
-    elif corrected_calibrators is None:
-        next_step = "probe_failed_corrected_calibrators"
-    elif _INITIAL_RFLAG not in done or not corrected_calibrators:
+    elif cal_corrected is None:
+        next_step = (
+            "probe_failed_corrected_target"
+            if inplace_cal_mode
+            else "probe_failed_corrected_calibrators"
+        )
+    elif _INITIAL_RFLAG not in done or not cal_corrected:
         next_step = "apply_initial_rflag_then_applycal"
     elif len(final_solves_done) < len(_FINAL_SOLVES):
         next_step = "delay_bandpass_gain"
     elif corrected_target is None:
         next_step = "probe_failed_corrected_target"
-    elif _APPLYCAL not in done or not corrected_target:
+    elif not target_applied or not corrected_target:
         next_step = "applycal_target"
+    elif pol and not pol_solved:
+        next_step = "polcal"
+    elif pol and not pol_applied_target:
+        next_step = "applycal_pol_target"
+    elif not target_postcal_checked and _TCLEAN not in done:
+        next_step = "postcal_target_rfi"
     elif _TCLEAN not in done:
         next_step = "first_image"
     else:
@@ -165,13 +345,43 @@ def run(ms_path: str, workdir: str) -> dict:
             f"calibrators.ms MAIN table could not be read: {corrected_calibrators_error}"
         )
 
+    if pol and unkeyed:
+        warnings.append(
+            f"{unkeyed} gaincal/polcal/applycal line(s) in {STAGE_LOG_NAME} do not record"
+            " the solve kind (gaintype, poltype, pol_types). They were written by an older"
+            " tool and do not count toward the polarisation steps."
+        )
+
     # The log is history and the MS is now. Where they disagree, say so rather
     # than pick a winner: a stage recorded complete whose product no longer
     # shows in the MS is a real event the next reader needs to see.
-    if _APPLYCAL in done and corrected_target is False:
+    if (
+        _PREFLAG in done
+        and not calibrators_ms_present
+        and not preflag_inplace
+        and _PRIORCALS not in done
+    ):
+        warnings.append(
+            f"preflag is recorded complete in the stage log, but calibrators.ms is not present in {wd}."
+        )
+    if (target_applied or (_APPLYCAL in done and not calibrators_ms_present)) and (
+        corrected_target is False
+    ):
         warnings.append(
             "applycal is recorded complete in the stage log, but CORRECTED_DATA is not"
             f" present on {ms_str}. The log is history; the MS is current state."
+        )
+    unverified_target_corrected = (
+        bool(entries)
+        and corrected_target is True
+        and not target_applied
+        and not initial_bp_on_target
+    )
+    if unverified_target_corrected:
+        warnings.append(
+            f"CORRECTED_DATA is present on {ms_str}, but {STAGE_LOG_NAME} has no completed"
+            " applycal entry for this MS (for example after a failed applycal scratch-column"
+            " creation or an upstream split)."
         )
 
     data = {
@@ -188,6 +398,17 @@ def run(ms_path: str, workdir: str) -> dict:
         "corrected_populated_target": (
             field(None, "UNAVAILABLE", note=f"MAIN colnames read failed: {corrected_target_error}")
             if corrected_target is None
+            else field(
+                False,
+                "SUSPECT",
+                note=(
+                    "CORRECTED_DATA column exists on the target MS, but stage_log.jsonl has no"
+                    " completed applycal entry for this MS."
+                ),
+            )
+            if unverified_target_corrected
+            else field(False)
+            if (initial_bp_on_target and not target_applied)
             else field(corrected_target)
         ),
         "corrected_populated_calibrators": (
@@ -199,10 +420,16 @@ def run(ms_path: str, workdir: str) -> dict:
             if corrected_calibrators is None
             else field(corrected_calibrators)
         ),
+        "missing_precal_steps": missing_precal_steps,
         "final_solves_completed": final_solves_done,
+        "target_spectrum_checked": field(target_postcal_checked),
+        "stokes": stokes,
         "workdir": str(wd),
         "next_recommended_step": next_step,
     }
+    if pol:
+        data["polcal_solves_completed"] = pol_solves_done
+        data["pol_applied_target"] = field(pol_applied_target)
     return response_envelope(
         tool_name=TOOL_NAME,
         ms_path=ms_path,

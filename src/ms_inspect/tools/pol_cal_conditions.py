@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 
+from ms_inspect.tools.geometry import circular_span_deg
 from ms_inspect.util.casa_context import open_msmd, open_table, validate_ms_path
 from ms_inspect.util.conversions import ecef_to_geodetic, mjd_seconds_to_unix
 from ms_inspect.util.formatting import field, response_envelope
@@ -70,16 +71,48 @@ POL_DATA_SOURCE = (
 
 def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
     """
-    Return the band centre frequency in GHz from the first spectral window.
-    Uses the median of all channel frequencies in SPW 0.
-    """
-    casa_calls = [f"tb.open('{ms_str}/SPECTRAL_WINDOW')", "tb.getcell(CHAN_FREQ, 0)"]
-    with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
-        chan_freqs = tb.getcell("CHAN_FREQ", 0)  # Hz, shape (n_chan,)
+    Return the band centre frequency in GHz across full-Stokes science SPWs
+    (falling back to all SPWs if no full-Stokes SPWs exist).
 
+    Avoids reading SPW 0 alone: on VLA SDMs SPW 0 is often a setup/pointing scan
+    at a different band (e.g. X-band setup on an L-band observation).
+    """
     import numpy as _np
 
-    centre_hz = float(_np.median(chan_freqs))
+    casa_calls = [
+        f"tb.open('{ms_str}/SPECTRAL_WINDOW')",
+        f"tb.open('{ms_str}/DATA_DESCRIPTION, POLARIZATION')",
+    ]
+    full_pol_spws: set[int] = set()
+    try:
+        from ms_inspect.util.selection import corr_codes_by_ddid
+
+        codes_by_dd = corr_codes_by_ddid(ms_str)
+        with open_table(ms_str + "/DATA_DESCRIPTION") as dd_tb:
+            dd_spws = [int(x) for x in dd_tb.getcol("SPECTRAL_WINDOW_ID")]
+        cross_codes = {6, 7, 10, 11}
+        for spw_id, codes in zip(dd_spws, codes_by_dd, strict=False):
+            if any(int(c) in cross_codes for c in codes):
+                full_pol_spws.add(spw_id)
+    except Exception:
+        full_pol_spws = set()
+
+    spw_medians: list[float] = []
+    full_pol_medians: list[float] = []
+    with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+        for sid in range(tb.nrows()):
+            cf = _np.asarray(tb.getcell("CHAN_FREQ", sid), dtype=float)
+            if cf.size == 0:
+                continue
+            med = float(_np.median(cf))
+            spw_medians.append(med)
+            if sid in full_pol_spws:
+                full_pol_medians.append(med)
+
+    chosen = full_pol_medians if full_pol_medians else spw_medians
+    if not chosen:
+        raise ValueError("SPECTRAL_WINDOW has no frequency channels.")
+    centre_hz = float(_np.median(chosen))
     return centre_hz / 1e9, casa_calls
 
 
@@ -148,10 +181,11 @@ def _pa_spread_deg(
     lon_deg: float,
 ) -> float | None:
     """
-    Compute Δ(PA_sky) = max(PA) − min(PA) across the supplied midpoint times.
+    Compute the minimum enclosing circular PA span in degrees across scan midpoints.
 
     Returns None if fewer than 2 valid PA values can be computed.
-    Uses the same atan2 formula as geometry.py::_compute_el_pa.
+    Uses circular_span_deg so northern-transit calibrators crossing the +-180 deg
+    meridian branch cut report the true angular span rather than ~360 deg.
     """
     import astropy.units as u
     from astropy.time import Time
@@ -177,7 +211,7 @@ def _pa_spread_deg(
 
     if len(pa_values) < 2:
         return None
-    return max(pa_values) - min(pa_values)
+    return circular_span_deg(pa_values)
 
 
 def _df_poltype_from_source_knowledge(role_at_band: str) -> tuple[str | None, str]:
@@ -274,7 +308,7 @@ def run(ms_path: str) -> dict:
         # "angle". Every Category A angle standard also lists "leakage", so
         # accepting the first role match promotes 3C286 the moment it precedes
         # the real leakage cal in field order, which is what happened on
-        # 3c391_ctm_mosaic (3C286 at field 0, 3C84 at field 9).
+        # a mosaic MS (3C286 at field 0, 3C84 at field 9).
         if "leakage" in entry.role and "angle" not in entry.role and leakage_cal_entry is None:
             leakage_cal_entry = entry
             leakage_cal_field_id = fid

@@ -93,16 +93,25 @@ def test_launcher_on_unsupported_platform_fails_fast(unsupported_machine):
 
 @pytest.fixture
 def no_pixi(tmp_path: Path) -> dict[str, str]:
-    """Env with every PATH entry holding a pixi executable removed, fresh data dir."""
-    path = [
-        d for d in os.environ["PATH"].split(os.pathsep) if not os.access(Path(d, "pixi"), os.X_OK)
-    ]
+    """Env whose PATH has no pixi or uv, fresh data dir. A PATH folder holding either is
+    replaced by links to its other programs, since bash can live in the same folder."""
+    path = []
+    for i, d in enumerate(os.environ["PATH"].split(os.pathsep)):
+        if not any(os.access(Path(d, tool), os.X_OK) for tool in ("pixi", "uv")):
+            path.append(d)
+            continue
+        farm = tmp_path / f"path-{i}"
+        farm.mkdir()
+        for f in Path(d).iterdir():
+            if f.name not in ("pixi", "uv"):
+                (farm / f.name).symlink_to(f)
+        path.append(str(farm))
     return dict(
         os.environ, PATH=os.pathsep.join(path), CLAUDE_PLUGIN_DATA=str(tmp_path / "plugin-data")
     )
 
 
-def test_hook_without_pixi_asks_for_it_and_builds_nothing(no_pixi):
+def test_hook_without_pixi_or_uv_asks_for_one_and_builds_nothing(no_pixi):
     out = subprocess.run(
         ["bash", str(SCRIPTS / "ensure-env.sh"), "--hook"],
         env=no_pixi,
@@ -111,8 +120,9 @@ def test_hook_without_pixi_asks_for_it_and_builds_nothing(no_pixi):
         check=True,
     ).stdout
     msg = json.loads(out)
-    assert "pixi is not on PATH" in msg["systemMessage"]
-    assert "https://pixi.sh/install.sh" in msg["systemMessage"]
+    assert "neither pixi nor uv is on PATH" in msg["systemMessage"]
+    assert "https://pixi.sh" in msg["systemMessage"]
+    assert "https://docs.astral.sh/uv/" in msg["systemMessage"]
     assert "install pixi" in msg["hookSpecificOutput"]["additionalContext"]
     assert not Path(no_pixi["CLAUDE_PLUGIN_DATA"], "build.flock").exists()
 
@@ -130,8 +140,10 @@ def test_launcher_without_pixi_fails_loudly(no_pixi, plugin):
     )
     assert proc.returncode == 1
     assert proc.stdout == ""  # stdout is the JSON-RPC stream
-    assert "pixi is not on PATH" in proc.stderr
-    assert "https://pixi.sh/install.sh" in proc.stderr
+    if plugin:
+        assert "Neither pixi" in proc.stderr and "uv" in proc.stderr
+    else:  # a clone runs from the repo's own pixi environment
+        assert "pixi is not on PATH" in proc.stderr
     assert not Path(no_pixi["CLAUDE_PLUGIN_DATA"], "build.flock").exists()
 
 
@@ -266,7 +278,10 @@ def _fake_build_tools(tmp_path: Path, casatools_ok: bool) -> Path:
     (prefix / "bin").mkdir(parents=True)
     (prefix / "bin" / "ms-inspect").write_text("#!/bin/sh\n")
     (prefix / "bin" / "ms-inspect").chmod(0o755)
-    (prefix / "bin" / "python").write_text(f"#!/bin/sh\nexit {0 if casatools_ok else 1}\n")
+    (prefix / "bin" / "python").write_text(
+        f'#!/bin/sh\nprintf \'%s\\n\' "$*" >>"{prefix}/python.log"\n'
+        f"exit {0 if casatools_ok else 1}\n"
+    )
     (prefix / "bin" / "python").chmod(0o755)
     return _fake_bin(tmp_path, pixi=f'case "$1" in install) exit 0 ;; run) echo "{prefix}" ;; esac')
 
@@ -292,8 +307,254 @@ def test_build_writes_prefix_and_stamp(tmp_path, plugin_env):
 def test_build_without_casatools_fails_and_writes_no_stamp(tmp_path, plugin_env):
     proc = _build(tmp_path, plugin_env, casatools_ok=False)
     assert proc.returncode != 0
-    assert "casatools still not importable" in proc.stderr
+    assert "CASA 6.7.6.14 still not installed" in proc.stderr
     assert not (_data(plugin_env) / "env.stamp").exists()
+
+
+def test_build_without_server_packages_fails_and_writes_no_stamp(tmp_path, plugin_env):
+    fake = _fake_build_tools(tmp_path, casatools_ok=True)
+    python = tmp_path / "env" / "bin" / "python"
+    python.write_text(
+        f'#!/bin/sh\nprintf \'%s\\n\' "$*" >>"{tmp_path}/env/python.log"\n'
+        'case "$*" in *ms_create*) exit 1 ;; esac\nexit 0\n'
+    )
+    env = dict(
+        plugin_env, PATH=f"{fake}{os.pathsep}{plugin_env['PATH']}", HOME=str(tmp_path / "home")
+    )
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "ensure-env.sh"), "--build"], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode != 0
+    assert "ms_create do not import; build failed" in proc.stderr
+    assert not (_data(plugin_env) / "env.stamp").exists()
+
+
+def test_build_without_pixi_uses_uv_and_the_pinned_requirements(tmp_path, no_pixi):
+    data = Path(no_pixi["CLAUDE_PLUGIN_DATA"])
+    data.mkdir()
+    venv = data / "app" / ".venv"
+    calls = tmp_path / "uv.log"
+    # Fake uv: `uv venv ... PREFIX` makes PREFIX with a python that passes every check.
+    fake = _fake_bin(
+        tmp_path,
+        uv=f'''printf '%s\\n' "$*" >>"{calls}"
+if [ "$1" = venv ]; then
+    for a; do last="$a"; done
+    mkdir -p "$last/bin"
+    printf '#!/bin/sh\\nexit 0\\n' >"$last/bin/python"
+    printf '#!/bin/sh\\n' >"$last/bin/ms-inspect"
+    chmod +x "$last/bin/python" "$last/bin/ms-inspect"
+fi''',
+    )
+    env = dict(no_pixi, PATH=f"{fake}{os.pathsep}{no_pixi['PATH']}", HOME=str(tmp_path / "home"))
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "ensure-env.sh"), "--build"], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stderr + (data / "build.log").read_text()
+    log = calls.read_text().splitlines()
+    assert log[0] == f"venv --python 3.12 --seed --allow-existing {venv}"
+    assert f"-r {data / 'app' / 'requirements-uv.txt'}" in log[1]
+    assert log[2].endswith(f"--no-deps -e {data / 'app'}")
+    assert (data / "app" / "requirements-uv.txt").exists()
+    assert (data / "env.prefix").read_text().strip() == str(venv)
+    assert _lib("ra_ready", env).returncode == 0
+
+
+def _locked_version(lock: str, name: str) -> set[str]:
+    """Versions of `name` in pixi.lock's linux-64 entries (conda package or PyPI wheel)."""
+    n = re.escape(name)
+    conda = re.findall(rf"/(?:linux-64|noarch)/{n}-([0-9][^-/\s]*)-", lock)
+    wheel = re.findall(rf"/{n}-([0-9][^-/\s]*)-[^/\s]*(?:manylinux|none-any)[^/\s]*\.whl", lock)
+    return set(conda + wheel)
+
+
+@pytest.mark.parametrize(
+    ("name", "conda_name"),
+    [
+        ("casatools", "casatools"),
+        ("casatasks", "casatasks"),
+        ("bdsf", "bdsf"),
+        ("numpy", "numpy"),
+        ("scipy", "scipy"),
+        ("astropy", "astropy"),
+        ("bokeh", "bokeh"),
+        ("matplotlib", "matplotlib-base"),
+        ("mcp", "mcp"),
+        ("pydantic", "pydantic"),
+    ],
+)
+def test_requirements_uv_pins_match_pixi_lock(name, conda_name):
+    """requirements-uv.txt (the no-pixi build) installs what pixi.lock pins; regenerate with
+    `pixi run lock-uv`."""
+    reqs = (REPO_ROOT / "requirements-uv.txt").read_text()
+    n = re.escape(name)
+    pinned = set(re.findall(rf"^{n}==([^\s;]+)", reqs, re.M))
+    pinned |= set(re.findall(rf"^{n} @ \S+/{n}-([0-9][^-/\s]*)-", reqs, re.M))
+    locked = _locked_version((REPO_ROOT / "pixi.lock").read_text(), conda_name)
+    assert len(pinned) == 1, f"requirements-uv.txt pins {name} {pinned}"
+    assert pinned <= locked, f"requirements-uv.txt {name} {pinned}, pixi.lock {locked}"
+
+
+def test_requirements_uv_linux_casatools_is_the_manylinux_2_28_wheel():
+    """The manylinux_2_34 wheel needs system OpenSSL >= 3.2 (fails on Ubuntu 24.04); the
+    2_28 wheel bundles its own. See uv-overrides.txt."""
+    reqs = (REPO_ROOT / "requirements-uv.txt").read_text()
+    linux = [line for line in reqs.splitlines() if line.startswith("casatools") and "linux" in line]
+    assert len(linux) == 1, linux
+    assert "manylinux_2_28_x86_64.whl#sha256=" in linux[0], linux[0]
+
+
+def _fake_casa_site(tmp_path: Path, tools: str, tasks: str) -> Path:
+    """A site directory with importable stub casaconfig/casatools and the given versions."""
+    site = tmp_path / f"site-{tools}-{tasks}"
+    (site / "casaconfig").mkdir(parents=True)
+    (site / "casaconfig" / "__init__.py").write_text("class config:\n    logfile = None\n")
+    (site / "casatools").mkdir()
+    (site / "casatools" / "__init__.py").write_text("")
+    for name, version in (("casatools", tools), ("casatasks", tasks)):
+        dist = site / f"{name}-{version}.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    return site
+
+
+@pytest.mark.parametrize(
+    ("tools", "tasks", "rc"),
+    [
+        ("PIN", "PIN", 0),
+        ("6.7.0.31", "PIN", 1),
+        ("PIN", "6.7.0.31", 1),
+        ("6.7.0.31", "6.7.0.31", 1),
+    ],
+)
+def test_ra_casa_check_compares_both_versions(tmp_path, plugin_env, tools, tasks, rc):
+    import sys
+
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    site = _fake_casa_site(tmp_path, tools.replace("PIN", pin), tasks.replace("PIN", pin))
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    assert _lib(f'ra_casa_check "{sys.executable}"', env).returncode == rc
+
+
+def test_build_checks_and_installs_the_pinned_casa_version(tmp_path, plugin_env):
+    from ms_inspect.util.task_spec import schema_version
+
+    _build(tmp_path, plugin_env, casatools_ok=False)
+    calls = (tmp_path / "env" / "python.log").read_text()
+    pin = schema_version()
+    # The check compares versions, so a reused environment with another CASA is reinstalled.
+    assert f"== '{pin}'" in calls
+    assert f"-m pip install casatools=={pin} casatasks=={pin} --quiet" in calls
+
+
+def _bdsf_pin() -> str:
+    m = re.search(r"^RA_BDSF_VERSION=(\S+)$", (SCRIPTS / "env-lib.sh").read_text(), re.M)
+    assert m, "RA_BDSF_VERSION not found in env-lib.sh"
+    return m.group(1)
+
+
+def test_bdsf_pin_matches_lock_and_every_pip_pin():
+    pin = _bdsf_pin()
+    lock = (REPO_ROOT / "pixi.lock").read_text()
+    locked = set(re.findall(r"/bdsf-([0-9.]+)-[^/\s]*manylinux[^/\s]*\.whl", lock))
+    assert locked == {pin}, f"pixi.lock linux-64 bdsf {locked} != RA_BDSF_VERSION {pin}"
+    assert "/bdsf-" not in "".join(re.findall(r"\S+\.tar\.gz", lock)), "pixi.lock has a bdsf sdist"
+    for rel in (
+        ".github/workflows/ci.yml",
+        "README.md",
+        "pyproject.toml",
+        "src/ms_modify/make_mask.py",
+    ):
+        pins = set(re.findall(r"bdsf==([0-9][0-9.]*[0-9])", (REPO_ROOT / rel).read_text()))
+        assert pins == {pin}, f"{rel} pins bdsf {pins}, RA_BDSF_VERSION is {pin}"
+
+
+def _bare_python(tmp_path: Path) -> Path:
+    """A real interpreter whose environment has no third-party packages."""
+    import sys
+
+    venv = tmp_path / "bare-env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    return venv
+
+
+@pytest.mark.parametrize(
+    ("version", "module", "rc"),
+    [("PIN", True, 0), ("1.13.0", True, 1), ("PIN", False, 1), (None, False, 1)],
+)
+def test_ra_bdsf_check_imports_and_compares_the_version(tmp_path, plugin_env, version, module, rc):
+    venv = _bare_python(tmp_path)
+    site = tmp_path / "site-bdsf"
+    site.mkdir()
+    if version is not None:
+        version = version.replace("PIN", _bdsf_pin())
+        dist = site / f"bdsf-{version}.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: bdsf\nVersion: {version}\n")
+    if module:
+        (site / "bdsf").mkdir()
+        (site / "bdsf" / "__init__.py").write_text("")
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    assert _lib(f'ra_bdsf_check "{venv}/bin/python"', env).returncode == rc
+
+
+def test_build_without_bdsf_warns_and_still_succeeds(tmp_path, plugin_env):
+    # CASA is present; the bdsf check and the bdsf pip install both fail.
+    fake = _fake_build_tools(tmp_path, casatools_ok=True)
+    (tmp_path / "env" / "bin" / "python").write_text(
+        f'#!/bin/sh\nprintf \'%s\\n\' "$*" >>"{tmp_path}/env/python.log"\n'
+        'case "$*" in *bdsf*) exit 1 ;; esac\nexit 0\n'
+    )
+    env = dict(
+        plugin_env, PATH=f"{fake}{os.pathsep}{plugin_env['PATH']}", HOME=str(tmp_path / "home")
+    )
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "ensure-env.sh"), "--build"], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "ms_make_mask is unavailable" in proc.stdout + proc.stderr
+    calls = (tmp_path / "env" / "python.log").read_text()
+    assert f"-m pip install bdsf=={_bdsf_pin()} --only-binary=:all: --quiet" in calls
+    assert (_data(plugin_env) / "env.stamp").exists()
+
+
+_HOOK_MODULES = {"audit_hook.sh": "audit_hook", "session_end.sh": "accounting"}
+
+
+def _run_hook(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPTS / script)], input="{}", env=env, capture_output=True, text=True
+    )
+
+
+@pytest.mark.parametrize("script", sorted(_HOOK_MODULES))
+def test_hook_skips_quietly_when_env_lacks_ms_create(tmp_path, plugin_env, script):
+    venv = _bare_python(tmp_path)
+    (_data(plugin_env) / "env.prefix").write_text(f"{venv}\n")
+    proc = _run_hook(script, plugin_env)
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+
+
+@pytest.mark.parametrize("script", sorted(_HOOK_MODULES))
+def test_hook_runs_its_module_when_env_has_ms_create(tmp_path, plugin_env, script):
+    # A stub ms_create on the environment's site path (a .pth, as an editable
+    # install adds it): the guard must pass and the hook must run the module.
+    venv = _bare_python(tmp_path)
+    stub = tmp_path / "stub-src"
+    (stub / "ms_create").mkdir(parents=True)
+    (stub / "ms_create" / "__init__.py").write_text("")
+    marker = tmp_path / "ran"
+    (stub / "ms_create" / f"{_HOOK_MODULES[script]}.py").write_text(
+        f"open({str(marker)!r}, 'w').close()\n"
+    )
+    (next(venv.glob("lib/python*/site-packages")) / "stub.pth").write_text(f"{stub}\n")
+    (_data(plugin_env) / "env.prefix").write_text(f"{venv}\n")
+    proc = _run_hook(script, plugin_env)
+    assert proc.returncode == 0, proc.stderr
+    assert marker.exists()
 
 
 def test_failed_rebuild_leaves_no_stale_stamp(tmp_path, plugin_env):

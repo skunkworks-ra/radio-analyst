@@ -10,11 +10,19 @@ All tools carry readOnlyHint: False — they modify the MS.
 from __future__ import annotations
 
 import os
+from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ms_inspect.util.dispatch import ToolResult, run_tool
+from ms_inspect.util.dispatch import (
+    CASA_LOG_NOTE,
+    TOOL_AUTHORITY_NOTE,
+    ToolResult,
+    run_tool,
+    strip_schema_titles,
+)
+from ms_inspect.util.formatting import normalize_field_sel
 from ms_inspect.util.logs import init_server_logging
 from ms_modify import (
     __version__,
@@ -27,6 +35,7 @@ from ms_modify import (
     initial_bandpass,
     initial_rflag,
     intents,
+    make_mask,
     polcal,
     postcal_flag,
     preflag,
@@ -40,13 +49,30 @@ from ms_modify import (
 # ---------------------------------------------------------------------------
 # Server initialisation
 # ---------------------------------------------------------------------------
+_mcp_host = os.environ.get("RADIO_MCP_HOST", "127.0.0.1")
+_mcp_port = int(os.environ.get("RADIO_MCP_PORT", "8001"))
+
 mcp = FastMCP(
     "radio_ms_modify",
     instructions=(
         "Radio interferometric Measurement Set modification utilities. "
-        "Tools in this server write to the MS — use with care. "
+        "Tools in this server write to the MS -- use with care. "
+        f"{TOOL_AUTHORITY_NOTE}"
+        "Pre-Call Provenance Gate: immediately before every modifying tool call "
+        "(ms_set_intents, ms_apply_preflag, ms_flag_data, ms_setjy, ms_setjy_polcal, "
+        "ms_gaincal, ms_polcal, ms_bandpass, ms_applycal, ms_tclean), record a one-line "
+        "provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`). "
+        "If a required parameter has no tool output yet (such as field roles, refant, SPW "
+        "ranges, polarization calibrator roles, or solint/SNR), call the matching inspection "
+        "tool available in this session first rather than filling it from memory. "
+        "Debug mode: pass debug=True and debug_params={task: {param: val}} on retries "
+        "to override non-protected CASA task parameters (validated against task schemas; "
+        "paths, flag selections, and safety flags cannot be overridden). "
+        f"{CASA_LOG_NOTE}"
         f"Version: {__version__}"
     ),
+    host=_mcp_host,
+    port=_mcp_port,
 )
 
 
@@ -55,30 +81,29 @@ mcp = FastMCP(
 # ---------------------------------------------------------------------------
 
 
+# debug / debug_params: declared last in every write tool that calls a CASA task
+# (ms_modify/debug_mode.py), so a model reads the tool's own parameters first.
+def _debug_field():
+    return Field(default=False, description="Enable debug_params.")
+
+
+def _debug_params_field():
+    return Field(
+        default_factory=dict,
+        description="{task: {param: val}} overrides (debug=True).",
+    )
+
+
 class SetIntentsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(
-        ...,
-        description=(
-            "Absolute path to the CASA Measurement Set directory. "
-            "Example: '/data/obs/2017_VLA_Lband.ms'"
-        ),
-        min_length=1,
-    )
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), compute the intent mapping and return a preview. "
-            "If workdir is provided, also write workdir/set_intents.py. "
-            "If True, write the STATE subtable and update MAIN STATE_ID."
-        ),
+        description="False previews (writes set_intents.py if workdir set); True writes STATE/STATE_ID.",
     )
     workdir: str = Field(
         default="",
-        description=(
-            "Directory for the generated set_intents.py script. "
-            "Only used when execute=False. Empty = skip script generation."
-        ),
+        description="Output workdir for set_intents.py when execute=False (empty skips).",
     )
     dry_run: bool | None = Field(
         default=None,
@@ -86,21 +111,11 @@ class SetIntentsInput(BaseModel):
     )
     pol_angle_fields: list[str] = Field(
         default_factory=list,
-        description=(
-            "Field names (or field ids as strings) to mark as the polarisation "
-            "ANGLE calibrator, in addition to any pol-catalogue match. Normally "
-            "left empty: 3C286 / 3C138 / 3C48 are assigned automatically."
-        ),
+        description="Optional field names/IDs to tag as CALIBRATE_POL_ANGLE.",
     )
     pol_leakage_fields: list[str] = Field(
         default_factory=list,
-        description=(
-            "Field names (or field ids as strings) to mark as the polarisation "
-            "LEAKAGE calibrator. Use when no dedicated leakage cal (3C84, OQ208, "
-            "3C147, ...) was observed and you are nominating another field, "
-            "typically the phase calibrator. Rank the options with "
-            "ms_pol_cal_conditions first; the choice is yours, not the tool's."
-        ),
+        description="Optional field names/IDs to tag as CALIBRATE_POL_LEAKAGE.",
     )
 
 
@@ -122,7 +137,7 @@ class InitialBandpassInput(BaseModel):
     )
     ref_ant: str = Field(
         ...,
-        description="Reference antenna name from ms_refant output (e.g. 'ea17').",
+        description="Reference antenna name from ms_refant output (e.g. 'eaNN').",
         min_length=1,
     )
     workdir: str = Field(
@@ -163,20 +178,14 @@ class InitialBandpassInput(BaseModel):
     )
     target_fields: str = Field(
         default="",
-        description=(
-            "Optional CASA field selection for the science-target / transfer fields, "
-            "used only for the SpW-coverage guardrail. Empty infers them from intents; "
-            "the tool raises if it cannot infer them."
-        ),
+        description="Target fields for SpW-coverage check (empty infers from intents).",
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write the calibration script to workdir and return "
-            "immediately. The user runs the script externally. "
-            "If True, execute the script in-process (may take several minutes)."
-        ),
+        description="False writes script; True runs in-process.",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class ApplyRflagInput(BaseModel):
@@ -202,12 +211,10 @@ class ApplyRflagInput(BaseModel):
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write apply_rflag.py to workdir and return immediately. "
-            "If True, run rflag in-process (may take several minutes). "
-            "A flag backup named 'before_rflag' is always saved before applying."
-        ),
+        description="False writes script; True runs in-process (always saves 'before_rflag' backup).",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +353,8 @@ async def ms_initial_bandpass(params: InitialBandpassInput) -> ToolResult:
         params.applymode,
         params.target_fields,
         params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -398,6 +407,8 @@ async def ms_apply_rflag(params: ApplyRflagInput) -> ToolResult:
         params.timedevscale,
         params.freqdevscale,
         params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -411,9 +422,11 @@ class ApplyPreflagInput(BaseModel):
     ms_path: str = Field(..., description="Path to the full MS.", min_length=1)
     workdir: str = Field(..., description="Existing output directory.", min_length=1)
     cal_fields: str = Field(
-        ...,
-        description="CASA field selection string for calibrators (e.g. '3C147,3C286').",
-        min_length=1,
+        default="",
+        description=(
+            "CASA field selection for calibrators (e.g. '3C147,3C286'). "
+            "Required when do_split=True; ignored when do_split=False."
+        ),
     )
     online_flag_file: str = Field(
         default="",
@@ -436,13 +449,32 @@ class ApplyPreflagInput(BaseModel):
         ),
         ge=0.0,
     )
+    spw: str = Field(
+        default="",
+        description="Optional CASA SPW selection for splitting calibrators.ms (empty = all SPWs).",
+    )
+    do_split: bool = Field(
+        default=True,
+        description=(
+            "If True (default), split cal_fields to workdir/calibrators.ms after flagging. "
+            "If False, run flagdata(mode='list') in place on ms_path without splitting."
+        ),
+    )
     execute: bool = Field(
         default=False,
         description=(
-            "If False (default), write preflag_cmds.txt + preflag.py and return. "
-            "If True, run flagdata(mode='list') + split in-process."
+            "False (default) writes preflag_cmds.txt + preflag.py; "
+            "True runs flagdata(mode='list') (plus split if do_split=True) in-process."
         ),
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
+
+    @model_validator(mode="after")
+    def _require_cal_fields_when_splitting(self) -> ApplyPreflagInput:
+        if self.do_split and not normalize_field_sel(self.cal_fields).strip():
+            raise ValueError("cal_fields is required when do_split=True.")
+        return self
 
 
 class GeneratePriorcalsInput(BaseModel):
@@ -458,65 +490,41 @@ class GeneratePriorcalsInput(BaseModel):
             "If True, run gencal in-process for all four tables."
         ),
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class SetjyInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     ms_path: str = Field(..., description="Path to calibrators.ms (or full MS).", min_length=1)
-    workdir: str = Field(..., description="Existing directory for setjy.py script.", min_length=1)
+    workdir: str = Field(..., description="Existing directory for setjy.py.", min_length=1)
     standard: str = Field(
         default="",
-        description=(
-            "Whole-run OVERRIDE. Leave empty (default) to resolve a standard PER "
-            "FIELD from that field's own observing frequency — required when one "
-            "MS needs two standards (e.g. a solar-system body plus a quasar). A "
-            "non-empty value forces one standard on every flux field and SKIPS "
-            "the frequency validity check."
-        ),
+        description="Optional whole-run flux standard override (empty resolves per field).",
     )
     manual_flux: dict = Field(
         default_factory=dict,
-        description=(
-            "Explicit flux for sources CASA has no model for (e.g. PKS0408-65), "
-            "as {field_name: {'fluxdensity': [I, Q, U, V], 'spix': ..., "
-            "'reffreq': ...}}. Only the keys given are emitted; nothing is "
-            "defaulted. Without an entry such a field is SKIPPED with a warning "
-            "— it is never routed to a different standard."
-        ),
+        description="Explicit flux map {field: {'fluxdensity': [I,Q,U,V], 'spix': ..., 'reffreq': ...}}.",
     )
     usescratch: bool = Field(
         default=False,
-        description=(
-            "False (default) = virtual model; True = fill physical MODEL_DATA. "
-            "Must match across all setjy calls on one MS. If polarization "
-            "calibration is in scope, set True here (ms_setjy_polcal forces True "
-            "because virtual models fail on non-zero-RM source models — a known "
-            "CASA bug). Mixing leaves virtual-model fields at MODEL_DATA=1 Jy and "
-            "corrupts the flux scale."
-        ),
+        description="False = virtual model; True = physical MODEL_DATA (set True when polcal is in scope).",
     )
     exclude_fields: str = Field(
         default="",
-        description=(
-            "Comma-separated field NAMES to omit from the Stokes-I setjy pass, "
-            "even if catalogued flux standards. Pass the pol-angle calibrator here "
-            "when it overlaps a flux/BP cal: its polarized model is set by "
-            "ms_setjy_polcal, and a plain Stokes-I setjy would overwrite it "
-            "(MODEL is last-writer-wins per field)."
-        ),
+        description="Comma-separated field names to omit (e.g. pol-angle cal set via ms_setjy_polcal).",
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write setjy.py and return. "
-            "If True, run setjy in-process for each flux field."
-        ),
+        description="False writes script; True runs in-process.",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class SetjyPolcalInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ...,
         description=(
@@ -530,10 +538,11 @@ class SetjyPolcalInput(BaseModel):
         description="Existing directory for the generated setjy_polcal.py script.",
         min_length=1,
     )
-    reffreq_ghz: float = Field(
-        ...,
+    reffreq_ghz: float | None = Field(
+        default=None,
         description=(
-            "Reference frequency in GHz for the polynomial expansion (e.g. 3.0 for S-band centre)."
+            "Reference frequency in GHz for the polynomial expansion. Default: the band "
+            "centre, midway between the lowest and highest channel of all SpWs."
         ),
         gt=0.0,
     )
@@ -554,12 +563,15 @@ class SetjyPolcalInput(BaseModel):
     )
     pol_freq_range_lo_ghz: float | None = Field(
         default=None,
-        description="Lower bound (GHz) to restrict polindex and polangle fits.",
+        description=(
+            "Lower bound (GHz) to restrict polindex and polangle fits. Default: the "
+            "observed band plus the nearest catalogue node on each side of it."
+        ),
         gt=0.0,
     )
     pol_freq_range_hi_ghz: float | None = Field(
         default=None,
-        description="Upper bound (GHz) to restrict polindex and polangle fits.",
+        description="Upper bound (GHz) to restrict polindex and polangle fits (see lo).",
         gt=0.0,
     )
     polindex_deg: int = Field(
@@ -587,21 +599,33 @@ class SetjyPolcalInput(BaseModel):
             "If True, probe Perley-Butler Stokes I and set the manual model in-process."
         ),
     )
+    spw: str = Field(
+        default="",
+        description=(
+            "Optional CASA SPW selection (empty = auto-select full-Stokes SPWs when present)."
+        ),
+    )
 
 
 class PolcalInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ...,
-        description="CASA field selection for calibrator.",
+        description=(
+            "Calibrator field from ms_pol_cal_conditions: leakage_calibrator for Df/Df+QU, "
+            "pol_angle_calibrator for Xf (often different fields; never guess from memory)."
+        ),
         min_length=1,
     )
     caltable: str = Field(..., description="Output caltable path.", min_length=1)
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     poltype: str = Field(
         ...,
-        description="'Df' (D-terms), 'Df+QU' (D-terms + source pol), or 'Xf' (position angle).",
+        description=(
+            "'Df' or 'Df+QU' (use recommended_df_poltype from ms_pol_cal_conditions), "
+            "or 'Xf' (position angle on pol_angle_calibrator)."
+        ),
     )
     solint: str = Field(default="inf", description="Solution interval (default 'inf').")
     combine: str = Field(default="scan", description="Data axes to combine (default 'scan').")
@@ -629,16 +653,14 @@ class PolcalInput(BaseModel):
     )
     target_fields: str = Field(
         default="",
-        description=(
-            "Optional CASA field selection for the science-target / transfer fields, "
-            "used only for the SpW-coverage guardrail. Empty infers them from intents; "
-            "the tool raises if it cannot infer them."
-        ),
+        description="Target fields for SpW-coverage check (empty infers from intents).",
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class ApplyInitialRflagInput(BaseModel):
@@ -686,149 +708,83 @@ class ApplyInitialRflagInput(BaseModel):
             "If True, run the rflag + tfcrop passes in-process."
         ),
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class PostcalFlagInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(
-        ...,
-        description="Path to the MS (CORRECTED populated on the selected fields).",
-        min_length=1,
-    )
-    workdir: str = Field(..., description="Existing directory for generated scripts.", min_length=1)
+    ms_path: str = Field(..., description="Path to MS with CORRECTED populated.", min_length=1)
+    workdir: str = Field(..., description="Existing directory for scripts.", min_length=1)
     field: str = Field(
         ...,
-        description=(
-            "REQUIRED. The phase calibrator and/or science target whose CORRECTED column "
-            "is valid after the final applycal. An all-field pass over fields without valid "
-            "CORRECTED flags almost everything."
-        ),
+        description="Calibrated field(s) to flag (required; never uncalibrated fields).",
         min_length=1,
     )
-    keep_spw: str = Field(
-        default="",
-        description="SpWs being KEPT — tfcrop + rflag run on these to salvage localized RFI. Empty = all.",
-    )
-    drop_spw: str = Field(
-        default="",
-        description="Drop-tier SpWs — fully flagged via manual command. Empty = drop nothing.",
-    )
+    keep_spw: str = Field(default="", description="SpWs to flag with tfcrop+rflag (empty = all).")
+    drop_spw: str = Field(default="", description="SpWs to flag completely (empty = none).")
     datacolumn: str = Field(
         default="corrected",
-        description="Column to flag on (default 'corrected'). Must be 'residual' when any clip is requested.",
+        description="Column to flag ('corrected' default; 'residual' required when clipping).",
     )
     clip_sigma: float | None = Field(
         default=None,
-        description=(
-            "Residual clip: ceiling = clip_sigma*1.4826*MAD(Re(CORRECTED-MODEL)) per field / kept SpW / "
-            "parallel-hand correlation. Default None (no clip). Requires datacolumn='residual' and a real "
-            "MODEL (not the 1 Jy default) on every selected field; raises otherwise. Never clip a phase "
-            "calibrator or target without a model."
-        ),
+        description="Residual clip ceiling in MAD sigma (requires datacolumn='residual' and real MODEL).",
     )
     clipmax: float | None = Field(
         default=None,
-        description="Flat |residual| ceiling, used only when clip_sigma is None. Same residual/model requirement.",
+        description="Flat |residual| ceiling when clip_sigma is None.",
     )
     floor_spw: str = Field(
         default="",
-        description=(
-            "Optional known-clean SpWs. If set, each (field, corr) uses the median residual sigma over these "
-            "SpWs as a thermal floor for every kept SpW (robust when RFI fills most of a SpW)."
-        ),
+        description="Optional clean SpWs to set thermal residual floor.",
     )
-    uvrange: str = Field(
-        default="",
-        description="Optional CASA uvrange applied to the clip only (e.g. '>2klambda').",
-    )
-    timedevscale: float = Field(default=5.0, description="rflag time deviation threshold.", gt=0.0)
-    freqdevscale: float = Field(
-        default=5.0, description="rflag frequency deviation threshold.", gt=0.0
-    )
-    timecutoff: float = Field(default=4.0, description="tfcrop time deviation threshold.", gt=0.0)
-    freqcutoff: float = Field(
-        default=4.0, description="tfcrop frequency deviation threshold.", gt=0.0
-    )
-    execute: bool = Field(
-        default=False,
-        description="If False (default), write scripts and return. If True, run flagdata(mode='list') in-process.",
-    )
+    uvrange: str = Field(default="", description="Optional uvrange for clip pass.")
+    timedevscale: float = Field(default=5.0, description="rflag time threshold.", gt=0.0)
+    freqdevscale: float = Field(default=5.0, description="rflag freq threshold.", gt=0.0)
+    timecutoff: float = Field(default=4.0, description="tfcrop time threshold.", gt=0.0)
+    freqcutoff: float = Field(default=4.0, description="tfcrop freq threshold.", gt=0.0)
+    execute: bool = Field(default=False, description="False writes script; True runs in-process.")
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class FlagCaltableInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    caltable_path: str = Field(
-        ..., description="Path to the CASA calibration table to autoflag.", min_length=1
-    )
-    workdir: str = Field(
-        ..., description="Existing directory for the generated script.", min_length=1
-    )
-    sigma: float = Field(
-        default=5.0,
-        description=(
-            "Threshold scale (default 5.0; 6.0 is more conservative). Maps to "
-            "timecutoff/freqcutoff (tfcrop) or timedevscale/freqdevscale (rflag)."
-        ),
-        gt=0.0,
-    )
+    caltable_path: str = Field(..., description="Path to CASA caltable.", min_length=1)
+    workdir: str = Field(..., description="Existing directory for script.", min_length=1)
+    sigma: float = Field(default=5.0, description="Flagging sigma threshold (default 5.0).", gt=0.0)
     mode: str | None = Field(
         default=None,
-        description=(
-            "'rflag', 'tfcrop' or 'manual'. Default None → auto-route from the VisCal "
-            "type (B→tfcrop, G/T/D→rflag, K→refused). 'manual' flags the named "
-            "selection (antenna/spw/field/scan/timerange/observation) on any table "
-            "type, needs at least one selection and a reason, and skips the "
-            "solution-interval check."
-        ),
+        description="'rflag', 'tfcrop', 'manual', or None (auto: B->tfcrop, G/T/D->rflag).",
     )
     datacolumn: str = Field(
         default="CPARAM",
-        description="Solution column to flag on. Default 'CPARAM' (complex: B/G/D). 'FPARAM' for real-valued.",
+        description="'CPARAM' (complex) or 'FPARAM' (real).",
         min_length=1,
     )
-    flagbackup: bool = Field(
-        default=True,
-        description="Save a .flagversions backup of the caltable before flagging (default True).",
-    )
+    flagbackup: bool = Field(default=True, description="Save .flagversions backup first.")
     min_intervals: int = Field(
         default=10,
-        description=(
-            "Gain tables (G, T): minimum median solution intervals per (field, SpW, antenna) "
-            "for autoflagging along time. Below it auto-routing refuses; an explicit mode runs "
-            "with a warning. Interval counts are always reported."
-        ),
+        description="Minimum median time intervals for G/T auto-routing (default 10).",
         ge=0,
     )
-    execute: bool = Field(
-        default=False,
-        description=(
-            "If False (default), write flag_caltable.py and return. If True, run "
-            "summary→apply→summary in-process and report flagged_frac_before/after/delta."
-        ),
-    )
-    antenna: str = Field(default="", description="mode='manual': flagdata antenna selection.")
-    spw: str = Field(default="", description="mode='manual': flagdata spw selection.")
-    field: str = Field(default="", description="mode='manual': flagdata field selection.")
-    scan: str = Field(default="", description="mode='manual': flagdata scan selection.")
-    timerange: str = Field(default="", description="mode='manual': flagdata timerange selection.")
-    observation: str = Field(
-        default="", description="mode='manual': flagdata observation selection."
-    )
-    reason: str = Field(
-        default="",
-        description=(
-            "mode='manual', required: why these solutions are flagged (the "
-            "ms_calsol_stats evidence). Written into the script header."
-        ),
-    )
+    execute: bool = Field(default=False, description="False writes script; True runs in-process.")
+    antenna: str = Field(default="", description="mode='manual': antenna selection.")
+    spw: str = Field(default="", description="mode='manual': spw selection.")
+    field: str = Field(default="", description="mode='manual': field selection.")
+    scan: str = Field(default="", description="mode='manual': scan selection.")
+    timerange: str = Field(default="", description="mode='manual': timerange selection.")
+    observation: str = Field(default="", description="mode='manual': observation selection.")
+    reason: str = Field(default="", description="mode='manual' required: measurement reason.")
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class FlagDataInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
-    workdir: str = Field(
-        ..., description="Existing directory for the generated script.", min_length=1
-    )
+    ms_path: str = Field(..., description="MS path.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     reason: str = Field(
         ...,
         description=(
@@ -848,11 +804,10 @@ class FlagDataInput(BaseModel):
     observation: str = Field(default="", description="flagdata observation selection.")
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write flag_data.py and return. If True, run "
-            "summary→manual→summary in-process and report the selection's flagged counts."
-        ),
+        description="False writes flag_data.py; True runs summary->manual->summary in-process.",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 # ---------------------------------------------------------------------------
@@ -863,8 +818,9 @@ class FlagDataInput(BaseModel):
 @mcp.tool(
     name="ms_apply_preflag",
     description=(
-        "Deterministic pre-cal flagging (online + shadow + clip + tfcrop + polarization) "
-        "in one flagdata(mode='list') pass, then split calibrators to calibrators.ms."
+        "Deterministic pre-cal flagging (online + quack + shadow + clip + tfcrop + polarization) "
+        "in one flagdata(mode='list') pass; splits calibrators to calibrators.ms when "
+        "do_split=True (default), or flags ms_path in place without splitting when do_split=False."
     ),
     annotations={
         "title": "Apply Pre-Calibration Flags",
@@ -876,25 +832,26 @@ class FlagDataInput(BaseModel):
 )
 async def ms_apply_preflag(params: ApplyPreflagInput) -> ToolResult:
     """
-    Apply deterministic pre-calibration flags and split calibrators to a separate MS.
+    Apply deterministic pre-calibration flags and optionally split calibrators.
 
-    Combines online flags, shadow, zero-clip, tfcrop, and polarization extension
+    Combines online flags, quack, shadow, zero-clip, tfcrop, and polarization extension
     in a single flagdata(mode='list') pass for efficiency and auditability.
-    After flagging, calibrator fields are split to workdir/calibrators.ms with
-    keepflags=False.
+    When do_split=True (default), calibrator fields are split to workdir/calibrators.ms
+    with keepflags=False; when do_split=False, ms_path is flagged in place without splitting.
 
     Args:
         params.ms_path:          Path to the full MS.
         params.workdir:          Existing output directory.
-        params.cal_fields:       CASA field selection for calibrators.
+        params.cal_fields:       CASA field selection for calibrators (required when do_split=True).
         params.online_flag_file: Path to .flagonline.txt (empty = skip).
         params.shadow_tolerance_m: Shadow tolerance in metres.
         params.do_tfcrop:        Apply conservative tfcrop (default True).
         params.quack_interval_s: Seconds flagged at each scan start (default 5.0).
+        params.do_split:         Split calibrators.ms after flagging (default True; False flags in place).
         params.execute:          Generate scripts only (False) or run in-process (True).
 
     Returns:
-        JSON with cmds_path, script_path, n_flag_commands, and (if execute=True) cal_ms.
+        JSON with cmds_path, script_path, n_flag_commands, do_split, and (if execute=True and do_split=True) cal_ms.
     """
     return await _run_tool(
         preflag.run,
@@ -906,6 +863,10 @@ async def ms_apply_preflag(params: ApplyPreflagInput) -> ToolResult:
         params.do_tfcrop,
         params.execute,
         params.quack_interval_s,
+        spw=params.spw,
+        do_split=params.do_split,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -931,7 +892,7 @@ async def ms_generate_priorcals(params: GeneratePriorcalsInput) -> ToolResult:
       1. gain_curves.gc   — VLA elevation gain curves
       2. opacities.opac   — per-SPW zenith opacity
       3. requantizer.rq   — VLA WIDAR requantizer (attempted iff the SYSPOWER
-                            subtable has rows; absent SYSPOWER = pre-WIDAR data)
+                            subtable has rows; no rows = no rq table)
       4. antpos.ap        — antenna position corrections (skipped if empty)
 
     The returned 'priorcals' list is the canonical input to ms_initial_bandpass.
@@ -949,6 +910,8 @@ async def ms_generate_priorcals(params: GeneratePriorcalsInput) -> ToolResult:
         params.ms_path,
         params.workdir,
         params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1011,6 +974,8 @@ async def ms_setjy(params: SetjyInput) -> ToolResult:
         usescratch=params.usescratch,
         exclude_fields=params.exclude_fields,
         execute=params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1080,6 +1045,7 @@ async def ms_setjy_polcal(params: SetjyPolcalInput) -> ToolResult:
         params.polangle_deg,
         params.min_chunk_mhz,
         params.execute,
+        spw=params.spw,
     )
 
 
@@ -1129,6 +1095,8 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
         params.timecutoff,
         params.freqcutoff,
         params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1192,6 +1160,8 @@ async def ms_postcal_flag(params: PostcalFlagInput) -> ToolResult:
         params.timecutoff,
         params.freqcutoff,
         params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1249,6 +1219,8 @@ async def ms_flag_caltable(params: FlagCaltableInput) -> ToolResult:
         params.execute,
         reason=params.reason,
         **{k: getattr(params, k) for k in flag_caltable.SELECTION_KEYS},
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1294,6 +1266,8 @@ async def ms_flag_data(params: FlagDataInput) -> ToolResult:
         params.reason,
         execute=params.execute,
         **{k: getattr(params, k) for k in flag_data.SELECTION_KEYS},
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1304,7 +1278,7 @@ async def ms_flag_data(params: FlagDataInput) -> ToolResult:
 
 class GaincalInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ...,
         description="CASA field selection (e.g. '3C147' or '3C147,J0555+3948').",
@@ -1312,7 +1286,7 @@ class GaincalInput(BaseModel):
     )
     spw: str = Field(default="", description="CASA SpW/channel selection (e.g. '0:5~58').")
     caltable: str = Field(..., description="Output caltable path.", min_length=1)
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     gaintype: str = Field(
         default="G",
         description="'G' for complex gains, 'K' for delays, 'KCROSS' for cross-hand delay.",
@@ -1337,45 +1311,34 @@ class GaincalInput(BaseModel):
     interp: list[str] = Field(default_factory=list, description="Interpolation mode per gaintable.")
     spwmap: list[list[int]] = Field(
         default_factory=list,
-        description=(
-            "Optional per-prior-table SPW map (list-of-lists aligned to gaintable) to "
-            "fan an spw-combined prior across all SPWs. Empty → CASA identity. Only "
-            "needed if a prior used combine='spw' (VLA multiband delay)."
-        ),
+        description="Optional per-prior-table SPW map (e.g. [[], [0,0,0,0]]).",
     )
     gainfield: list[str] = Field(
         default_factory=list,
-        description=(
-            "Optional per-prior-table field selection (aligned to gaintable): which "
-            "field's solutions each prior applies, e.g. ['', '', 'J1822-0938'] to take "
-            "a multi-field gain table's rows from the phase calibrator only (selfcal). "
-            "Empty → solutions from every field."
-        ),
+        description="Optional per-prior-table field selection aligned to gaintable.",
     )
     parang: bool = Field(default=True, description="Apply parallactic angle correction.")
     target_fields: str = Field(
         default="",
-        description=(
-            "Optional CASA field selection for the science-target / transfer fields, "
-            "used only for the SpW-coverage guardrail. Empty infers them from intents; "
-            "the tool raises if it cannot infer them."
-        ),
+        description="Science-target fields for SpW-coverage check (required on calibrator-only MS).",
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class BandpassInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ..., description="CASA field selection for the bandpass calibrator.", min_length=1
     )
     spw: str = Field(default="", description="CASA SpW selection (empty = all).")
     caltable: str = Field(..., description="Output caltable path.", min_length=1)
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     solint: str = Field(default="inf", description="Solution interval (default 'inf').")
     combine: str = Field(default="scan", description="Data axes to combine (default 'scan').")
     refant: str = Field(default="", description="Reference antenna name.")
@@ -1396,21 +1359,19 @@ class BandpassInput(BaseModel):
     parang: bool = Field(default=True, description="Apply parallactic angle correction.")
     target_fields: str = Field(
         default="",
-        description=(
-            "Optional CASA field selection for the science-target / transfer fields, "
-            "used only for the SpW-coverage guardrail. Empty infers them from intents; "
-            "the tool raises if it cannot infer them."
-        ),
+        description="Target fields for SpW-coverage check (empty infers from intents).",
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class FluxscaleInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     caltable: str = Field(
         ...,
         description="Input gain table containing solutions for all calibrators.",
@@ -1427,7 +1388,7 @@ class FluxscaleInput(BaseModel):
         description="List of field names whose flux densities are to be derived.",
         min_length=1,
     )
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     incremental: bool = Field(
         default=False,
         description=(
@@ -1437,69 +1398,70 @@ class FluxscaleInput(BaseModel):
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
 
 class ApplycalInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ..., description="CASA field selection to apply calibration to.", min_length=1
     )
-    gaintable: list[str] = Field(..., description="Ordered list of caltable paths to apply.")
-    workdir: str = Field(..., description="Existing directory for script output.", min_length=1)
+    gaintable: list[str] = Field(
+        ...,
+        description=(
+            "Ordered non-empty list of caltable paths to apply "
+            "(empty gaintable is rejected to prevent unintended parang rotation; "
+            "for pre-calibrated MSs with visibilities in DATA, pass datacolumn='data' to ms_tclean)."
+        ),
+    )
+    workdir: str = Field(..., description="Output workdir.", min_length=1)
     gainfield: list[str] = Field(
         default_factory=list,
-        description=(
-            "Per-table field selection for which solutions to use. "
-            "Default: all solutions in each table. "
-            "Set to the calibrator field name for the gain/fluxtable entry."
-        ),
+        description="Per-table field selection (default: all solutions in each table).",
     )
     interp: list[str] = Field(
         default_factory=list,
-        description=(
-            "Per-table interpolation mode. "
-            "Use 'nearest' for calibrators, 'linear' for target, "
-            "'nearest,nearestflag' for delay (K) tables."
-        ),
+        description="Per-table interpolation ('nearest', 'linear', 'nearest,nearestflag').",
     )
     spwmap: list[list[int]] = Field(
         default_factory=list,
-        description=(
-            "Optional per-table SPW map (list-of-lists aligned to gaintable), e.g. "
-            "[[], [0,0,0,0], []] to fan an spw-combined table across all SPWs while "
-            "leaving per-SPW tables on identity. Empty → CASA identity (unchanged "
-            "per-SPW behaviour). Only needed when a table used combine='spw' (VLA "
-            "multiband delay)."
-        ),
+        description="Optional per-table SPW map aligned to gaintable.",
     )
     calwt: bool = Field(
         default=False,
-        description=(
-            "Calibrate the weights. Default False — VLA weights are not properly "
-            "normalised; use statwt before imaging instead."
-        ),
+        description="Calibrate weights (default False).",
     )
     applymode: str = Field(
         default="calflag",
-        description=(
-            "'calflag' (default) applies calibration and flags data whose solutions are "
-            "flagged, so uncalibrated data cannot reach CORRECTED. 'calonly' passes such "
-            "data through uncalibrated (interim applies in a flagging loop only). "
-            "'calflagstrict' also flags SpWs with no calibration in one or more tables."
-        ),
+        description="'calflag' (default), 'calonly', or 'calflagstrict'.",
     )
     parang: bool = Field(default=True, description="Apply parallactic angle correction.")
     flagbackup: bool = Field(
-        default=False,
-        description="Save a flag backup before applying. Set True for the first applycal call.",
+        default=True,
+        description="Save a flag backup before applying (default True).",
     )
     execute: bool = Field(
         default=False,
-        description="If False (default), write script and return. If True, run in-process.",
+        description="False writes script; True runs in-process.",
     )
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
+
+    @field_validator("gaintable")
+    @classmethod
+    def _require_non_empty_gaintable(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError(
+                "gaintable is empty: do not call ms_applycal with no calibration tables "
+                "(parang=True would rotate parallactic angle without gain calibration; "
+                "if imaging a pre-calibrated MS with calibrated visibilities in DATA, "
+                "pass datacolumn='data' to ms_tclean instead)."
+            )
+        return v
 
 
 # ---------------------------------------------------------------------------
@@ -1575,15 +1537,17 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
         params.target_fields,
         params.execute,
         gainfield=params.gainfield or None,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
 @mcp.tool(
     name="ms_polcal",
     description=(
-        "Polarization solve. poltype: 'Df' (leakage, known source pol), "
-        "'Df+QU' (leakage + source Q/U together), 'Xf' (absolute position angle). "
-        "Xf requires ms_setjy_polcal first."
+        "Polarization solve. Call ms_pol_cal_conditions first for field and poltype "
+        "(leakage_calibrator + recommended_df_poltype for 'Df'/'Df+QU'; "
+        "pol_angle_calibrator for 'Xf'). Xf requires ms_setjy_polcal first."
     ),
     annotations={
         "title": "Polarisation Calibration",
@@ -1636,6 +1600,8 @@ async def ms_polcal(params: PolcalInput) -> ToolResult:
         params.target_fields,
         params.execute,
         gainfield=params.gainfield or None,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1698,6 +1664,8 @@ async def ms_bandpass(params: BandpassInput) -> ToolResult:
         params.parang,
         params.target_fields,
         params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1747,6 +1715,8 @@ async def ms_fluxscale(params: FluxscaleInput) -> ToolResult:
         params.workdir,
         params.incremental,
         params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1790,7 +1760,7 @@ async def ms_applycal(params: ApplycalInput) -> ToolResult:
         params.calwt:      Calibrate weights (default False for VLA).
         params.applymode:  'calflag' (default), 'calonly', or 'calflagstrict'.
         params.parang:     Parallactic angle correction (default True).
-        params.flagbackup: Save flag backup first (default False).
+        params.flagbackup: Save flag backup first (default True).
         params.execute:    Generate script only (False) or run in-process (True).
 
     Returns:
@@ -1810,6 +1780,8 @@ async def ms_applycal(params: ApplycalInput) -> ToolResult:
         params.parang,
         params.flagbackup,
         params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
     )
 
 
@@ -1820,151 +1792,127 @@ async def ms_applycal(params: ApplycalInput) -> ToolResult:
 
 class TcleanInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the full Measurement Set.", min_length=1)
+    ms_path: str = Field(..., description="Path to Measurement Set.", min_length=1)
     imagename: str = Field(
-        ...,
-        description=(
-            "Base path for all output image products (no suffix). "
-            "Example: '/data/images/3c391_spw0'. "
-            "tclean appends .image, .psf, .residual, etc."
-        ),
-        min_length=1,
+        ..., description="Output image prefix inside workdir (no suffix).", min_length=1
     )
-    field: str = Field(
-        ...,
-        description="CASA field selection for science target(s), e.g. '2~8' or '3C391_C1'.",
-        min_length=1,
-    )
+    field: str = Field(..., description="CASA target field selection.", min_length=1)
     workdir: str = Field(
-        ..., description="Existing directory for the generated script.", min_length=1
+        ..., description="Existing directory for script and outputs.", min_length=1
     )
-    spw: str = Field(
-        default="",
-        description=(
-            "CASA SPW selection (default '' = all SPWs). Use to exclude "
-            "RFI-dominated SPWs, e.g. '0~8,10~15' to drop SPW 9."
-        ),
-    )
-    stokes: str = Field(
-        default="I",
-        description="Stokes products to image. Default 'I'. Also accepts 'IV', 'IQUV', 'RR', 'LL', etc.",
-    )
-    specmode: str = Field(
-        default="mfs",
-        description=(
-            "'mfs' for continuum (default), 'cube' for per-channel imaging, or "
-            "'mvc' for wideband awp2 imaging (awp2 lacks conjbeams; plain 'mfs' "
-            "needs several major cycles to converge flux normalization)."
-        ),
-    )
+    spw: str = Field(default="", description="CASA SpW selection (empty = all).")
+    stokes: str = Field(default="I", description="Stokes parameter(s), e.g. 'I', 'IQUV'.")
+    specmode: str = Field(default="mfs", description="'mfs' (default), 'cube', or 'mvc'.")
     deconvolver: str = Field(
         default="hogbom",
-        description="'hogbom' (default first-pass) or 'mtmfs' for wideband (fractional BW > 20%).",
+        description="'hogbom' (default), 'mtmfs', 'multiscale', or 'asp'.",
+    )
+    scales: list[int] | None = Field(
+        default=None,
+        description="Multiscale pixel scales (e.g. [0, 5, 15]) for multiscale/mtmfs.",
     )
     nterms: int | None = Field(
         default=None,
-        description="Taylor terms for mtmfs deconvolver (pass 2 for mtmfs; omit for hogbom).",
+        description="Taylor terms for mtmfs (e.g. 2; omit for hogbom).",
         ge=1,
     )
     gridder: str = Field(
         default="standard",
-        description=(
-            "'standard', 'wproject' (W-term single pointing), 'mosaic' (first-pass "
-            "mosaic), or 'awproject'/'awp2' (A-projection; a later, costlier choice)."
-        ),
+        description="'standard', 'wproject', 'mosaic', 'awproject', or 'awp2'.",
     )
     wprojplanes: int | None = Field(
         default=None,
-        description=(
-            "Number of W-projection planes. Omit when W-terms are negligible "
-            "(Fresnel number >= 0.9). Valid for both 'wproject' and 'awp2' gridders. "
-            "If omitted for those gridders, CASA silently defaults to 1 (no W-projection)."
-        ),
+        description="W-projection planes for wproject/awp2.",
         ge=1,
     )
-    cfcache: str | None = Field(
-        default=None,
-        description=(
-            "Convolution-function cache path. Only used by gridder='awproject' "
-            "(awp2 has no cfcache). Without it, awproject recomputes CFs on every "
-            "run — potentially hours."
-        ),
-    )
-    cell: str = Field(
-        default="1.0arcsec",
-        description="Cell size, e.g. '2.5arcsec'. Derive from 1/(max_baseline_lambda * 3).",
-    )
+    cfcache: str | None = Field(default=None, description="CF cache path for awproject.")
+    cell: str = Field(default="1.0arcsec", description="Pixel size, e.g. '2.5arcsec'.")
     imsize: list[int] = Field(
         default_factory=lambda: [512, 512],
-        description=(
-            "Image size in pixels [nx, ny]. Must be a composite number (2^a * 3^b * 5^c). "
-            "Derive from primary beam FWHM / cell, rounded up."
-        ),
+        description="Image dimensions [nx, ny].",
         min_length=2,
         max_length=2,
     )
-    weighting: str = Field(default="briggs", description="UV weighting scheme (default 'briggs').")
-    robust: float = Field(
-        default=0.5,
-        description="Briggs robust parameter. -2 = uniform, +2 = natural (default 0.5).",
-        ge=-2.0,
-        le=2.0,
+    weighting: str = Field(
+        default="briggs", description="'briggs' (default), 'natural', or 'uniform'."
     )
-    niter: int = Field(
-        default=50000,
-        description="Maximum clean iterations (default 50000). Use 1000 for quick diagnostic runs.",
-        ge=0,
-    )
-    threshold: str = Field(
-        default="1.0mJy",
-        description="Clean stopping threshold, e.g. '0.5mJy'. Derive from 3 * radiometer RMS.",
-    )
+    robust: float = Field(default=0.5, description="Briggs robust in [-2, 2].", ge=-2.0, le=2.0)
+    niter: int = Field(default=50000, description="Max clean iterations (0 = dirty).", ge=0)
+    threshold: str = Field(default="1.0mJy", description="Clean threshold, e.g. '0.5mJy'.")
     savemodel: str = Field(
         default="modelcolumn",
-        description="'modelcolumn' writes MODEL_DATA for self-cal (default). 'none' skips it.",
+        description="'modelcolumn' (default) or 'none'.",
     )
     pblimit: float = Field(
         default=-0.1,
-        description=(
-            "Primary-beam gain cutoff. Default -0.1 (negative disables PB-based "
-            "blanking, keeping low-gain regions and PB-sidelobe outliers visible). "
-            "CASA's default 0.2 blanks everything below 20% PB. The .pbcor noise "
-            "rises toward the edge of the PB."
-        ),
+        description="Primary-beam cutoff (default -0.1; use positive e.g. 0.1 on mosaics to blank noisy PB edges).",
     )
     pbmask: float | None = Field(
+        default=None, description="Clean mask PB level when usemask='pb' (None uses abs(pblimit))."
+    )
+    usemask: Literal["pb", "user"] = Field(
+        default="pb",
+        description="Masking mode: 'pb' (default) or 'user' with an external/PyBDSF mask path. ('auto-multithresh' is intentionally disallowed.)",
+    )
+    mask: str | None = Field(
         default=None,
-        description="Clean only where PB >= pbmask (usemask='pb'). None uses abs(pblimit).",
+        description="CASA mask image path or region string (required when usemask='user').",
+    )
+    nsigma: float | None = Field(
+        default=None,
+        description="Optional residual-MAD stopping threshold (e.g. 3.0--5.0); prevents cleaning unmasked noise on dynamic-range-limited mosaics.",
+        ge=0.0,
     )
     nchan: int | None = Field(
-        default=None,
-        description=(
-            "Number of output channels for a frequency cube (specmode='cube' "
-            "only; None = all). For an IQUV polarization cube, set one plane per "
-            "SPW-chunk per skill 11. Ignored for specmode='mfs'/'mvc'."
-        ),
-        ge=1,
+        default=None, description="Cube output channels (specmode='cube').", ge=1
     )
     start: str | None = Field(
-        default=None,
-        description="Cube first channel as a CASA spectral string, e.g. '1.0GHz' or '0' (specmode='cube').",
+        default=None, description="Cube start channel/freq (specmode='cube')."
     )
-    width: str | None = Field(
-        default=None,
-        description="Cube channel width, e.g. '64MHz' or '4' (specmode='cube').",
-    )
-    outframe: str | None = Field(
-        default=None,
-        description="Output spectral reference frame, e.g. 'LSRK' (specmode='cube'). None = CASA default.",
-    )
-    execute: bool = Field(
-        default=False,
+    width: str | None = Field(default=None, description="Cube channel width (specmode='cube').")
+    outframe: str | None = Field(default=None, description="Cube spectral frame, e.g. 'LSRK'.")
+    phasecenter: int | str = Field(
+        default="",
         description=(
-            "If False (default), write tclean script and return immediately. "
-            "If True, run tclean in-process (intended for test data only — "
-            "real mosaics can take hours)."
+            "Optional phase center: integer field ID, field name (converted to int field ID "
+            "for CASA), or J2000 direction string (e.g. 'J2000 HHhMMmSS.SSs +DDdMMmSS.Ss'; "
+            "never ':' in Declination or 'FK5')."
         ),
     )
+    psfphasecenter: int | str = Field(
+        default="",
+        description=(
+            "Optional PSF phase center for mosaic/wide-field imaging: integer field ID, "
+            "field name (converted to int field ID for CASA), or J2000 direction string."
+        ),
+    )
+    outlierfile: str = Field(
+        default="",
+        description="Optional path to a CASA outlier-field definition file.",
+    )
+    allow_geometry_override: bool = Field(
+        default=False,
+        description="Downgrade undersized mosaic FOV and strict Nyquist (< 2.0 px/beam) hard errors to warnings.",
+    )
+    datacolumn: Literal["corrected", "data"] = Field(
+        default="corrected",
+        description=(
+            "Visibility column to image: 'corrected' (default, after ms_applycal) or "
+            "'data' (for pre-calibrated split MSs whose calibrated visibilities live in DATA)."
+        ),
+    )
+    execute: bool = Field(default=False, description="False writes script; True runs in-process.")
+    debug: bool = _debug_field()
+    debug_params: dict[str, dict[str, Any]] = _debug_params_field()
+
+    @field_validator("phasecenter", "psfphasecenter", mode="before")
+    @classmethod
+    def _reject_bool_phasecenter(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError(
+                "phasecenter/psfphasecenter must be an int field ID or string, not bool."
+            )
+        return v
 
 
 # ---------------------------------------------------------------------------
@@ -1976,8 +1924,9 @@ class TcleanInput(BaseModel):
     name="ms_tclean",
     description=(
         "First-pass imaging: generate (or execute) a tclean script. "
-        "pbcor=True always. savemodel='modelcolumn' for self-cal readiness. "
-        "Validates CORRECTED_DATA exists in the MS."
+        "Follow 11-imaging.md (derive cell/imsize/gridder/threshold from "
+        "ms_baseline_lengths + ms_radiometer_estimate; use ms_make_mask for masked "
+        "continuum cleaning). pbcor=True always. savemodel='modelcolumn' for self-cal."
     ),
     annotations={
         "title": "First-Pass Imaging",
@@ -1991,9 +1940,14 @@ async def ms_tclean(params: TcleanInput) -> ToolResult:
     """
     Generate (and optionally execute) a first-pass tclean imaging script.
 
-    Validates that CORRECTED_DATA exists in the MS. All imaging parameters
-    are passed explicitly — use skill 11-imaging.md to derive them from
-    Phase 1–2 tool outputs before calling this tool.
+    Validates that CORRECTED_DATA exists in the MS. Before imaging targets,
+    verify target spectrum cleanliness with ms_spw_amp_severity
+    (chan_diff_std_over_mad, spw_rms_ratio) and flag target RFI first if
+    elevated. Use skill 11-imaging.md to derive parameters (use nsigma=5.0 on
+    initial unmasked usemask='pb' mtmfs mosaics, then switch to usemask='user'
+    with ms_make_mask inside pb_level=0.1; verify .model positivity and handle
+    offending outer-PB sources via phasecal inclusion, outlierfile, or standard-
+    gridder baby peeling). Never accept a non-converged run (stopcode=1, 5, or 6).
 
     pbcor=True is always set internally. The generated script cleans up
     any existing image products for this imagename before running, making
@@ -2009,7 +1963,8 @@ async def ms_tclean(params: TcleanInput) -> ToolResult:
         params.specmode:    'mfs', 'cube', or 'mvc'.
         params.nchan/start/width/outframe: frequency-cube channelization
                             (specmode='cube' only; ignored otherwise).
-        params.deconvolver: 'hogbom' or 'mtmfs'.
+        params.deconvolver: 'hogbom', 'mtmfs', 'multiscale' or 'asp'.
+        params.scales:      Multiscale scales in pixels (multiscale/mtmfs).
         params.nterms:      Taylor terms (pass 2 for mtmfs; omit for hogbom).
         params.gridder:     'standard', 'wproject', 'mosaic', 'awproject' or 'awp2'.
         params.wprojplanes: W-projection planes (omit if Fresnel >= 0.9).
@@ -2048,10 +2003,100 @@ async def ms_tclean(params: TcleanInput) -> ToolResult:
         savemodel=params.savemodel,
         pblimit=params.pblimit,
         pbmask=params.pbmask,
+        usemask=params.usemask,
+        mask=params.mask,
+        nsigma=params.nsigma,
         nchan=params.nchan,
         start=params.start,
         width=params.width,
         outframe=params.outframe,
+        scales=params.scales,
+        phasecenter=params.phasecenter,
+        psfphasecenter=params.psfphasecenter,
+        outlierfile=params.outlierfile,
+        allow_geometry_override=params.allow_geometry_override,
+        datacolumn=params.datacolumn,
+        execute=params.execute,
+        debug=params.debug,
+        debug_params=params.debug_params,
+    )
+
+
+class MakeMaskInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    image_path: str = Field(
+        ..., description="Path to flat-noise CASA .image (or .image.tt0).", min_length=1
+    )
+    mask_path: str = Field(
+        ..., description="Output path for native CASA .mask image inside workdir.", min_length=1
+    )
+    workdir: str = Field(..., description="Existing working directory.", min_length=1)
+    pb_path: str | None = Field(
+        default=None, description="Optional companion .pb image (auto-inferred if omitted)."
+    )
+    pb_level: float = Field(
+        default=0.1,
+        description="Primary-beam cutoff (default 0.1); pixels with PB < pb_level are blanked.",
+        ge=0.0,
+        lt=1.0,
+    )
+    prior_mask: str | None = Field(
+        default=None,
+        description="Optional previous CASA .mask image to union (OR) with new PyBDSF islands.",
+    )
+    thresh_isl: float = Field(
+        default=3.0, description="PyBDSF island boundary threshold in sigma (default 3.0).", gt=0.0
+    )
+    thresh_pix: float = Field(
+        default=5.0, description="PyBDSF peak threshold in sigma (default 5.0).", gt=0.0
+    )
+    atrous_do: bool = Field(
+        default=False, description="Enable PyBDSF wavelet decomposition for diffuse emission."
+    )
+    adaptive_rms_box: bool = Field(
+        default=False, description="Enable PyBDSF adaptive local RMS box."
+    )
+    png_path: str | None = Field(
+        default=None, description="Optional diagnostic overlay PNG path inside workdir."
+    )
+    execute: bool = Field(
+        default=False,
+        description="False (default) writes script; True builds the native CASA .mask in-process (~0.5 s).",
+    )
+
+
+@mcp.tool(
+    name="ms_make_mask",
+    description=(
+        "Generate a native CASA .mask image from a flat-noise .image (Stokes I or 4-Stokes "
+        "IQUV) using PyBDSF island detection on the Stokes I plane (stop_at='isl', PB-blanked "
+        "to avoid unblanked corner bias) and broadcasting to the image's Stokes shape. Supports "
+        "iterative mask updates via prior_mask (logical OR) and optional overlay PNG. "
+        "Pass the resulting .mask to ms_tclean(usemask='user', mask=...)."
+    ),
+    annotations={
+        "title": "PyBDSF CASA Mask Generation",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def ms_make_mask(params: MakeMaskInput) -> ToolResult:
+    """Build a native CASA .mask image via PyBDSF island detection."""
+    return await _run_tool(
+        make_mask.run,
+        params.image_path,
+        params.mask_path,
+        params.workdir,
+        pb_path=params.pb_path,
+        pb_level=params.pb_level,
+        prior_mask=params.prior_mask,
+        thresh_isl=params.thresh_isl,
+        thresh_pix=params.thresh_pix,
+        atrous_do=params.atrous_do,
+        adaptive_rms_box=params.adaptive_rms_box,
+        png_path=params.png_path,
         execute=params.execute,
     )
 
@@ -2061,13 +2106,139 @@ async def ms_tclean(params: TcleanInput) -> ToolResult:
 # ---------------------------------------------------------------------------
 
 
+class CasaTaskInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task: str = Field(..., description="CASA task name, e.g. 'statwt'.", min_length=1)
+    params: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Task parameters by name (ms_casa_task_spec lists them). Checked against the "
+            "CASA task schemas."
+        ),
+    )
+    workdir: str = Field(
+        ..., description="Existing directory for the script, outputs and result file.", min_length=1
+    )
+    execute: bool = Field(
+        default=False,
+        description="If False (default), write the script and return. If True, run in-process.",
+    )
+
+
+@mcp.tool(
+    name="ms_casa_task",
+    description=(
+        "Run a CASA task that has no dedicated tool: casatasks.<task>(**params). Refuses a "
+        "task a dedicated tool wraps. Outputs must be inside workdir and not an MS; an "
+        "existing output caltable is archived to .attemptN. Writes a script (default); "
+        "the task's return value goes to <script>.result.json."
+    ),
+    annotations={
+        "title": "Generic CASA Task",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+async def ms_casa_task(params: CasaTaskInput) -> ToolResult:
+    """Run (or script) one unwrapped CASA task through the generic guard."""
+    from ms_modify import casa_task as _ct
+
+    return await _run_tool(
+        _ct.run,
+        task=params.task,
+        params=params.params,
+        workdir=params.workdir,
+        execute=params.execute,
+        _lock_path=_ct.lock_paths(params.params, params.workdir),
+        _label=f"ms_casa_task.{params.task}",
+    )
+
+
+class CasaToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    method: str = Field(..., description="casatools method, e.g. 'open', 'getcol'.", min_length=1)
+    args: dict[str, Any] = Field(
+        default_factory=dict, description="Keyword arguments (ms_casa_tool_spec shows them)."
+    )
+
+
+class CasaToolInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tool: str = Field(default="table", description="casatools class. Only 'table' in this version.")
+    calls: list[CasaToolCall] = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Calls run in order on ONE instance, e.g. open, getcol, close. The whole list is "
+            "checked before anything runs."
+        ),
+    )
+    workdir: str = Field(
+        ..., description="Existing directory for results, spilled arrays and copies.", min_length=1
+    )
+    allow_write: bool = Field(
+        default=False,
+        description=(
+            "Default False: read-only methods only, every open is nomodify=True. True allows "
+            "copy-tier methods (make a copy inside workdir) and edit-tier methods on a copy "
+            "made by this tool. The source MS can never be edited."
+        ),
+    )
+    inline_max_elements: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Largest numpy array returned inline. Default 0: every array is written to a "
+            ".npy in workdir and returned as path, shape and dtype."
+        ),
+    )
+
+
+@mcp.tool(
+    name="ms_casa_tool",
+    description=(
+        "Call casatools methods (v1: table) on one instance, for debugging: open, read, "
+        "close. Read-only by default. With allow_write=True, make a deep copy inside workdir "
+        "and edit that copy; the source MS cannot be edited. The instance is closed even on "
+        "error. The call list is checked first; results go to casa_tool_<n>.json."
+    ),
+    annotations={
+        "title": "Direct casatools Call",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+async def ms_casa_tool(params: CasaToolInput) -> ToolResult:
+    """Run a checked sequence of casatools calls."""
+    from ms_modify import casa_tool as _ctl
+
+    return await _run_tool(
+        _ctl.run,
+        tool=params.tool,
+        calls=[c.model_dump() for c in params.calls],
+        workdir=params.workdir,
+        allow_write=params.allow_write,
+        inline_max_elements=params.inline_max_elements,
+        _lock_path=params.workdir,
+    )
+
+
+strip_schema_titles(mcp)
+
+
 def main() -> None:
     init_server_logging("ms-modify")
     transport = os.environ.get("RADIO_MCP_TRANSPORT", "stdio").lower()
-    port = int(os.environ.get("RADIO_MCP_PORT", "8001"))
 
     if transport == "http":
-        mcp.run(transport="streamable-http", host="127.0.0.1", port=port)
+        if hasattr(mcp, "settings"):
+            mcp.settings.host = os.environ.get("RADIO_MCP_HOST", _mcp_host)
+            mcp.settings.port = int(os.environ.get("RADIO_MCP_PORT", str(_mcp_port)))
+        mcp.run(transport="streamable-http")
     else:
         mcp.run(transport="stdio")
 

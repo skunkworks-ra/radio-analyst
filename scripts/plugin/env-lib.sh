@@ -29,12 +29,71 @@ RA_LOG="$RA_DATA/build.log"
 # plus README.md, are copied into app/: pyproject.toml names README.md as the
 # package readme, so the build needs it, but its content never changes the
 # environment and is left out of the hash.
-RA_SOURCE_FILES=(pixi.toml pixi.lock pyproject.toml)
+RA_SOURCE_FILES=(pixi.toml pixi.lock pyproject.toml requirements-uv.txt)
 RA_COPY_FILES=("${RA_SOURCE_FILES[@]}" README.md)
 
 # Platforms pixi.toml builds for, as `uname -s`-`uname -m`. Kept in step with
 # pixi.toml's `platforms` by tests/unit/test_plugin_env_scripts.py.
 RA_SUPPORTED_PLATFORMS=(Linux-x86_64 Darwin-arm64)
+
+# The CASA version the environment must have. pixi.lock pins it on linux-64;
+# on macOS pixi cannot lock casatools, so it is installed with pip at this
+# version. Kept equal to the task schemas' casatasks_version by
+# tests/unit/test_casa_schemas.py.
+RA_CASA_VERSION=6.7.6.14
+
+# ra_casa_check PYTHON-COMMAND...: exit 0 only when casatools imports and
+# casatools and casatasks are both RA_CASA_VERSION.
+ra_casa_check() {
+    "$@" -c "from casaconfig import config; config.logfile = '/dev/null'
+import sys, casatools
+from importlib.metadata import version
+sys.exit(0 if version('casatools') == version('casatasks') == '$RA_CASA_VERSION' else 1)"
+}
+
+# ra_casa_install PYTHON-COMMAND...: pip install the pinned casatools and
+# casatasks. All output goes to stderr (stdout is the launchers' JSON-RPC stream).
+ra_casa_install() {
+    "$@" -m pip install "casatools==$RA_CASA_VERSION" "casatasks==$RA_CASA_VERSION" --quiet >&2
+}
+
+# The bdsf version for platforms where pixi.lock has no bdsf (macOS). Kept
+# equal to the linux-64 version in pixi.lock and to ci.yml's macOS pip pin by
+# tests/unit/test_plugin_env_scripts.py.
+RA_BDSF_VERSION=1.14.1
+
+# ra_bdsf_check PYTHON-COMMAND...: exit 0 only when bdsf imports and is
+# RA_BDSF_VERSION. Output goes to stderr (stdout is the launchers' JSON-RPC stream).
+ra_bdsf_check() {
+    "$@" -c "import sys, bdsf
+from importlib.metadata import version
+sys.exit(0 if version('bdsf') == '$RA_BDSF_VERSION' else 1)" >&2
+}
+
+# ra_bdsf_install PYTHON-COMMAND...: pip install the pinned bdsf from a wheel
+# only, so a platform without one fails at once instead of compiling the sdist.
+# All output goes to stderr (stdout is the launchers' JSON-RPC stream).
+ra_bdsf_install() {
+    "$@" -m pip install "bdsf==$RA_BDSF_VERSION" --only-binary=:all: --quiet >&2
+}
+
+# ra_server_check PYTHON-COMMAND...: exit 0 only when the three MCP server
+# packages import. Output goes to stderr (stdout is the launchers' JSON-RPC stream).
+ra_server_check() {
+    "$@" -I -c "import ms_inspect, ms_modify, ms_create" >&2
+}
+
+# ra_installer: print the tool the build uses, pixi if present, else uv
+# (installs requirements-uv.txt into a Python 3.12 venv). Exit 1 if neither.
+ra_installer() {
+    if command -v pixi >/dev/null 2>&1; then
+        echo pixi
+    elif command -v uv >/dev/null 2>&1; then
+        echo uv
+    else
+        return 1
+    fi
+}
 
 ra_platform() {
     printf '%s-%s' "$(uname -s)" "$(uname -m)"

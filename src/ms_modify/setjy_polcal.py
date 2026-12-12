@@ -40,13 +40,14 @@ from ms_inspect.exceptions import ComputationError
 from ms_inspect.util.casa_context import open_table, validate_ms_path
 from ms_inspect.util.conversions import mjd_seconds_to_unix
 from ms_inspect.util.formatting import field as fmt_field
-from ms_inspect.util.formatting import response_envelope
+from ms_inspect.util.formatting import normalize_spw_sel, response_envelope
 from ms_inspect.util.logs import write_script
 from ms_inspect.util.polcal_setjy_fit import (
     fit_pol_terms_from_catalogue,
     fit_stokes_i_adaptive,
     resolve_epoch,
 )
+from ms_modify.pathguard import next_script_path
 
 TOOL_NAME = "ms_setjy_polcal"
 
@@ -54,21 +55,73 @@ _PB_STANDARD = "Perley-Butler 2017"
 _DEFAULT_MIN_CHUNK_MHZ = 32.0
 
 
-def _read_band_range_ghz(ms_str: str) -> tuple[float, float]:
-    """Return (lo, hi) GHz spanning all channels of all spectral windows.
+def _full_pol_spw_ids(ms_str: str) -> set[int]:
+    """Return SPW IDs whose DATA_DESCRIPTION points to a full-Stokes POLARIZATION row."""
+    try:
+        from ms_inspect.util.selection import corr_codes_by_ddid
+
+        codes_by_dd = corr_codes_by_ddid(ms_str)
+        with open_table(ms_str + "/DATA_DESCRIPTION") as dd_tb:
+            dd_spws = [int(x) for x in dd_tb.getcol("SPECTRAL_WINDOW_ID")]
+        cross_codes = {6, 7, 10, 11}
+        return {
+            spw_id
+            for spw_id, codes in zip(dd_spws, codes_by_dd, strict=False)
+            if any(int(c) in cross_codes for c in codes)
+        }
+    except Exception:
+        return set()
+
+
+def _parse_spw_filter(spw_sel: str, n_spw: int) -> set[int]:
+    if not spw_sel:
+        return set(range(n_spw))
+    from ms_inspect.tools.radiometer_estimate import parse_spw_selection
+
+    return set(parse_spw_selection(spw_sel, n_spw))
+
+
+def _select_polcal_spw_ids(ms_str: str, spw: str = "") -> list[int] | None:
+    """Return sorted SPW IDs to include in polarization model fits and probes."""
+    try:
+        full_pol = _full_pol_spw_ids(ms_str)
+        with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+            n_spw = int(tb.nrows())
+        if spw:
+            allowed = _parse_spw_filter(spw, n_spw)
+            return sorted(i for i in allowed if 0 <= i < n_spw)
+        if full_pol:
+            return sorted(i for i in full_pol if 0 <= i < n_spw)
+        return None
+    except Exception:
+        return None
+
+
+def _read_band_range_ghz(ms_str: str, spw: str = "") -> tuple[float, float]:
+    """Return (lo, hi) GHz across selected/full-Stokes SPWs.
 
     setjy spix/polindex/polangle are per-band local expansions, so the fits must
-    be restricted to the observed band — not the catalogue's full 1–48 GHz span.
+    be restricted to the observed full-Stokes science band -- not a 2-corr setup
+    SPW at another band or the catalogue's full 1-48 GHz span.
     """
     import numpy as np
 
+    full_pol = _full_pol_spw_ids(ms_str)
     los: list[float] = []
     his: list[float] = []
     with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
-        for i in range(tb.nrows()):
+        n_spw = int(tb.nrows())
+        allowed = _parse_spw_filter(spw, n_spw) if spw else (full_pol or set(range(n_spw)))
+        for i in sorted(allowed):
+            if i < 0 or i >= n_spw:
+                continue
             cf = tb.getcell("CHAN_FREQ", i)
+            if len(cf) == 0:
+                continue
             los.append(float(np.min(cf)))
             his.append(float(np.max(cf)))
+    if not los:
+        raise ValueError(f"No spectral window channels matched spw={spw!r}.")
     return min(los) / 1e9, max(his) / 1e9
 
 
@@ -96,8 +149,20 @@ def _build_script(
     polindex: list[float],
     polangle: list[float],
     min_chunk_mhz: float,
+    workdir: str = "",
+    spw: str = "",
+    allowed_spws: list[int] | None = None,
 ) -> str:
     """Return a self-contained CASA setjy script for polarization model setting."""
+    from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
+
+    record_line = (
+        f'_record_stage({workdir!r}, "setjy_polcal", ms_path, '
+        f'{{"field": {field!r}, "flux_jy": round(flux_at_ref, 4), "reffreq_ghz": reffreq_ghz}})\n'
+        if workdir
+        else ""
+    )
+    spw_arg_line = f"    spw={spw!r},\n" if spw else ""
     return f"""\
 #!/usr/bin/env python
 \"\"\"
@@ -115,10 +180,13 @@ import numpy as np
 from casatools import msmetadata
 from casatasks import setjy
 
+{record}
+
 ms_path = {ms_str!r}
 field = {field!r}
 reffreq_ghz = {reffreq_ghz!r}
 min_chunk_mhz = {min_chunk_mhz!r}
+allowed_spws = {allowed_spws!r}
 
 # Polarization terms (ascending order), from the catalogue:
 polindex = {polindex!r}
@@ -134,6 +202,8 @@ def _probe_selections():
     msmd.open(ms_path)
     try:
         spws = sorted(int(s) for s in msmd.spwsforfield(field))
+        if allowed_spws:
+            spws = [s for s in spws if s in set(allowed_spws)]
         sels = []
         for spw in spws:
             chan_hz = np.asarray(msmd.chanfreqs(spw), dtype=float)
@@ -197,7 +267,7 @@ print(f"Probed {{freqs.size}} freq points; I@{{reffreq_ghz}}GHz = {{flux_at_ref:
 setjy(
     vis=ms_path,
     field={field!r},
-    standard="manual",
+{spw_arg_line}    standard="manual",
     fluxdensity=[flux_at_ref, 0, 0, 0],
     spix=spix,
     reffreq=f"{{reffreq_ghz}}GHz",
@@ -206,12 +276,15 @@ setjy(
     scalebychan=True,
     usescratch=True,
 )
-print("setjy polcal complete.")
+{record_line}print("setjy polcal complete.")
 """
 
 
 def _probe_stokes_i_in_process(
-    ms_str: str, field: str, min_chunk_mhz: float
+    ms_str: str,
+    field: str,
+    min_chunk_mhz: float,
+    allowed_spws: list[int] | None = None,
 ) -> tuple[list[float], list[float], list[str]]:
     """Run the Perley-Butler probe in-process. Returns (freqs_ghz, flux_jy, casa_calls)."""
     import numpy as np
@@ -223,6 +296,8 @@ def _probe_stokes_i_in_process(
     selections: list[tuple[str, float]] = []
     with open_msmd(ms_str) as msmd:
         spws = sorted(int(s) for s in msmd.spwsforfield(field))
+        if allowed_spws:
+            spws = [s for s in spws if s in set(allowed_spws)]
         for spw in spws:
             chan_hz = np.asarray(msmd.chanfreqs(spw), dtype=float)
             nchan = chan_hz.size
@@ -265,7 +340,7 @@ def run(
     ms_path: str,
     field: str,
     workdir: str,
-    reffreq_ghz: float,
+    reffreq_ghz: float | None = None,
     calibrator_name: str | None = None,
     epoch: str | None = None,
     pol_freq_range_lo_ghz: float | None = None,
@@ -274,6 +349,7 @@ def run(
     polangle_deg: int = 4,
     min_chunk_mhz: float = _DEFAULT_MIN_CHUNK_MHZ,
     execute: bool = False,
+    spw: str = "",
 ) -> dict:
     """
     Set the full polarization model for a polarization angle calibrator.
@@ -287,6 +363,8 @@ def run(
         field:                CASA field selection string (e.g. '3C48').
         workdir:              Existing directory to write setjy_polcal.py into.
         reffreq_ghz:          Reference frequency (GHz) for the polynomial expansion.
+                              Default None: the band centre, midway between the
+                              lowest and highest channel of all spectral windows.
         calibrator_name:      Catalogue name to look up (defaults to field if None).
         epoch:                Catalogue epoch key. Default None auto-selects the
                               epoch nearest the observation date (latest if no
@@ -317,12 +395,16 @@ def run(
             ms_path=ms_path,
         )
 
+    spw = normalize_spw_sel(spw)
     lookup_name = calibrator_name or field
 
-    # Restrict all fits to the observed band (spix/polindex/polangle are per-band
-    # local expansions about reffreq, not global wideband fits).
+    # Restrict all fits to the observed full-Stokes / selected band (spix/polindex/polangle
+    # are per-band local expansions about reffreq, not global wideband fits).
+    selected_spws = _select_polcal_spw_ids(ms_str, spw=spw)
     try:
-        band_lo, band_hi = _read_band_range_ghz(ms_str)
+        band_lo, band_hi = (
+            _read_band_range_ghz(ms_str, spw=spw) if spw else _read_band_range_ghz(ms_str)
+        )
         casa_calls.append("tb.open(SPECTRAL_WINDOW) → CHAN_FREQ (band range)")
     except Exception as exc:
         band_lo = band_hi = None
@@ -333,11 +415,26 @@ def run(
 
     flux_freq_range = (band_lo, band_hi) if band_lo is not None else None
 
-    # Explicit caller override for the pol fits; otherwise default to the band.
+    if reffreq_ghz is None:
+        if band_lo is None:
+            raise ComputationError(
+                "reffreq_ghz not given and the band centre could not be read from "
+                "SPECTRAL_WINDOW; pass reffreq_ghz.",
+                ms_path=ms_path,
+            )
+        reffreq_ghz = round((band_lo + band_hi) / 2.0, 6)
+        reffreq_source = "band centre from SPECTRAL_WINDOW (all SpWs)"
+    else:
+        reffreq_source = "caller"
+
+    # Explicit caller override for the pol fits; otherwise the band plus the
+    # nearest catalogue node on each side of it.
     if pol_freq_range_lo_ghz is not None and pol_freq_range_hi_ghz is not None:
         pol_freq_range: tuple[float, float] | None = (pol_freq_range_lo_ghz, pol_freq_range_hi_ghz)
+        bracket_range = False
     else:
         pol_freq_range = flux_freq_range
+        bracket_range = True
 
     if band_lo is not None and not (band_lo <= reffreq_ghz <= band_hi):
         warnings.append(
@@ -353,11 +450,43 @@ def run(
     # Resolve epoch to the concrete catalogue key actually used (so the response
     # reports e.g. '2019' rather than the caller's None). Leave epoch untouched
     # when the calibrator is absent — the fitter raises the clean lookup KeyError.
-    from ms_inspect.util.pol_calibrators import lookup_pol
+    from ms_inspect.util.pol_calibrators import effective_role_at_band, lookup_pol
 
     _entry = lookup_pol(lookup_name)
     if _entry is not None:
         epoch = resolve_epoch(_entry, epoch, obs_year)
+        rows = _entry.epochs.get(epoch) or []
+        has_any_polangle = any(r.pol_angle_deg is not None for r in rows)
+        if rows and not has_any_polangle:
+            role_str = "/".join(_entry.role) if _entry.role else "unknown"
+            unpol_desc = (
+                "unpolarized / low-polarization leakage calibrator"
+                if _entry.single_scan_sufficient or _entry.role == ["leakage"]
+                else "source with no tabulated polarization-angle (EVPA) nodes"
+            )
+            raise ComputationError(
+                f"Calibrator {lookup_name!r} ({_entry.b1950_name}/{_entry.j2000_name}, "
+                f"role={role_str}) is an {unpol_desc} in the catalogue (0 polarization-angle "
+                f"nodes for epoch {epoch!r}) and should not be passed to ms_setjy_polcal. "
+                "ms_setjy_polcal applies only to polarized position-angle calibrators with "
+                "known EVPA (unpolarized leakage calibrators use Stokes I ms_setjy only).",
+                ms_path=ms_path,
+            )
+        if rows and pol_freq_range is not None:
+            lo, hi = pol_freq_range
+            in_band_pa = [r for r in rows if r.pol_angle_deg is not None and lo <= r.freq_ghz <= hi]
+            if (
+                not in_band_pa
+                and effective_role_at_band(_entry, reffreq_ghz, epoch=epoch) == "leakage_zero_pol"
+            ):
+                raise ComputationError(
+                    f"Calibrator {lookup_name!r} ({_entry.b1950_name}/{_entry.j2000_name}) is "
+                    f"unpolarized in the catalogue across {lo:.3f}--{hi:.3f} GHz (0 in-band "
+                    f"polarization-angle nodes for epoch {epoch!r}) and should not be passed to "
+                    "ms_setjy_polcal (unpolarized leakage calibrators use Stokes I ms_setjy only).",
+                    ms_path=ms_path,
+                )
+    fit_nodes: dict = {}
     try:
         polindex, polangle = fit_pol_terms_from_catalogue(
             lookup_name,
@@ -367,15 +496,26 @@ def run(
             polindex_deg=polindex_deg,
             polangle_deg=polangle_deg,
             obs_epoch_year=obs_year,
+            bracket_range=bracket_range,
+            nodes_out=fit_nodes,
         )
     except KeyError as exc:
         raise ComputationError(f"Calibrator lookup failed: {exc}", ms_path=ms_path) from exc
     except ValueError as exc:
         raise ComputationError(f"Polarization fitting failed: {exc}", ms_path=ms_path) from exc
 
-    script_path = str(workdir_path / "setjy_polcal.py")
+    script_path = str(next_script_path(workdir_path, "setjy_polcal.py"))
     script_content = _build_script(
-        ms_str, field, lookup_name, reffreq_ghz, polindex, polangle, min_chunk_mhz
+        ms_str,
+        field,
+        lookup_name,
+        reffreq_ghz,
+        polindex,
+        polangle,
+        min_chunk_mhz,
+        workdir=str(workdir_path),
+        spw=spw,
+        allowed_spws=selected_spws,
     )
     write_script(script_path, script_content)
     casa_calls.append(f"write_script → {script_path}")
@@ -390,7 +530,8 @@ def run(
             f"Fit degree clamped to in-band node count: "
             f"polindex {polindex_deg}→{eff_polindex_deg}, "
             f"polangle {polangle_deg}→{eff_polangle_deg} "
-            f"(requested degree exceeded available nodes in band {pol_freq_range})."
+            f"(requested degree exceeded the available fit nodes; fit range {pol_freq_range}"
+            f"{', plus the nearest node each side' if bracket_range else ''})."
         )
 
     base_data: dict = {
@@ -398,6 +539,8 @@ def run(
         "calibrator": fmt_field(lookup_name),
         "epoch": epoch,
         "reffreq_ghz": reffreq_ghz,
+        "reffreq_source": reffreq_source,
+        "band_range_ghz": [band_lo, band_hi] if band_lo is not None else None,
         "min_chunk_mhz": min_chunk_mhz,
         "polindex": fmt_field(polindex),
         "polindex_c0": round(polindex[0], 6),
@@ -405,6 +548,9 @@ def run(
         "polangle": fmt_field(polangle),
         "polangle_c0_rad": round(polangle[0], 6),
         "polangle_deg_used": eff_polangle_deg,
+        "pol_freq_range_ghz": list(pol_freq_range) if pol_freq_range else None,
+        "pol_fit_bracketed": bracket_range,
+        "pol_fit_nodes_ghz": fit_nodes,
         "stokes_i_source": "Perley-Butler 2017 (probed at run time)",
     }
 
@@ -432,7 +578,9 @@ def run(
             ms_path=ms_path,
         ) from None
 
-    freqs, fluxes, probe_calls = _probe_stokes_i_in_process(ms_str, field, min_chunk_mhz)
+    freqs, fluxes, probe_calls = _probe_stokes_i_in_process(
+        ms_str, field, min_chunk_mhz, allowed_spws=selected_spws
+    )
     casa_calls.extend(probe_calls)
     if not freqs:
         raise ComputationError(
@@ -453,17 +601,28 @@ def run(
     casa_calls.append(
         f"casatasks.setjy(field='{field}', standard='manual', reffreq={reffreq_ghz}GHz)"
     )
-    setjy(
-        vis=ms_str,
-        field=field,
-        standard="manual",
-        fluxdensity=[flux_at_ref, 0, 0, 0],
-        spix=spix,
-        reffreq=f"{reffreq_ghz}GHz",
-        polindex=polindex,
-        polangle=polangle,
-        scalebychan=True,
-        usescratch=True,
+    setjy_kwargs: dict = {
+        "vis": ms_str,
+        "field": field,
+        "standard": "manual",
+        "fluxdensity": [flux_at_ref, 0, 0, 0],
+        "spix": spix,
+        "reffreq": f"{reffreq_ghz}GHz",
+        "polindex": polindex,
+        "polangle": polangle,
+        "scalebychan": True,
+        "usescratch": True,
+    }
+    if spw:
+        setjy_kwargs["spw"] = spw
+    setjy(**setjy_kwargs)
+    from ms_inspect.util.stage_log import record_stage
+
+    record_stage(
+        str(workdir_path),
+        "setjy_polcal",
+        ms_str,
+        {"field": field, "flux_jy": round(flux_at_ref, 4), "reffreq_ghz": reffreq_ghz},
     )
     base_data["executed"] = True
     base_data["flux_jy"] = fmt_field(round(flux_at_ref, 4))

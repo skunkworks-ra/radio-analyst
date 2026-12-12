@@ -27,10 +27,19 @@ class FakeMsmd:
     """Minimal stand-in for casatools.msmetadata, for ms_field_list only."""
 
     def __init__(
-        self, specs, spws_for_field=None, chan_freqs=None, wvr_spws=None, antenna_ecef=None
+        self,
+        specs,
+        spws_for_field=None,
+        chan_freqs=None,
+        wvr_spws=None,
+        antenna_ecef=None,
+        scan_fields=None,
     ):
         # specs: list of (name, intents, ra_deg, dec_deg) indexed by field id
         self._specs = specs
+        # scan_fields: field id of each scan, in scan order. Default is one scan
+        # per field.
+        self._scan_fields = scan_fields or list(range(len(specs)))
         # Frequency support is opt-in. When it is absent the accessors raise, as
         # they would on an msmd build lacking them, and the tool must degrade to
         # UNAVAILABLE rather than fail.
@@ -96,10 +105,10 @@ class FakeMsmd:
         return list(fids)
 
     def scannumbers(self):
-        return list(range(1, len(self._specs) + 1))
+        return list(range(1, len(self._scan_fields) + 1))
 
     def fieldsforscan(self, snum):
-        return [snum - 1]
+        return [self._scan_fields[snum - 1]]
 
     def timesforscans(self, snums):
         # MJD seconds in 2017, so sidereal time sees a real epoch.
@@ -282,6 +291,84 @@ class TestCatalogueFallbackIsPerField:
         rec = _rec(field_list_run("/fake.ms"), "SomeTarget")
         assert _val(rec, "field_role") is None
         assert _flag(rec, "field_role") == "UNAVAILABLE"
+
+
+# The VLA 3C391 C-band tutorial MS: no intents at all, a 7-pointing mosaic, a
+# phase calibrator in the VLA calibrator list but not the catalogue, and 3C84
+# (also in the VLA list) observed once at the end.
+_3C391_NO_INTENTS = [
+    ("J1331+3030", [], 202.784533, 30.509155),
+    ("J1822-0938", [], 275.619601, -9.649121),
+    ("3C391 C1", [], 282.351017, -0.927939),
+    ("3C391 C2", [], 282.371454, -0.963333),
+    ("3C391 C3", [], 282.330579, -0.963333),
+    ("3C391 C4", [], 282.310142, -0.927939),
+    ("3C391 C5", [], 282.330579, -0.892544),
+    ("3C391 C6", [], 282.371454, -0.892544),
+    ("3C391 C7", [], 282.391892, -0.927939),
+    ("J0319+4130", [], 49.950667, 41.511695),
+]
+# Flux cal, then (phase cal, 7 pointings) x 3, closing phase cal, flux cal, 3C84.
+# The phase cal has more scans than any one pointing.
+_3C391_SCANS = [0] + [1, 2, 3, 4, 5, 6, 7, 8] * 3 + [1, 0, 9]
+
+
+class TestVlaCalibratorListRole:
+    def _run(self, monkeypatch):
+        _patch(monkeypatch, _3C391_NO_INTENTS, scan_fields=_3C391_SCANS)
+        return field_list_run("/fake.ms")
+
+    def test_listed_multi_scan_field_is_phase(self, monkeypatch):
+        rec = _rec(self._run(monkeypatch), "J1822-0938")
+        assert _val(rec, "field_role") == ["phase"]
+        assert _flag(rec, "field_role") == "INFERRED"
+        assert _flag(rec, "intents") == "INFERRED"
+        assert "1822-096" in rec["field_role"]["note"]
+
+    def test_listed_single_scan_field_is_phase(self, monkeypatch):
+        rec = _rec(self._run(monkeypatch), "J0319+4130")
+        assert _val(rec, "field_role") == ["phase"]
+        assert "observed in 1 scan." in rec["field_role"]["note"]
+
+    def test_pol_calibrator_identity_is_reported(self, monkeypatch):
+        result = self._run(monkeypatch)
+        pol = _rec(result, "J0319+4130")["pol_calibrator"]
+        assert pol["flag"] == "COMPLETE"
+        assert pol["value"]["name"] == "3C84"
+        assert "leakage" in pol["value"]["role"]
+        assert _rec(result, "J1822-0938")["pol_calibrator"]["value"] is None
+
+    def test_pol_calibrator_is_never_a_targets_phase_cal(self, monkeypatch):
+        # A target next to 3C84 still pairs with J1822, not with the pol cal.
+        specs = _3C391_NO_INTENTS + [("NearPolCal", [], 50.5, 41.0)]
+        _patch(monkeypatch, specs, scan_fields=_3C391_SCANS + [10])
+        rec = _rec(field_list_run("/fake.ms"), "NearPolCal")
+        assert rec["nearest_phase_cal"] == "J1822-0938"
+
+    def test_pol_cals_left_out_of_the_pool_are_named(self, monkeypatch):
+        result = self._run(monkeypatch)
+        assert any("J0319+4130" in w and "nearest_phase_cal" in w for w in result["warnings"])
+
+    def test_sole_pol_phase_cal_leaves_the_target_without_one(self, monkeypatch):
+        specs = [("J0319+4130", [], 49.950667, 41.511695), ("NearPolCal", [], 50.5, 41.0)]
+        _patch(monkeypatch, specs, scan_fields=[0, 1, 0, 1, 0])
+        result = field_list_run("/fake.ms")
+        assert _rec(result, "NearPolCal")["nearest_phase_cal"] is None
+        assert any("J0319+4130" in w for w in result["warnings"])
+
+    def test_mosaic_pointings_stay_unassigned(self, monkeypatch):
+        result = self._run(monkeypatch)
+        for i in range(1, 8):
+            assert _val(_rec(result, f"3C391 C{i}"), "field_role") is None
+
+    def test_catalogue_calibrator_keeps_catalogue_role(self, monkeypatch):
+        rec = _rec(self._run(monkeypatch), "J1331+3030")
+        assert set(_val(rec, "field_role")) == {"flux", "bandpass"}
+
+    def test_pointings_get_the_phase_cal_as_nearest(self, monkeypatch):
+        rec = _rec(self._run(monkeypatch), "3C391 C1")
+        assert rec["nearest_phase_cal"] == "J1822-0938"
+        assert 10.5 < rec["separation_deg"] < 11.5
 
 
 class TestDisagreement:
@@ -522,3 +609,48 @@ class TestFluxStandardIsGatedOnFrequency:
         assert rec["flux_standard_range_checked"] is False
         target_warnings = [w for w in result.get("warnings", []) if w.startswith("[G55.7+3.4]")]
         assert not any("flux standard" in w.lower() for w in target_warnings)
+
+
+class TestEmptyStateScheduleAndRoleEvidence:
+    """Empty STATE table (3C391-like): schedule + catalogue evidence separates 3C286 from 3C84."""
+
+    def test_schedule_and_catalogue_notes_for_3c286_j1822_3c84(self, monkeypatch):
+        specs = [
+            ("J1331+3030", [], 202.7845, 30.5092),  # fid 0: 3C286
+            ("J1822-0938", [], 275.6196, -9.6491),  # fid 1: phase cal
+            ("3C391", [], 282.3510, -0.9279),  # fid 2: target
+            ("J0319+4130", [], 49.9507, 41.5117),  # fid 3: 3C84 leakage
+        ]
+        # 15 scans: 3C286 at scans 1-2, then J1822/3C391 interleaved, 3C84 single scan at end (15)
+        scan_fields = [0, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3]
+        _patch(
+            monkeypatch,
+            specs,
+            scan_fields=scan_fields,
+            spws_for_field=[[0]] * len(specs),
+            chan_freqs={0: [4.55e9, 4.65e9]},
+        )
+        result = field_list_run("/fake.ms")
+        assert result["data"]["n_fields_with_intents"] == 0
+
+        f3c286 = _rec(result, "J1331+3030")
+        assert f3c286["n_scans"] == 2
+        assert f3c286["total_on_source_s"] == 600.0
+        assert f3c286["scan_schedule"]["position"] == "start"
+        assert f3c286["scan_schedule"]["scan_numbers"] == [1, 2]
+        assert "Perley-Butler 2017" in f3c286["catalogue_role_note"]
+        assert "3C286" in f3c286["catalogue_role_note"]
+
+        fj1822 = _rec(result, "J1822-0938")
+        assert fj1822["n_scans"] == 6
+        assert fj1822["scan_schedule"]["position"] == "interleaved"
+
+        f3c84 = _rec(result, "J0319+4130")
+        assert f3c84["n_scans"] == 1
+        assert f3c84["total_on_source_s"] == 300.0
+        assert f3c84["scan_schedule"]["position"] == "single_scan_at_end"
+        assert f3c84["scan_schedule"]["first_scan"] == 15
+        assert f3c84["scan_schedule"]["total_ms_scans"] == 15
+        assert f3c84["pol_calibrator"]["value"]["single_scan_sufficient"] is True
+        assert "not a primary flux-scale standard" in f3c84["catalogue_role_note"].lower()
+        assert "leakage" in f3c84["catalogue_role_note"].lower()

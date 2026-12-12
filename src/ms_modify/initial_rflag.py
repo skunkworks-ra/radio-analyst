@@ -7,7 +7,7 @@ initial bandpass has been applied and CORRECTED is populated.
 Why two direct calls (not flagdata mode='list'):
 - CASA 6.7.5 raises `KeyError 'nreport'` in the list-mode report-aggregation
   path after the flags are computed (notably when an agent's report is empty),
-  aborting the call. This bit two separate reduction runs (G55, HH 1-2), both
+  aborting the call. This bit two separate reduction runs, both
   of which fell back to a hand-written two-call script.
 - So we issue two explicit `flagdata(action='apply')` passes — rflag then
   tfcrop — preceded by a single `flagmanager(mode='save')`. Single agent per
@@ -26,8 +26,12 @@ from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import response_envelope
 from ms_inspect.util.logs import write_script
 from ms_inspect.util.stage_log import record_stage
+from ms_modify import debug_mode
+from ms_modify.pathguard import NEXT_FLAG_VERSION_SNIPPET, next_flag_version
 
 TOOL_NAME = "ms_apply_initial_rflag"
+#: CASA tasks this tool calls; the valid debug_params keys (debug_mode.py).
+DEBUG_TASKS = ("flagdata",)
 
 _FLAG_VERSION = "before_initial_rflag"
 
@@ -67,12 +71,13 @@ avoids redundant per-call backups.
 from casatasks import flagdata, flagmanager
 
 {record}
-
+{NEXT_FLAG_VERSION_SNIPPET}
 ms_path = {ms_str!r}
 field = {field!r}
 
 # One versioned backup of the pre-rflag FLAG state.
-flagmanager(vis=ms_path, mode="save", versionname={_FLAG_VERSION!r})
+_ver = _next_flag_version(ms_path, {_FLAG_VERSION!r})
+flagmanager(vis=ms_path, mode="save", versionname=_ver)
 
 # Pass 1: rflag on the residual column.
 flagdata(
@@ -107,8 +112,6 @@ _flagged = (
 )
 _record_stage({workdir!r}, "initial_rflag", {ms_str!r}, {{"flagged_fraction": _flagged}})
 print("Initial rflag + tfcrop complete.")
-print("Use ms_flag_summary to inspect the flag delta,")
-print("and ms_residual_stats to verify the residual distribution.")
 """
 
 
@@ -121,6 +124,8 @@ def run(
     timecutoff: float = 4.0,
     freqcutoff: float = 4.0,
     execute: bool = False,
+    debug: bool = False,
+    debug_params: dict | None = None,
 ) -> dict:
     """
     Generate (and optionally execute) initial rflag + tfcrop on residuals.
@@ -194,7 +199,11 @@ def run(
         freqcutoff,
         workdir=str(workdir_path),
     )
+    _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
+    if _debug:
+        warnings.append(debug_mode.note(_debug))
     write_script(script_path, script_content)
+    debug_mode.inject_file(script_path, _debug)
     casa_calls.append(f"write_script → {script_path}")
 
     base_data: dict = {
@@ -211,7 +220,7 @@ def run(
         warnings.append(
             f"Script written to {workdir}. "
             "Ensure initial_bandpass.py has been run first (CORRECTED + MODEL must exist). "
-            "Then run initial_rflag.py externally and call ms_flag_summary to capture the delta."
+            "Then run initial_rflag.py externally."
         )
         return response_envelope(
             tool_name=TOOL_NAME,
@@ -224,6 +233,8 @@ def run(
     # execute=True: run in-process — two direct passes, not mode='list'
     try:
         from casatasks import flagdata, flagmanager  # type: ignore[import]
+
+        flagdata = debug_mode.wrap("flagdata", flagdata, _debug)
     except ImportError:
         from ms_inspect.exceptions import CASANotAvailableError
 
@@ -235,8 +246,9 @@ def run(
     from ms_inspect.exceptions import ComputationError
 
     try:
-        casa_calls.append(f"flagmanager(mode='save', versionname={_FLAG_VERSION!r})")
-        flagmanager(vis=ms_str, mode="save", versionname=_FLAG_VERSION)
+        _ver = next_flag_version(ms_str, _FLAG_VERSION)
+        casa_calls.append(f"flagmanager(mode='save', versionname={_ver!r})")
+        flagmanager(vis=ms_str, mode="save", versionname=_ver)
 
         casa_calls.append(
             f"flagdata(mode='rflag', field={field!r}, datacolumn='residual', action='apply')"

@@ -32,9 +32,13 @@ from ms_inspect.util.casa_context import validate_ms_path
 from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import response_envelope
 from ms_inspect.util.logs import write_script
+from ms_modify import debug_mode
 from ms_modify.manual_selection import validate_manual_selection
+from ms_modify.pathguard import next_script_path
 
 TOOL_NAME = "ms_flag_data"
+#: CASA tasks this tool calls; the valid debug_params keys (debug_mode.py).
+DEBUG_TASKS = ("flagdata",)
 
 # flagdata selections exposed for an MS (feed is unimplemented in CASA; array
 # is single-valued for the target telescopes).
@@ -105,6 +109,8 @@ def run(
     intent: str = "",
     observation: str = "",
     execute: bool = False,
+    debug: bool = False,
+    debug_params: dict | None = None,
 ) -> dict:
     """
     Generate (and optionally execute) a manual flag of a named MS selection.
@@ -150,8 +156,12 @@ def run(
     casa_calls: list[str] = []
     warnings: list[str] = []
 
-    script_path = str(workdir_path / "flag_data.py")
+    script_path = str(next_script_path(workdir_path, "flag_data.py"))
+    _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
+    if _debug:
+        warnings.append(debug_mode.note(_debug))
     write_script(script_path, _build_script(ms_str, str(workdir_path), sel, reason.strip()))
+    debug_mode.inject_file(script_path, _debug)
     casa_calls.append(f"write_script → {script_path}")
 
     base_data: dict = {
@@ -174,6 +184,8 @@ def run(
 
     try:
         from casatasks import flagdata  # type: ignore[import]
+
+        flagdata = debug_mode.wrap("flagdata", flagdata, _debug)
     except ImportError:
         from ms_inspect.exceptions import CASANotAvailableError
 
@@ -194,6 +206,19 @@ def run(
             f"flagdata manual flag on the MS failed: {exc}", ms_path=ms_path
         ) from exc
 
+    from ms_inspect.util.stage_log import record_stage
+
+    record_stage(
+        str(workdir_path),
+        "flag_data",
+        ms_str,
+        {
+            "selection": sel,
+            "selection_flagged_before": int(before.get("flagged", 0)),
+            "selection_flagged_after": int(after.get("flagged", 0)),
+            "selection_total": int(after.get("total", 0)),
+        },
+    )
     base_data["selection_flagged_before"] = fmt_field(int(before.get("flagged", 0)))
     base_data["selection_flagged_after"] = fmt_field(int(after.get("flagged", 0)))
     base_data["selection_total"] = fmt_field(int(after.get("total", 0)))

@@ -35,9 +35,16 @@
       "ms_gaincal_snr_predict": {"ms_path": "{SMOKE_MS}", "field": "0", "flux_jy": 1.0, "solint_seconds": 60},
       "ms_image_stats": {"image_path": "/nonexistent/image.image"},
       "ms_phase_cal_lookup": {"ra_deg": 180.0, "dec_deg": 30.0},
-      "ms_casa_task_lookup": {"task_name": "tclean"}
+      "ms_casa_task_lookup": {"task_name": "tclean"},
+      "ms_casa_task_spec": {"task": "statwt"},
+      "ms_casa_tool_spec": {"tool": "table", "method": "nrows"},
+      "ms_radiometer_estimate": {"ms_path": "{SMOKE_MS}"},
+      "ms_vis_amp_time_stats": {"ms_path": "{SMOKE_MS}", "datacolumn": "DATA"},
+      "ms_antenna_amp_stats": {"ms_path": "{SMOKE_MS}", "datacolumn": "DATA"}
     },
     "ms-modify": {
+      "ms_casa_tool": {"calls": [{"method": "open", "args": {"tablename": "{SMOKE_MS}"}}, {"method": "nrows"}, {"method": "close"}], "workdir": "/nonexistent/workdir"},
+      "ms_casa_task": {"task": "statwt", "params": {"vis": "{SMOKE_MS}"}, "workdir": "/nonexistent/workdir"},
       "ms_set_intents": {"ms_path": "{SMOKE_MS}", "dry_run": true},
       "ms_initial_bandpass": {"ms_path": "{SMOKE_MS}", "bp_field": "0", "applycal_field": "0", "ref_ant": "ea01", "workdir": "/nonexistent/workdir"},
       "ms_apply_rflag": {"ms_path": "{SMOKE_MS}", "workdir": "/nonexistent/workdir"},
@@ -54,13 +61,15 @@
       "ms_bandpass": {"ms_path": "{SMOKE_MS}", "field": "0", "caltable": "/nonexistent/out.b", "workdir": "/nonexistent/workdir"},
       "ms_fluxscale": {"ms_path": "{SMOKE_MS}", "caltable": "/nonexistent/in.g", "fluxtable": "/nonexistent/out.g", "reference": "0", "transfer": ["1"], "workdir": "/nonexistent/workdir"},
       "ms_applycal": {"ms_path": "{SMOKE_MS}", "field": "0", "gaintable": ["/nonexistent/table.g"], "workdir": "/nonexistent/workdir"},
-      "ms_tclean": {"ms_path": "{SMOKE_MS}", "imagename": "/nonexistent/workdir/image", "field": "0", "workdir": "/nonexistent/workdir"}
+      "ms_tclean": {"ms_path": "{SMOKE_MS}", "imagename": "/nonexistent/workdir/image", "field": "0", "workdir": "/nonexistent/workdir"},
+      "ms_make_mask": {"image_path": "/nonexistent/workdir/image.image", "mask_path": "/nonexistent/workdir/image.mask", "workdir": "/nonexistent/workdir"}
     },
     "ms-create": {
       "ms_sdm_summary": {"sdm_path": "/nonexistent/target.asdm"},
       "ms_import_asdm": {"asdm_path": "/nonexistent/target.asdm", "workdir": "/nonexistent/workdir", "ms_name": "probe.ms"},
       "ms_reduction_log": {"action": "list", "workdir": "/nonexistent/workdir"},
-      "ms_report": {"workdir": "/nonexistent/workdir"}
+      "ms_report": {"workdir": "/nonexistent/workdir"},
+      "ms_record_stage_decision": {"seq": 1, "stage": "inspect", "try": 1, "workdir": "/nonexistent/workdir", "decision": "next", "deciding_metric": "probe = ok", "reason": "probe"}
     }
   }
 }
