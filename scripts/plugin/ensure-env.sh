@@ -44,9 +44,9 @@ run_hook() {
         exit 0
     fi
 
-    if ! command -v pixi >/dev/null 2>&1; then
-        emit "radio-analyst: pixi is not on PATH, so the ms-inspect / ms-modify / ms-create MCP servers cannot start. Install it (curl -fsSL https://pixi.sh/install.sh | bash), restart Claude Code, and the environment will build automatically." \
-            "The radio-analyst MCP servers (ms-inspect, ms-modify, ms-create) are unavailable because pixi is not installed. If the user asks for a Measurement Set tool, tell them to install pixi from https://pixi.sh and restart Claude Code."
+    if ! ra_installer >/dev/null; then
+        emit "radio-analyst: neither pixi nor uv is on PATH, so the ms-inspect / ms-modify / ms-create MCP servers cannot start. Install one of them (pixi: https://pixi.sh, uv: https://docs.astral.sh/uv/), restart Claude Code, and the environment will build automatically." \
+            "The radio-analyst MCP servers (ms-inspect, ms-modify, ms-create) are unavailable because neither pixi nor uv is installed. If the user asks for a Measurement Set tool, tell them to install pixi (https://pixi.sh) or uv (https://docs.astral.sh/uv/) and restart Claude Code."
         exit 0
     fi
 
@@ -87,9 +87,8 @@ run_build() {
         echo "environment already up to date"
         exit 0
     fi
-    command -v pixi >/dev/null 2>&1 || { echo "pixi is not on PATH" >&2; exit 1; }
-
-    local hash prefix
+    local installer hash prefix
+    installer="$(ra_installer)" || { echo "neither pixi nor uv is on PATH" >&2; exit 1; }
     hash="$(ra_source_hash)"
 
     # The environment is about to change in place. Until the new stamp is
@@ -106,10 +105,21 @@ run_build() {
     cp -R "$RA_ROOT/src" "$RA_APP/src"
     find "$RA_APP/src" -name __pycache__ -prune -exec rm -rf {} +
 
-    # --frozen: install exactly what pixi.lock pins, never re-solve.
-    pixi install --manifest-path "$RA_APP/pixi.toml" --frozen
-    prefix="$(pixi run --manifest-path "$RA_APP/pixi.toml" --frozen \
-        python -c 'import sys; print(sys.prefix)')"
+    if [[ "$installer" == pixi ]]; then
+        # --frozen: install exactly what pixi.lock pins, never re-solve.
+        pixi install --manifest-path "$RA_APP/pixi.toml" --frozen
+        prefix="$(pixi run --manifest-path "$RA_APP/pixi.toml" --frozen \
+            python -c 'import sys; print(sys.prefix)')"
+    else
+        # No pixi: a Python 3.12 venv (uv fetches 3.12 if needed) with the
+        # versions requirements-uv.txt pins, then this package without deps.
+        # --seed adds pip, which the CASA and bdsf fallbacks below use.
+        echo "pixi not found; building with uv"
+        prefix="$RA_APP/.venv"
+        uv venv --python 3.12 --seed --allow-existing "$prefix"
+        uv pip install --python "$prefix/bin/python" -r "$RA_APP/requirements-uv.txt"
+        uv pip install --python "$prefix/bin/python" --no-deps -e "$RA_APP"
+    fi
 
     # casatools is locked for linux-64 only; elsewhere install it with pip at
     # RA_CASA_VERSION. A reused environment can hold another CASA version, so

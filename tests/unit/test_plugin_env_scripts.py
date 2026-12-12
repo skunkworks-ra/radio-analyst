@@ -93,16 +93,25 @@ def test_launcher_on_unsupported_platform_fails_fast(unsupported_machine):
 
 @pytest.fixture
 def no_pixi(tmp_path: Path) -> dict[str, str]:
-    """Env with every PATH entry holding a pixi executable removed, fresh data dir."""
-    path = [
-        d for d in os.environ["PATH"].split(os.pathsep) if not os.access(Path(d, "pixi"), os.X_OK)
-    ]
+    """Env whose PATH has no pixi or uv, fresh data dir. A PATH folder holding either is
+    replaced by links to its other programs, since bash can live in the same folder."""
+    path = []
+    for i, d in enumerate(os.environ["PATH"].split(os.pathsep)):
+        if not any(os.access(Path(d, tool), os.X_OK) for tool in ("pixi", "uv")):
+            path.append(d)
+            continue
+        farm = tmp_path / f"path-{i}"
+        farm.mkdir()
+        for f in Path(d).iterdir():
+            if f.name not in ("pixi", "uv"):
+                (farm / f.name).symlink_to(f)
+        path.append(str(farm))
     return dict(
         os.environ, PATH=os.pathsep.join(path), CLAUDE_PLUGIN_DATA=str(tmp_path / "plugin-data")
     )
 
 
-def test_hook_without_pixi_asks_for_it_and_builds_nothing(no_pixi):
+def test_hook_without_pixi_or_uv_asks_for_one_and_builds_nothing(no_pixi):
     out = subprocess.run(
         ["bash", str(SCRIPTS / "ensure-env.sh"), "--hook"],
         env=no_pixi,
@@ -111,8 +120,9 @@ def test_hook_without_pixi_asks_for_it_and_builds_nothing(no_pixi):
         check=True,
     ).stdout
     msg = json.loads(out)
-    assert "pixi is not on PATH" in msg["systemMessage"]
-    assert "https://pixi.sh/install.sh" in msg["systemMessage"]
+    assert "neither pixi nor uv is on PATH" in msg["systemMessage"]
+    assert "https://pixi.sh" in msg["systemMessage"]
+    assert "https://docs.astral.sh/uv/" in msg["systemMessage"]
     assert "install pixi" in msg["hookSpecificOutput"]["additionalContext"]
     assert not Path(no_pixi["CLAUDE_PLUGIN_DATA"], "build.flock").exists()
 
@@ -130,8 +140,10 @@ def test_launcher_without_pixi_fails_loudly(no_pixi, plugin):
     )
     assert proc.returncode == 1
     assert proc.stdout == ""  # stdout is the JSON-RPC stream
-    assert "pixi is not on PATH" in proc.stderr
-    assert "https://pixi.sh/install.sh" in proc.stderr
+    if plugin:
+        assert "Neither pixi" in proc.stderr and "uv" in proc.stderr
+    else:  # a clone runs from the repo's own pixi environment
+        assert "pixi is not on PATH" in proc.stderr
     assert not Path(no_pixi["CLAUDE_PLUGIN_DATA"], "build.flock").exists()
 
 
@@ -315,6 +327,70 @@ def test_build_without_server_packages_fails_and_writes_no_stamp(tmp_path, plugi
     assert proc.returncode != 0
     assert "ms_create do not import; build failed" in proc.stderr
     assert not (_data(plugin_env) / "env.stamp").exists()
+
+
+def test_build_without_pixi_uses_uv_and_the_pinned_requirements(tmp_path, no_pixi):
+    data = Path(no_pixi["CLAUDE_PLUGIN_DATA"])
+    data.mkdir()
+    venv = data / "app" / ".venv"
+    calls = tmp_path / "uv.log"
+    # Fake uv: `uv venv ... PREFIX` makes PREFIX with a python that passes every check.
+    fake = _fake_bin(
+        tmp_path,
+        uv=f'''printf '%s\\n' "$*" >>"{calls}"
+if [ "$1" = venv ]; then
+    for a; do last="$a"; done
+    mkdir -p "$last/bin"
+    printf '#!/bin/sh\\nexit 0\\n' >"$last/bin/python"
+    printf '#!/bin/sh\\n' >"$last/bin/ms-inspect"
+    chmod +x "$last/bin/python" "$last/bin/ms-inspect"
+fi''',
+    )
+    env = dict(no_pixi, PATH=f"{fake}{os.pathsep}{no_pixi['PATH']}", HOME=str(tmp_path / "home"))
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "ensure-env.sh"), "--build"], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stderr + (data / "build.log").read_text()
+    log = calls.read_text().splitlines()
+    assert log[0] == f"venv --python 3.12 --seed --allow-existing {venv}"
+    assert f"-r {data / 'app' / 'requirements-uv.txt'}" in log[1]
+    assert log[2].endswith(f"--no-deps -e {data / 'app'}")
+    assert (data / "app" / "requirements-uv.txt").exists()
+    assert (data / "env.prefix").read_text().strip() == str(venv)
+    assert _lib("ra_ready", env).returncode == 0
+
+
+def _locked_version(lock: str, name: str) -> set[str]:
+    """Versions of `name` in pixi.lock's linux-64 entries (conda package or PyPI wheel)."""
+    n = re.escape(name)
+    conda = re.findall(rf"/(?:linux-64|noarch)/{n}-([0-9][^-/\s]*)-", lock)
+    wheel = re.findall(rf"/{n}-([0-9][^-/\s]*)-[^/\s]*(?:manylinux|none-any)[^/\s]*\.whl", lock)
+    return set(conda + wheel)
+
+
+@pytest.mark.parametrize(
+    ("name", "conda_name"),
+    [
+        ("casatools", "casatools"),
+        ("casatasks", "casatasks"),
+        ("bdsf", "bdsf"),
+        ("numpy", "numpy"),
+        ("scipy", "scipy"),
+        ("astropy", "astropy"),
+        ("bokeh", "bokeh"),
+        ("matplotlib", "matplotlib-base"),
+        ("mcp", "mcp"),
+        ("pydantic", "pydantic"),
+    ],
+)
+def test_requirements_uv_pins_match_pixi_lock(name, conda_name):
+    """requirements-uv.txt (the no-pixi build) installs what pixi.lock pins; regenerate with
+    `pixi run lock-uv`."""
+    reqs = (REPO_ROOT / "requirements-uv.txt").read_text()
+    pinned = set(re.findall(rf"^{re.escape(name)}==(\S+)", reqs, re.M))
+    locked = _locked_version((REPO_ROOT / "pixi.lock").read_text(), conda_name)
+    assert len(pinned) == 1, f"requirements-uv.txt pins {name} {pinned}"
+    assert pinned <= locked, f"requirements-uv.txt {name} {pinned}, pixi.lock {locked}"
 
 
 def _fake_casa_site(tmp_path: Path, tools: str, tasks: str) -> Path:

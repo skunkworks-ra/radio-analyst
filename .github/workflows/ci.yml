@@ -92,3 +92,34 @@ jobs:
         run: |
           mkdir -p ~/.casa/data
           pixi run test-unit
+
+  # The plugin's build when pixi is missing: a uv venv from requirements-uv.txt.
+  uv-build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv (no pixi on this runner)
+        run: |
+          pipx install "uv==0.13.5"
+          ! command -v pixi
+
+      - name: Build the plugin environment with uv
+        run: |
+          mkdir -p ~/.casa/data
+          CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/plugin-data" bash scripts/plugin/ensure-env.sh --build \
+            || { cat "$RUNNER_TEMP/plugin-data/build.log"; exit 1; }
+
+      - name: Start each MCP server
+        run: |
+          req='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          for s in serve serve-modify serve-create; do
+            out="$(echo "$req" | CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/plugin-data" bash "scripts/plugin/$s.sh")"
+            grep -q '"result"' <<<"$out"
+            echo "$s ok"
+          done

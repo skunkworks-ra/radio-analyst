@@ -29,7 +29,7 @@ RA_LOG="$RA_DATA/build.log"
 # plus README.md, are copied into app/: pyproject.toml names README.md as the
 # package readme, so the build needs it, but its content never changes the
 # environment and is left out of the hash.
-RA_SOURCE_FILES=(pixi.toml pixi.lock pyproject.toml)
+RA_SOURCE_FILES=(pixi.toml pixi.lock pyproject.toml requirements-uv.txt)
 RA_COPY_FILES=("${RA_SOURCE_FILES[@]}" README.md)
 
 # Platforms pixi.toml builds for, as `uname -s`-`uname -m`. Kept in step with
@@ -81,6 +81,18 @@ ra_bdsf_install() {
 # packages import. Output goes to stderr (stdout is the launchers' JSON-RPC stream).
 ra_server_check() {
     "$@" -I -c "import ms_inspect, ms_modify, ms_create" >&2
+}
+
+# ra_installer: print the tool the build uses, pixi if present, else uv
+# (installs requirements-uv.txt into a Python 3.12 venv). Exit 1 if neither.
+ra_installer() {
+    if command -v pixi >/dev/null 2>&1; then
+        echo pixi
+    elif command -v uv >/dev/null 2>&1; then
+        echo uv
+    else
+        return 1
+    fi
 }
 
 ra_platform() {

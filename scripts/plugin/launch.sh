@@ -74,7 +74,10 @@ if ! ra_platform_supported; then
     exit 1
 fi
 ra_ready && exec_server
-need_pixi
+if ! ra_installer >/dev/null; then
+    echo "[$SERVER] Neither pixi (https://pixi.sh) nor uv (https://docs.astral.sh/uv/) is on PATH, so this server cannot start. Install one, then restart Claude Code." >&2
+    exit 1
+fi
 
 ra_build_running || ra_spawn_build
 waited=0
