@@ -161,7 +161,10 @@ else
     done
     rm -f "$RC_FILE" "$PID_FILE" "${RC_FILE}.tmp"
     : > "$LOG_FILE"
-    setsid bash -c '
+    # macOS has no setsid; nohup still survives the caller's exit.
+    detach=nohup
+    command -v setsid >/dev/null 2>&1 && detach=setsid
+    "$detach" bash -c '
         "$1" "$2" >>"$3" 2>&1
         rc=$?
         printf "%s\n" "$rc" >"${4}.tmp"
