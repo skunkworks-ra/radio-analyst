@@ -77,6 +77,12 @@ ra_bdsf_install() {
     "$@" -m pip install "bdsf==$RA_BDSF_VERSION" --only-binary=:all: --quiet >&2
 }
 
+# ra_server_check PYTHON-COMMAND...: exit 0 only when the three MCP server
+# packages import. Output goes to stderr (stdout is the launchers' JSON-RPC stream).
+ra_server_check() {
+    "$@" -I -c "import ms_inspect, ms_modify, ms_create" >&2
+}
+
 ra_platform() {
     printf '%s-%s' "$(uname -s)" "$(uname -m)"
 }

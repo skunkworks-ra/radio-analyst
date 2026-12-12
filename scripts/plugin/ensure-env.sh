@@ -134,6 +134,10 @@ run_build() {
             echo "WARNING: pip install of bdsf $RA_BDSF_VERSION failed; ms_make_mask is unavailable"
     fi
 
+    # The servers and hooks import these; without them the build failed.
+    ra_server_check "$prefix/bin/python" ||
+        { echo "ERROR: ms_inspect / ms_modify / ms_create do not import; build failed" >&2; exit 1; }
+
     # Write each file whole, and the stamp last: the stamp marks the
     # environment ready.
     printf '%s\n' "$prefix" >"$RA_PREFIX_FILE.tmp"

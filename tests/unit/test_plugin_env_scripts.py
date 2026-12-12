@@ -299,6 +299,24 @@ def test_build_without_casatools_fails_and_writes_no_stamp(tmp_path, plugin_env)
     assert not (_data(plugin_env) / "env.stamp").exists()
 
 
+def test_build_without_server_packages_fails_and_writes_no_stamp(tmp_path, plugin_env):
+    fake = _fake_build_tools(tmp_path, casatools_ok=True)
+    python = tmp_path / "env" / "bin" / "python"
+    python.write_text(
+        f'#!/bin/sh\nprintf \'%s\\n\' "$*" >>"{tmp_path}/env/python.log"\n'
+        'case "$*" in *ms_create*) exit 1 ;; esac\nexit 0\n'
+    )
+    env = dict(
+        plugin_env, PATH=f"{fake}{os.pathsep}{plugin_env['PATH']}", HOME=str(tmp_path / "home")
+    )
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "ensure-env.sh"), "--build"], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode != 0
+    assert "ms_create do not import; build failed" in proc.stderr
+    assert not (_data(plugin_env) / "env.stamp").exists()
+
+
 def _fake_casa_site(tmp_path: Path, tools: str, tasks: str) -> Path:
     """A site directory with importable stub casaconfig/casatools and the given versions."""
     site = tmp_path / f"site-{tools}-{tasks}"
