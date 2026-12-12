@@ -19,7 +19,7 @@ jobs:
           cache: true
 
       - name: Lint and format check
-        run: pixi run check
+        run: pixi run --frozen check
 
   plugin-validate:
     runs-on: ubuntu-latest
@@ -67,7 +67,7 @@ jobs:
       # schemas' casatasks_version (tests/unit/test_casa_schemas.py).
       - name: Install casatools and casatasks (macOS, as the plugin does)
         if: runner.os == 'macOS'
-        run: pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14"
+        run: pixi run --frozen pip install "casatools==6.7.6.14" "casatasks==6.7.6.14"
 
       # pixi.lock has bdsf for linux-64 only; macOS pip-installs the wheel, as
       # the plugin's environment build does. The pin must equal RA_BDSF_VERSION
@@ -75,7 +75,7 @@ jobs:
       - name: Install bdsf (macOS, as the plugin does)
         if: runner.os == 'macOS'
         run: |
-          pixi run pip install "bdsf==1.14.1" --only-binary=:all:
+          pixi run --frozen pip install "bdsf==1.14.1" --only-binary=:all:
 
       - name: Import casatools
         # A failure here is a user-facing break, not a test problem: the
@@ -83,15 +83,15 @@ jobs:
         # pixi run, as below.
         run: |
           mkdir -p ~/.casa/data
-          pixi run python -c "import casatools, casatasks; print('casatools', casatools.version_string())"
-          pixi run python -c "import bdsf; from importlib.metadata import version; print('bdsf', version('bdsf'))"
+          pixi run --frozen python -c "import casatools, casatasks; print('casatools', casatools.version_string())"
+          pixi run --frozen python -c "import bdsf; from importlib.metadata import version; print('bdsf', version('bdsf'))"
 
       - name: Run unit tests
         # mkdir must be in the same run block as pixi run: separate steps put
         # the dir and the test process in different uid namespaces.
         run: |
           mkdir -p ~/.casa/data
-          pixi run test-unit
+          pixi run --frozen test-unit
 
   # The plugin's build when pixi is missing: a uv venv from requirements-uv.txt.
   uv-build:

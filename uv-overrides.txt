@@ -1,0 +1,6 @@
+# Overrides for `pixi run lock-uv` (requirements-uv.txt, the no-pixi build).
+# Linux: the manylinux_2_28 casatools wheel bundles its own OpenSSL. pip/uv would
+# pick the manylinux_2_34 wheel, which needs system OpenSSL >= 3.2 and fails to
+# import on Ubuntu 24.04 (OpenSSL 3.0). Keep the version equal to RA_CASA_VERSION.
+casatools @ https://files.pythonhosted.org/packages/e3/fe/29ffbf125acd6ae63f4465ba59878627fd41221fce2ab369748d5df9a190/casatools-6.7.6.14-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=f6db5ec590fb988799a614a0143391d4987d2c0650235b56fbedbdac33295e18 ; sys_platform == 'linux'
+casatools==6.7.6.14 ; sys_platform == 'darwin'

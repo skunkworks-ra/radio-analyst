@@ -387,10 +387,21 @@ def test_requirements_uv_pins_match_pixi_lock(name, conda_name):
     """requirements-uv.txt (the no-pixi build) installs what pixi.lock pins; regenerate with
     `pixi run lock-uv`."""
     reqs = (REPO_ROOT / "requirements-uv.txt").read_text()
-    pinned = set(re.findall(rf"^{re.escape(name)}==(\S+)", reqs, re.M))
+    n = re.escape(name)
+    pinned = set(re.findall(rf"^{n}==([^\s;]+)", reqs, re.M))
+    pinned |= set(re.findall(rf"^{n} @ \S+/{n}-([0-9][^-/\s]*)-", reqs, re.M))
     locked = _locked_version((REPO_ROOT / "pixi.lock").read_text(), conda_name)
     assert len(pinned) == 1, f"requirements-uv.txt pins {name} {pinned}"
     assert pinned <= locked, f"requirements-uv.txt {name} {pinned}, pixi.lock {locked}"
+
+
+def test_requirements_uv_linux_casatools_is_the_manylinux_2_28_wheel():
+    """The manylinux_2_34 wheel needs system OpenSSL >= 3.2 (fails on Ubuntu 24.04); the
+    2_28 wheel bundles its own. See uv-overrides.txt."""
+    reqs = (REPO_ROOT / "requirements-uv.txt").read_text()
+    linux = [line for line in reqs.splitlines() if line.startswith("casatools") and "linux" in line]
+    assert len(linux) == 1, linux
+    assert "manylinux_2_28_x86_64.whl#sha256=" in linux[0], linux[0]
 
 
 def _fake_casa_site(tmp_path: Path, tools: str, tasks: str) -> Path:

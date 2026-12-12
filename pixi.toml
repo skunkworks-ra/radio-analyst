@@ -90,7 +90,7 @@ gen-harness-files = { cmd = "python -m ms_inspect.util.harness_files" }
 # Regenerate requirements-uv.txt (the plugin's no-pixi install) pinned to this
 # environment's versions. Run after every pixi.lock change; a unit test checks it.
 lock-uv-constraints = { cmd = "pixi list --json > .pixi/pixi-list.json && python -c \"import json, re; m = {'matplotlib-base': 'matplotlib'}; ps = json.load(open('.pixi/pixi-list.json')); open('.pixi/uv-constraints.txt', 'w').write(''.join(m.get(p['name'], p['name']) + '==' + p['version'] + chr(10) for p in ps if p.get('version') and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', p['name']) and p['name'] not in ('ms-inspect', 'python')))\"" }
-lock-uv = { cmd = "pixi exec uv pip compile pyproject.toml --extra casa --universal --python-version 3.12 -c .pixi/uv-constraints.txt --no-header --no-annotate -o requirements-uv.txt", depends-on = ["lock-uv-constraints"] }
+lock-uv = { cmd = "pixi exec uv pip compile pyproject.toml --extra casa --universal --python-version 3.12 -c .pixi/uv-constraints.txt --overrides uv-overrides.txt --no-header --no-annotate -o requirements-uv.txt", depends-on = ["lock-uv-constraints"] }
 
 # Integration tests — requires a real MS.
 # Usage: RADIO_MCP_TEST_MS=/path/to/your.ms pixi run test-int
