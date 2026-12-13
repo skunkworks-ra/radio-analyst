@@ -21,7 +21,7 @@ Find your current state in the left column. Run the right-column tool
 | Phase 1 + 2 inspection done, go decision | Run `/precal` or read `10-precal-workflow.md` |
 | Pre-cal complete (`ms_workflow_status.next_recommended_step == 'delay_bandpass_gain'`, `missing_precal_steps == []`) | Run `/calibrate` or read `07-calibration-execution.md` |
 | Calibration solve done (`next_recommended_step == 'postcal_target_rfi'`, or `'polcal'` for IQUV) | For pol: `/polcal` or read `09-polcal-execution.md`. Then **MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`** (read `13-postcal-rfi-flagging.md` if elevated: run `ms_apply_rflag` / `/postcal` and re-measure until clean) until `next_recommended_step == 'first_image'` |
-| Target spectrum verified clean (`next_recommended_step == 'first_image'`) | **MUST Read `11-imaging.md` before calling `ms_tclean`**, then run `/image` (`stokes='I'`, followed by `stokes='IQUV'` if polcal ran) |
+| Target spectrum measured on every target field (`next_recommended_step == 'first_image'`; this does not mean clean: read the `ms_spw_amp_severity` values against the thresholds in step 4 above) | **MUST Read `11-imaging.md` before calling `ms_tclean`**, then run `/image` (`stokes='I'`, followed by `stokes='IQUV'` if polcal ran) |
 | First-pass image done | Read `12-selfcal.md` — one-pass phase selfcal with before/after assessment |
 | Final applycal done, RFI on target/phase cal | Read `13-postcal-rfi-flagging.md` — residual clip on the primaries, per-channel triage on the target |
 

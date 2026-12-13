@@ -15,6 +15,7 @@ tools:
   ms-inspect_ms_spectral_window_list: true
   ms-inspect_ms_refant: true
   ms-inspect_ms_verify_priorcals: true
+  ms-inspect_ms_verify_model: true
   ms-inspect_ms_residual_stats: true
   ms-modify_ms_gaincal: true
   ms-inspect_ms_calsol_stats: true
@@ -34,6 +35,7 @@ permission:
   ms-inspect_ms_spectral_window_list: allow
   ms-inspect_ms_refant: allow
   ms-inspect_ms_verify_priorcals: allow
+  ms-inspect_ms_verify_model: allow
   ms-inspect_ms_residual_stats: allow
   ms-modify_ms_gaincal: allow
   ms-inspect_ms_calsol_stats: allow

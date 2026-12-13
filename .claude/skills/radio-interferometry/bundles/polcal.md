@@ -410,15 +410,9 @@ carries the phase calibrator's pre-fluxscale amplitudes, so applying it leaves
 the target off the flux scale. The solves in Steps 2-4 may use `gain.G` as a
 prior; the final apply may not.
 
-**Which MS receives calibrator `applycal` (5a):**
-- When `do_split=False` (`{VIS} == {FULL_MS}`), apply every calibrator (5a) and
-  target (5b) directly in place to `{FULL_MS}`.
-- Even if a helper `calibrators.ms` (`{VIS} != {FULL_MS}`) was split for
-  solving, also apply calibrator solutions (5a) to `{FULL_MS}` whenever
-  downstream inspection or deliverables expect calibrated `CORRECTED_DATA`
-  across all fields in `{FULL_MS}` (applying calibrators only to
-  `calibrators.ms` leaves calibrator `CORRECTED_DATA` uncalibrated in
-  `{FULL_MS}`).
+**Which MS receives calibrator `applycal` (5a):** always `{FULL_MS}`, the
+same MS as the target call (5b), as in 07 Step 7. A split `calibrators.ms` is
+for solving only.
 
 ```
 POLTABLES = [kcross.K, dterms.D, polangle.X]
@@ -429,7 +423,7 @@ POLINTERP = ['nearest', 'nearest', 'nearest']   # one solution each (solint='inf
 # one call per calibrator field, ALWAYS using its OWN gainfield=<calibrator field>
 # (NEVER transfer a phase cal's gain onto a distinct polarization-angle or leakage calibrator, and never leave gainfield='' on gain.fluxscaled!)
 ms_applycal(
-    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
+    ms_path    = {FULL_MS},   # always the full MS; equals {VIS} only when do_split=False
     field      = <calibrator field>,
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled] + POLTABLES,
     gainfield  = [''] * len(PRIORCALS) + ['', '', <calibrator field>] + POLFIELD,

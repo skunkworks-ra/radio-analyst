@@ -123,6 +123,51 @@ def _archive_cal_ms(cal_ms_path, src_ms_path, workdir_path):
     os.rename(cal_ms_path, f"{cal_ms_path}.attempt{n}")
 '''
 
+_SPW_KEEP_SNIPPET = '''\
+def _flag_unselected_spws(cal_ms_path, keep_ids):
+    """Flag every SpW of cal_ms_path not in keep_ids. SpW IDs stay as in the full MS."""
+    from casatasks import flagdata
+    from casatools import msmetadata
+
+    _md = msmetadata()
+    _md.open(cal_ms_path)
+    try:
+        _nspw = int(_md.nspw())
+    finally:
+        _md.close()
+    _bad = [i for i in keep_ids if i >= _nspw]
+    if _bad:
+        raise RuntimeError(f"spw selection names SpW {_bad}, but the MS has {_nspw} SpWs.")
+    _drop = [str(i) for i in range(_nspw) if i not in set(keep_ids)]
+    if _drop:
+        flagdata(vis=cal_ms_path, mode="manual", spw=",".join(_drop), flagbackup=False)
+    return _drop
+'''
+
+
+def _whole_spw_ids(spw: str) -> list[int]:
+    """SpW IDs of a whole-SpW selection ('2~9', '0,3,5~7'). ValueError otherwise.
+
+    A split with an spw selection renumbers SpWs from 0 while every caltable is
+    applied to the full MS by its original SpW ID, so the split keeps every SpW
+    and the unselected ones are flagged instead. Channel ranges cannot be kept
+    that way, so they are refused.
+    """
+    ids: set[int] = set()
+    for raw in spw.split(","):
+        tok = raw.strip()
+        if tok.isdigit():
+            ids.add(int(tok))
+        elif "~" in tok and all(x.strip().isdigit() for x in tok.split("~", 1)):
+            lo, hi = (int(x) for x in tok.split("~", 1))
+            if hi < lo:
+                raise ValueError(f"spw range {tok!r} runs backwards")
+            ids.update(range(lo, hi + 1))
+        else:
+            raise ValueError(f"spw token {tok!r} is not a SpW ID or ID range")
+    return sorted(ids)
+
+
 _pf_ns: dict = {}
 exec(_PREFLAG_HELPERS_SNIPPET, _pf_ns)  # noqa: S102 - our own source, defined above
 _has_flag_version = _pf_ns["_has_flag_version"]
@@ -135,14 +180,20 @@ def _build_script(
     cal_ms: str,
     cal_fields: str,
     workdir: str = "",
-    spw: str = "",
+    spw_keep: list[int] | None = None,
     do_split: bool = True,
 ) -> str:
     """Return a self-contained preflag (+ optional split) Python script."""
     from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
 
     if do_split:
-        spw_line = f"    spw={spw!r},\n" if spw else ""
+        spw_block = (
+            "# The split keeps every SpW so SpW IDs match the full MS; the SpWs outside\n"
+            "# the selection are flagged here instead.\n"
+            f"_flag_unselected_spws(cal_ms, {spw_keep!r})\n"
+            if spw_keep
+            else ""
+        )
         return f"""\
 #!/usr/bin/env python
 \"\"\"
@@ -153,6 +204,7 @@ from casatasks import flagdata, flagmanager, split
 
 {record}
 {_PREFLAG_HELPERS_SNIPPET}
+{_SPW_KEEP_SNIPPET}
 ms_path = {ms_str!r}
 cmds_file = {cmds_path!r}
 cal_ms = {cal_ms!r}
@@ -180,10 +232,10 @@ split(
     vis=ms_path,
     outputvis=cal_ms,
     field=cal_fields,
-{spw_line}    datacolumn="data",
+    datacolumn="data",
     keepflags=False,
 )
-# Record both products only after split succeeds so a failed split leaves no
+{spw_block}# Record both products only after split succeeds so a failed split leaves no
 # half-completed preflag stage in stage_log.jsonl.
 _summary = flagdata(vis=ms_path, mode="summary")
 _flagged = (
@@ -256,7 +308,9 @@ def run(
         do_tfcrop:         Apply conservative tfcrop pass (default True).
         quack_interval_s:  Seconds flagged at the start of each scan (default
                            5.0; 0 disables).
-        spw:               Optional CASA SPW selection for splitting calibrators.ms.
+        spw:               Optional whole-SpW selection ('2~9', '0,3'). The split
+                           keeps every SpW so IDs match the full MS; SpWs outside
+                           the selection are flagged in calibrators.ms.
         do_split:          If True (default), split cal_fields to calibrators.ms.
                            If False, flag ms_path in place without splitting.
         execute:           If False (default), write scripts and return.
@@ -288,6 +342,18 @@ def run(
         warnings.append(
             "spw selection is only used for calibrator split and is ignored when do_split=False."
         )
+    spw_keep: list[int] | None = None
+    if do_split and spw:
+        try:
+            spw_keep = _whole_spw_ids(spw)
+        except ValueError as exc:
+            from ms_inspect.exceptions import ComputationError
+
+            raise ComputationError(
+                f"{exc}. ms_apply_preflag takes whole SpW IDs only: the split keeps every"
+                " SpW (so caltable SpW IDs match the full MS) and flags the rest.",
+                ms_path=ms_path,
+            ) from None
 
     workdir_path = Path(workdir)
     if not workdir_path.exists():
@@ -325,7 +391,7 @@ def run(
         cal_ms,
         cal_fields,
         workdir=str(workdir_path),
-        spw=spw,
+        spw_keep=spw_keep,
         do_split=do_split,
     )
     active_debug_tasks = DEBUG_TASKS if do_split else ("flagdata",)
@@ -433,9 +499,21 @@ def run(
                 "datacolumn": "data",
                 "keepflags": False,
             }
-            if spw:
-                split_kwargs["spw"] = spw
             split(**split_kwargs)
+            if spw_keep:
+                from ms_inspect.util.casa_context import open_msmd
+
+                with open_msmd(cal_ms) as msmd:
+                    nspw = int(msmd.nspw())
+                bad = [i for i in spw_keep if i >= nspw]
+                if bad:
+                    raise RuntimeError(
+                        f"spw selection names SpW {bad}, but the MS has {nspw} SpWs."
+                    )
+                drop = [str(i) for i in range(nspw) if i not in set(spw_keep)]
+                if drop:
+                    casa_calls.append(f"casatasks.flagdata(cal_ms, spw='{','.join(drop)}')")
+                    flagdata(vis=cal_ms, mode="manual", spw=",".join(drop), flagbackup=False)
         except Exception as exc:
             from ms_inspect.exceptions import ComputationError
 

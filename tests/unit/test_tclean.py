@@ -660,7 +660,8 @@ class TestMtmfsNtermsAndPathguard:
         )
 
         # After applycal on target MS without subsequent spectrum check: warning fires.
-        record_stage(str(workdir), "applycal", real_ms_calibrated, {"field": "0"})
+        # Field 1 (J1331+3030) carries the fixture's TARGET intent.
+        record_stage(str(workdir), "applycal", real_ms_calibrated, {"field": "1"})
         res_unverified = run(
             real_ms_calibrated,
             str(workdir / "unverified_img"),
@@ -672,12 +673,12 @@ class TestMtmfsNtermsAndPathguard:
             "Pre-imaging target spectrum check missing" in w for w in res_unverified["warnings"]
         )
 
-        # Once ms_spw_amp_severity (CORRECTED_DATA) runs on target MS: warning clears.
+        # Once ms_spw_amp_severity (CORRECTED_DATA) runs on the target field: warning clears.
         record_stage(
             str(workdir),
             "spw_amp_severity",
             real_ms_calibrated,
-            {"datacolumn": "CORRECTED_DATA", "field": "0"},
+            {"datacolumn": "CORRECTED_DATA", "field": "J1331+3030"},
         )
         res_verified = run(
             real_ms_calibrated,

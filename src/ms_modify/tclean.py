@@ -725,16 +725,26 @@ def _collect_param_warnings(
     # Preflight warning: stage_log.jsonl target spectrum check + SPW provenance check.
     expected_col = "CORRECTED_DATA" if datacolumn == "corrected" else "DATA"
     try:
-        from ms_inspect.tools.workflow_status import _target_applied, _target_postcal_checked
+        from ms_inspect.tools.workflow_status import (
+            _probe_target_fields,
+            _target_postcal_checked,
+        )
         from ms_inspect.util.stage_log import read_stage_log
 
         entries = read_stage_log(workdir_path)
         ms_resolved = Path(ms_str).expanduser().resolve()
-        if (
-            datacolumn == "corrected"
-            and _target_applied(entries, ms_resolved)
-            and not _target_postcal_checked(entries, ms_resolved)
-        ):
+        names, target_ids, probe_err, _note = _probe_target_fields(ms_str)
+        if probe_err is not None:
+            warnings.append(
+                "Pre-imaging target spectrum check not evaluated: target fields"
+                f" could not be read ({probe_err})."
+            )
+            any_apply, checked = False, True
+        else:
+            checked, _unkeyed, any_apply = _target_postcal_checked(
+                entries, ms_resolved, names or [], target_ids or set()
+            )
+        if datacolumn == "corrected" and any_apply and not checked:
             warnings.append(
                 "Pre-imaging target spectrum check missing: stage_log.jsonl records applycal "
                 f"on {ms_str} with no subsequent ms_spw_amp_severity, ms_postcal_flag, or "

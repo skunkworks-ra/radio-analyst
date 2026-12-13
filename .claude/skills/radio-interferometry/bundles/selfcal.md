@@ -109,7 +109,7 @@ Before starting, confirm all of the following:
 | Requirement | How to verify |
 |---|---|
 | `CORRECTED_DATA` populated | `ms_workflow_status` returns `selfcal_or_done` |
-| `MODEL_DATA` populated | `ms_tclean` was run with `savemodel='modelcolumn'` |
+| `MODEL_DATA` populated | `ms_verify_model(ms_path, field=<target field names>)` lists every target field, none is `UNAVAILABLE`, and no `note` says `pinned at MODEL=1 Jy default` (a faint model reading `outside plausible band` is fine) |
 | First-pass image exists on disk | `{WORKDIR}/{imagename}.image.pbcor` present |
 | First-pass `ms_image_stats` result available | Has `rms_jy`, `dynamic_range`, `peak_jy` values |
 

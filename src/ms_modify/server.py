@@ -451,7 +451,11 @@ class ApplyPreflagInput(BaseModel):
     )
     spw: str = Field(
         default="",
-        description="Optional CASA SPW selection for splitting calibrators.ms (empty = all SPWs).",
+        description=(
+            "Optional whole-SpW selection for calibrators.ms ('2~9', '0,3'; no channel ranges;"
+            " empty = all SpWs). The split keeps every SpW so caltable SpW IDs match the full"
+            " MS; SpWs outside the selection are flagged in calibrators.ms."
+        ),
     )
     do_split: bool = Field(
         default=True,

@@ -237,7 +237,7 @@ coherence rows `not_checked` with the string as the reason.
 | Antennas lost (07:655) | `ms_calsol_stats` `n_antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, `gain.G` | <= 3 each | stop (07:663) |
 | fluxscale done, `gain.fluxscaled` written (07:658) | `ms_workflow_status({ms}, workdir)` `final_solves_completed` | contains `"fluxscale"` | retry |
 | CORRECTED on the target (commands/image.md step 1) | same, `corrected_populated_target` (and `products_recorded.applycal` includes `{ms}`) | true | retry |
-| Phase cal coherence (11:67) | `ms_corrected_stats({cal}, field=<phase cals>, chan_start, chan_end)` `phase_rms_deg` | < 30 | retry, re-solve |
+| Phase cal coherence (11:67) | `ms_corrected_stats({ms}, field=<phase cals>, chan_start, chan_end)` `phase_rms_deg` (calibrator applycal writes the full MS, 07 Step 7) | < 30 | retry, re-solve |
 | Phase cal gains (11:68) | same, `amp_robust_std` vs `amp_median` | < ~20% | retry |
 | Target not decorrelated (11:69) | `ms_corrected_stats({ms}, field=<targets>, chan_start, chan_end)` `amp_median`, `amp_robust_std` | `amp_median` > 0, std not >> median | retry |
 

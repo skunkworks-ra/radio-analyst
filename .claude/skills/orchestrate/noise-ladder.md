@@ -91,6 +91,12 @@ remaining gap is the imaging. Work down this order, one step per attempt:
    from `ms_image_stats` (< 30: selfcal unlikely to help, stop and ask; 30 and
    up: proceed), and `ms_residual_stats` on each target pointing (any SpW with
    `p95_amp / median_amp` > 10: RFI-dominated, stop and ask). If the PNG shows a
-   clean, bowl-free model and both pass, run stage 5 (selfcal) with `imagename=`
-   the prefix of the last target-field image (it wrote MODEL_DATA, which selfcal
-   solves against; never the calibrator noise image).
+   clean, bowl-free model and both pass, call `ms_verify_model({ms},
+   field=<target field names>)`. The image stage writes MODEL_DATA only on a
+   Phase C pass with `savemodel='modelcolumn'` (commands/image.md step 5), so a
+   Phase A or B image leaves the 1 Jy default or no model. Stop and ask if
+   `per_field` misses a target field, any target field is `UNAVAILABLE`, or a
+   `note` says `pinned at MODEL=1 Jy default` (`outside plausible band` alone is
+   expected for a faint target). Otherwise run stage 5
+   (selfcal) with `imagename=` the prefix of the target image whose pass wrote
+   the model (never the calibrator noise image).
