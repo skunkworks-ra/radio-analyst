@@ -444,7 +444,7 @@ ms_calsol_stats(caltable_path = {WORKDIR}/bandpass.B)
 
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
-| `overall_flagged_frac` | scalar | < 0.10 | 0.10-0.20 -> note; > 0.20 -> loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries) |
+| `overall_flagged_frac` | scalar | < 0.10 | 0.10-0.20 -> note; > 0.20 -> loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries; in an orchestrated reduction no stage runs these, so stop and ask) |
 | `n_antennas_lost` | scalar | <= 1 | 2-3 -> check refant and bp_field; > 3 -> hard stop |
 | `phase_rms_deg[ant]` | all antennas | < 10 deg | 10-30 deg -> warn; > 30 deg -> delay solve likely failed; re-run Step 2. On a single-solution bandpass `phase_rms_axis` is `channel`: scatter across the band about the mean, so a leftover delay slope shows here |
 | `amp_mean[ant]`, `amp_std[ant]` | all antennas | consistent across array, low scatter | Large mid-band excursions show in `outliers.amp_outliers` (call `ms_calsol_stats_detail` on named antennas); edge roll-off is normal |
@@ -601,7 +601,7 @@ place will bias the fluxscale transfer.
 
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
-| `overall_flagged_frac` | scalar | < 0.08 | 0.08-0.15 → note; > 0.15 → loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries) |
+| `overall_flagged_frac` | scalar | < 0.08 | 0.08-0.15 → note; > 0.15 → loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries; in an orchestrated reduction no stage runs these, so stop and ask) |
 | `n_antennas_lost` | scalar | ≤ 1 | > 3 → check data quality and refant |
 | `amp_std[ant]` / `outliers.amp_reference` | all cals | < 5% of `amp_mean` | > 15% -> suspect antenna or RFI (call `ms_calsol_stats_detail` on outlying antennas) |
 | `phase_rms_deg[ant]` | all cals | < 20 deg | > 45 deg -> ionospheric or bad data |
@@ -703,7 +703,7 @@ Advance to applycal only when all of the following hold:
 | fluxscale derived flux density | 1-Jy-default transfer calibrators (phase cals): not an order of magnitude off `flux_estimate` (> 20% off: check priorcals and flux cal model, then proceed); pre-modeled calibrators with a physical `setjy`/`setjy_polcal` model in `MODEL_DATA`: dimensionless $S_{\text{obs}}/S_{\text{model}} \approx 1.0$ is expected (NOT a `~10x low` failure) |
 | `gain.fluxscaled` exists on disk | confirmed |
 
-If BP or gain flagged fraction exceeds threshold: loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries).
+If BP or gain flagged fraction exceeds threshold: loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries; in an orchestrated reduction no stage runs these, so stop and ask).
 More RFI excision in the DATA column is needed before the solutions will be usable.
 
 If `n_antennas_lost > 3`: stop and report, naming the lost antennas and the

@@ -205,6 +205,15 @@ def _target_applied(
     return any_apply, bool(target_ids) and target_ids <= covered, unreadable
 
 
+def _initial_rflag_mode(entries: list[dict]) -> str | None:
+    """``mode`` of the latest completed initial_rflag line: 'skipped_no_model', else 'flagged'."""
+    mode: str | None = None
+    for e in entries:
+        if e.get("exists") is True and e.get("stage") == _INITIAL_RFLAG:
+            mode = str(_measurement(e).get("mode") or "flagged")
+    return mode
+
+
 def _preflag_was_inplace(entries: list[dict]) -> bool:
     """True when the latest completed preflag entry recorded ``do_split=False``."""
     inplace = False
@@ -543,6 +552,7 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
             else field(corrected_calibrators)
         ),
         "missing_precal_steps": missing_precal_steps,
+        "initial_rflag_mode": _initial_rflag_mode(entries),
         "final_solves_completed": final_solves_done,
         "target_fields": (
             field(None, "UNAVAILABLE", note=f"msmd read failed: {target_fields_error}")

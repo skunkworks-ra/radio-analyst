@@ -326,11 +326,16 @@ CORRECTED column is genuinely calibrated at the point you call it.
 (`field={BP_FIELD}`).** `ms_initial_bandpass(bp_field=bp_field,
 applycal_field=bp_field)` solves `init_gain.g` and `BP0.b` once on `{BP_FIELD}`
 and populates calibrated `CORRECTED_DATA` on `{BP_FIELD}` alone. Run
-`ms_verify_model(calibrators.ms, field=bp_field)` first (a residual against the
-1 Jy default model is the sky, not RFI; skip residual flagging if `bp_field` has
-no physical `setjy` / `setjy_polcal` model), then run
-`ms_apply_initial_rflag(calibrators.ms, workdir, field=bp_field, execute=False)`
--> run.
+`ms_verify_model(calibrators.ms, field=bp_field)` first. A residual against the
+1 Jy default model is the sky, not RFI. If the `note` says `pinned at MODEL=1 Jy
+default` and `bp_field` is in `ms_setjy` `skipped_fields` (a bandpass calibrator
+that is not a flux standard, such as a quasar), call
+`ms_apply_initial_rflag(calibrators.ms, workdir, field=bp_field,
+skip_no_model=True)`: it flags nothing and records `initial_rflag` with
+`mode: skipped_no_model`, so the precal gate can pass. The bandpass shape does not
+depend on the model's amplitude, and preflag already ran tfcrop on the data.
+Otherwise run `ms_apply_initial_rflag(calibrators.ms, workdir, field=bp_field,
+execute=False)` -> run.
 
 **WARNING -- distinct polarization-angle calibrator (`pol_scope: on` and
 `angle_cal != bp_field`):**
@@ -357,7 +362,8 @@ flags almost the entire field, recoverable only by re-splitting the calibrators.
 Residual flagging never runs on the phase calibrator or the target: neither has
 a true model. Later residual flagging on the primaries (flux and polarization
 calibrators) is 13-postcal-rfi-flagging.md Step 1, with the threshold set at
-N × the thermal floor from clean SpWs.
+N × the thermal floor from clean SpWs. No orchestrated stage runs it: in an
+orchestrated reduction, a calibration that needs it stops and asks.
 
 `ms_apply_initial_rflag` runs rflag + tfcrop on the residual column in a single
 flagdata list-mode pass. `flagbackup=True` saves a versioned backup automatically.
@@ -378,7 +384,8 @@ After Step 8, make a go/no-go decision:
 | `gain_curves.gc` missing | Hard stop -- do not proceed |
 | `opacities.opac` missing at K-band and above | Hard stop -- do not proceed |
 | Initial bandpass caltables missing | Hard stop -- diagnose before proceeding |
-| Bandpass calibrator model is the 1 Jy default | Hard stop -- re-run setjy before proceeding |
+| Bandpass calibrator model is the 1 Jy default and `bp_field` is a flux standard (not in `ms_setjy` `skipped_fields`) | Hard stop -- re-run setjy before proceeding |
+| Bandpass calibrator model is the 1 Jy default and `bp_field` is not a flux standard | Proceed (Step 8 recorded `skipped_no_model`) |
 | None of the above | Proceed to calibration solve |
 
 Pass `workdir` forward to the calibration solve. Calibrate re-derives refant,

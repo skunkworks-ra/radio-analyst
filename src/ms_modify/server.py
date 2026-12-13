@@ -712,6 +712,13 @@ class ApplyInitialRflagInput(BaseModel):
             "If True, run the rflag + tfcrop passes in-process."
         ),
     )
+    skip_no_model: bool = Field(
+        default=False,
+        description=(
+            "If True, flag nothing and record initial_rflag as skipped_no_model: for a"
+            " bandpass calibrator with only the 1 Jy default model (residual = sky, not RFI)."
+        ),
+    )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
 
@@ -1085,6 +1092,7 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
         params.timecutoff:   tfcrop time deviation threshold (default 4.0).
         params.freqcutoff:   tfcrop frequency deviation threshold (default 4.0).
         params.execute:      Generate scripts only (False) or run in-process (True).
+        params.skip_no_model: Flag nothing; record initial_rflag as skipped_no_model.
 
     Returns:
         JSON with script_path, thresholds, and (if execute=True) flags_applied.
@@ -1099,6 +1107,7 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
         params.timecutoff,
         params.freqcutoff,
         params.execute,
+        params.skip_no_model,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1946,12 +1955,13 @@ async def ms_tclean(params: TcleanInput) -> ToolResult:
 
     Validates that CORRECTED_DATA exists in the MS. Before imaging targets,
     verify target spectrum cleanliness with ms_spw_amp_severity
-    (chan_diff_std_over_mad, spw_rms_ratio) and flag target RFI first if
-    elevated. Use skill 11-imaging.md to derive parameters (use nsigma=5.0 on
+    (chan_diff_std_over_mad; spw_rms_ratio is a secondary diagnostic) and flag
+    target RFI first if elevated. Use skill 11-imaging.md to derive parameters (use nsigma=5.0 on
     initial unmasked usemask='pb' mtmfs mosaics, then switch to usemask='user'
     with ms_make_mask inside pb_level=0.1; verify .model positivity and handle
     offending outer-PB sources via phasecal inclusion, outlierfile, or standard-
-    gridder baby peeling). Never accept a non-converged run (stopcode=1, 5, or 6).
+    gridder baby peeling). Never accept a non-converged run (stopcode=1, 5, or 6); stopcode=7 (zero mask)
+    is not retried: stop and report.
 
     pbcor=True is always set internally. The generated script cleans up
     any existing image products for this imagename before running, making

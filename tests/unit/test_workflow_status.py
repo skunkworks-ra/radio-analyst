@@ -909,3 +909,18 @@ def test_real_probe_reads_target_intent_from_a_casa_ms(real_ms_calibrated):
     names, ids, err, note = _REAL_PROBE(real_ms_calibrated)
     assert err is None and note is None
     assert [names[i] for i in sorted(ids)] == ["J1331+3030"]
+
+
+def test_initial_rflag_mode_reports_the_recorded_skip(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    assert _run(ms, workdir)["data"]["initial_rflag_mode"] == "flagged"
+    _log(
+        workdir,
+        "initial_rflag",
+        product=str(workdir / "calibrators.ms"),
+        measurement={"mode": "skipped_no_model", "field": "J1331+3030"},
+    )
+    data = _run(ms, workdir)["data"]
+    assert data["initial_rflag_mode"] == "skipped_no_model"
+    assert "initial_rflag" not in data["missing_precal_steps"]

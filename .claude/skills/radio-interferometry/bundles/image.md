@@ -341,7 +341,9 @@ image** -- NEVER deliver it as the final science image when extended structure,
 uncleaned source flux, or elevated residual-to-off-source RMS remains (applies
 equally to Stokes `I` and full-Stokes `IQUV`). Before declaring target imaging
 complete, ALL THREE criteria below must be met:
-- **(a) Hard convergence:** `converged == True` (`stopcode in (2, 8)`) on the
+- **(a) Hard convergence:** `stopcode=7` (zero mask, nothing to deconvolve) is
+  its own outcome: do not retry, stop and report it. Otherwise
+  `converged == True` (`stopcode in (2, 8)`) on the
   final delivered image.
 - **(b) Masked deep clean required when quick-look is not noise-limited:** Run
   Phase B (`ms_make_mask` + `usemask='user'` with `deconvolver='multiscale'` /
@@ -789,7 +791,8 @@ for `mtmfs`) exists on disk before calling `ms_image_stats` or reporting.
      `usemask='user'`, keeping Phase A shallow at `nsigma=5.0` on wideband
      `mtmfs` mosaics).
   4. **Failed-convergence recovery retry cap:** Cap *failed-convergence recovery
-     retries* (`stopcode not in (2, 8)`) at **`<= 2`** per `image-stage`
+     retries* (`stopcode not in (2, 7, 8)`; `stopcode=7` is never retried:
+     stop and report) at **`<= 2`** per `image-stage`
      invocation (separate from normal Phase A -> Phase B up to 4 mask-grow
      rounds -> Phase C progression), and **`<= 3`** orchestrator `image` stage
      retries. If still failing after 2 recovery attempts, STOP and report the
@@ -841,7 +844,7 @@ Quality gates (every delivered target image MUST report and verify all convergen
 
 | Metric | Expected | Action if not met |
 |---|---|---|
-| `tclean` convergence (`stage_log.jsonl`) | `converged == True` (`stopcode` is `2` or `8`) | **HARD FAIL** on `stopcode=1`, `5`, or `6`: NEVER deliver (`tclean.py` auto-quarantines `stopcode in (5, 6)` to `{WORKDIR}/rejected/`). Fix root cause (`phasecenter = bbox_center_j2000`, `fov >= extent + 4.0 * pb_fwhm(min_freq)`, `pixels_per_beam_minor >= 2.5`, clean `spw={SURVIVING_SPWS}` spectrum, shallow Phase A `nsigma=5.0` + tight PyBDSF `usemask='user'` mask inside `PB >= 0.1`, or higher `niter`) -- NEVER coarsen `cell`, shrink `imsize`, or raise `threshold` above `~3--5x` rms to mask divergence |
+| `tclean` convergence (`stage_log.jsonl`) | `converged == True` (`stopcode` is `2` or `8`) | **`stopcode=7`** (zero mask, nothing to deconvolve): not retried; stop and report. **HARD FAIL** on `stopcode=1`, `5`, or `6`: NEVER deliver (`tclean.py` auto-quarantines `stopcode in (5, 6)` to `{WORKDIR}/rejected/`). Fix root cause (`phasecenter = bbox_center_j2000`, `fov >= extent + 4.0 * pb_fwhm(min_freq)`, `pixels_per_beam_minor >= 2.5`, clean `spw={SURVIVING_SPWS}` spectrum, shallow Phase A `nsigma=5.0` + tight PyBDSF `usemask='user'` mask inside `PB >= 0.1`, or higher `niter`) -- NEVER coarsen `cell`, shrink `imsize`, or raise `threshold` above `~3--5x` rms to mask divergence |
 | `edge_pb_max` + geometric FOV padding (`ms_image_stats` + Step 4) | `edge_pb_max < 0.02` **AND** `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)` (single-pointing: `>= 4.0 * pb_fwhm(nu_low, D_min)`, tapered `1.15 * lambda / D_min`) | Both checks are required together: a border sitting in the 1st PB null reads `edge_pb_max == 0.0` while STILL wrapping the 1st positive sidelobe toroidally across the FFT boundary! First ensure `phasecenter = mosaic_groups[].bbox_center_j2000` and `imsize` covers `extent + 4.0 * pb_fwhm`; if `edge_pb_max >= 0.02` persists on retry, **grow `imsize` beyond the formula** (e.g. `+1.0 * pb_fwhm` per side, rounded up to the next even `2^a * 3^b * 5^c` within available RAM) rather than re-evaluating the identical formula |
 | `pixels_per_beam_minor` (`ms_image_stats`) | `>= 2.5` (prefer `>= 3.0`, derived with divisor `4` in Step 3) | `< 2.5` is sub-Nyquist (causes clean oscillation / peak bias): re-image with finer `cell` (`<= beam_minor_arcsec / 3.0`, never coarsen `cell` on retry) |
 | `.model` positivity (Stokes I: `model_neg_to_pos_flux_ratio`, `model_neg_pixel_fraction`, `model_neg_to_pos_peak_ratio`, `model_outer_pb_flux_frac`) | Predominantly positive (`model_neg_to_pos_flux_ratio < 0.25`, `model_neg_to_pos_peak_ratio < 0.25`, `model_outer_pb_flux_frac` small) | Surging negative model flux/components: stop deepening, tighten mask or drop overly large `scales`, or keep the cleaner earlier round (never subtract or deliver a negative-dominated Stokes I model) |

@@ -5,7 +5,7 @@
 1. **Inspect** -> Read `01-workflow.md` + `01b-workflow-phase2.md`
 2. **Precal** -> Read `10-precal-workflow.md` (`missing_precal_steps == []`)
 3. **Calibrate** (+ Polcal if IQUV) -> Read `07-calibration-execution.md` (+ `09-polcal-execution.md`)
-4. **Postcal target spectrum gate (`next_recommended_step == 'postcal_target_rfi'`)** -> Read `13-postcal-rfi-flagging.md` and run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`; flag with `rflag` only (never clip targets) and re-measure until clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`, `spw_rms_ratio < 1.5`)
+4. **Postcal target spectrum gate (`next_recommended_step == 'postcal_target_rfi'`)** -> Read `13-postcal-rfi-flagging.md` and run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`; flag with `rflag` only (never clip targets) and re-measure until clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; `spw_rms_ratio` / `spw_noise_density_ratio` are a secondary smoothness diagnostic, not a trigger: a smooth `T_sys(nu)` gradient raises them without RFI)
 5. **Image (`next_recommended_step == 'first_image'`)** -> **MUST Read `11-imaging.md` before calling `ms_tclean`** (never ship an unmasked quick-look or a non-converged/rejected image)
 
 Find your current state in the left column. Run the right-column tool
