@@ -74,7 +74,7 @@ bash <plugin_or_repo>/scripts/plugin/run-step.sh <python> <script> --wait 240
 `<script>` is the absolute `script_path` the tool returned; `<python>` is the
 interpreter above. On first call for a script (when neither `<script>.rc` nor a
 live `<script>.pid` exists), `run-step.sh` launches `<python> <script>` detached
-under `setsid` writing `<script>.log` and `<script>.pid`, then waits up to 240 s
+in its own session (`setsid`, or `os.setsid()` where there is no `setsid` binary) writing `<script>.log` and `<script>.pid`, then waits up to 240 s
 (returning before the 5-minute prompt-cache TTL expires):
 
 - `status=done rc=0`: step succeeded; verify the expected output products exist
@@ -785,7 +785,7 @@ for `mtmfs`) exists on disk before calling `ms_image_stats` or reporting.
      `edge_pb_max >= 0.02`, missing/off-center `phasecenter`, or undersized
      `imsize < extent + 4.0 * pb_fwhm(min_freq)` and `pixels_per_beam_minor < 2.5`;
      (b) confirm target `CORRECTED_DATA` on `spw={SURVIVING_SPWS}` passed the
-     Step 0.5 SEFD-invariant spectrum gate (`chan_diff_std_over_mad < 1.5`,
+     Step 0.5 noise-scale-invariant spectrum gate (`chan_diff_std_over_mad < 1.5`,
      `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`);
      (c) switch to a tight PyBDSF mask (`ms_make_mask` inside `PB >= 0.1` +
      `usemask='user'`, keeping Phase A shallow at `nsigma=5.0` on wideband

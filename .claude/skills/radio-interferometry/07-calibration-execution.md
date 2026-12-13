@@ -5,7 +5,7 @@
 This document guides the full calibration solve sequence after the pre-calibration
 workflow (skill 10) has produced a clean calibrators.ms with CORRECTED populated.
 
-Sequence: initial phase → delay → bandpass → gain (flux) → gain (phase, append)
+Sequence: initial phase → delay → bandpass → gain (one solve, all calibrators)
 → fluxscale → quality gate → applycal per field type.
 
 ## Execution protocol
@@ -109,8 +109,7 @@ substitute standard. Supply `manual_flux={'<field>': {'fluxdensity': [I,Q,U,V],
 | Initial phase (G0) | `'int'` | — | Per-integration; removes time-variable phase decorrelation before BP solve |
 | Delay (K) | `'inf'` | `'scan'` | One delay per antenna over all time; delay is quasi-static |
 | Bandpass (B) | `'inf'` | `'scan'` | One BP solution over all scans on the BP calibrator |
-| Gain flux cal (G) | `'inf'` | — | One solution per scan; preserves scan-level structure |
-| Gain phase cal (G, append) | `'inf'` | — | Same; appended to the same table |
+| Gain, all calibrators (G) | `'inf'` | — | One solution per scan per calibrator, one call, one table (Step 4); preserves scan-level structure |
 
 For VLA P-band, the ionosphere varies on timescales of seconds — see 08-pband-specifics.md
 for P-band-specific solint overrides.
@@ -347,7 +346,7 @@ ms_calsol_stats(caltable_path = {WORKDIR}/delay.K)
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
 | `delay_ns[ant]` / `delay_abs_max_ns` | all antennas | abs value < 30 ns | > 50 ns on one antenna -> hardware or cabling problem; note in summary |
-| `delay_median_ns[spw, field=0]` & `delay_rms_ns[spw, field=0]` (cross-SPW phase-turn check) | all SPWs | No single-SPW outlier with `max(\|delay_median_ns[spw] - med_spw(delay_median_ns)\|, \|delay_rms_ns[spw] - med_spw(delay_rms_ns)\|) * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg` across the SPW; equivalently `* spw_bw_ghz > 0.25`) AND `> 5 * MAD_spw_ns` (checks BOTH signed median shift and symmetric antenna-scatter RMS blowup, since `gaintype='K'` antenna delays around `refant` have both signs) | Single-SPW outlier exceeding both `0.25` cycles across the SPW and `5 * MAD_spw_ns` -> narrowband RFI hijacked the FFT delay peak (even at low visibility flag fraction); flag that SPW's solutions via `ms_flag_caltable(caltable_path='{WORKDIR}/delay.K', mode='manual', spw='<bad_spw>', reason=...)` or flag the RFI visibilities and re-solve / exclude that SPW |
+| `delay_median_ns[spw, field=0]` & `delay_rms_ns[spw, field=0]` (cross-SPW phase-turn check) | all SPWs | No single-SPW outlier with `max(\|delay_median_ns[spw] - med_spw(delay_median_ns)\|, \|delay_rms_ns[spw] - med_spw(delay_rms_ns)\|) * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg` across the SPW; equivalently `* spw_bw_ghz > 0.25`) AND `> 5 * MAD_spw_ns` (median and MAD taken within each baseband: SPWs whose `ms_spectral_window_list` names share a baseband token, e.g. `A0C0` vs `B0D1` in `EVLA_C#A0C0#0`; basebands carry different delays, so a median pooled across them flags the minority baseband; when the names carry no baseband token, pool all SPWs) (checks BOTH signed median shift and symmetric antenna-scatter RMS blowup, since `gaintype='K'` antenna delays around `refant` have both signs) | Single-SPW outlier exceeding both `0.25` cycles across the SPW and `5 * MAD_spw_ns` -> narrowband RFI hijacked the FFT delay peak (even at low visibility flag fraction); flag that SPW's solutions via `ms_flag_caltable(caltable_path='{WORKDIR}/delay.K', mode='manual', spw='<bad_spw>', reason=...)` or flag the RFI visibilities and re-solve / exclude that SPW |
 | `overall_flagged_frac` | scalar | < 0.10 | > 0.10 → check WIDE_CHANNELS selection |
 | `outliers.low_snr` | — | — | not reported for delay tables: CASA writes no solution SNR for K |
 | `antennas_lost` | list | empty | also in G0's list → flag it on `{BP_FIELD}` now (Dead antenna, above), no re-solve; only here → note it |
@@ -707,8 +706,10 @@ sets across all stacked tables — not any single table's set. Each table can pa
 own `n_antennas_lost ≤ 3` gate while the intersection still collapses (observed in
 practice: a target applycal reduced to a 5-antenna intersection). Nothing else in this
 workflow intersects the sets, so the collapse is otherwise silent until it shows up as
-gutted CORRECTED data — by which point the FLAG damage is done and there is no
-flagversions rollback in this build.
+gutted CORRECTED data — by which point the FLAG damage is done. Each applycal
+with `flagbackup=True` (7a, 7c; 7b runs with `flagbackup=False` and saves none) saves a flag version in `<ms>.flagversions`, so the
+recovery is restoring that version (`flagmanager(mode='restore')`), not a
+re-split.
 
 Compute the intersection explicitly before applycal:
 
@@ -893,5 +894,5 @@ solves replace them.
 Once Step 7c target `applycal` completes and `ms_workflow_status` advances past
 `applycal_target`:
 - If polarization calibration is in scope: **Read `09-polcal-execution.md` and call `ms_pol_cal_conditions`** before calling `ms_polcal` (use `leakage_calibrator` + `recommended_df_poltype` for `Df`/`Df+QU` and `pol_angle_calibrator` for `Xf`; never guess polarization calibrator roles from memory).
-- **Mandatory pre-imaging continuum target spectrum gate (NEVER skip on continuum SPWs, `specmode='mfs'`; exempt spectral-line / maser SPWs and rest-frequency line windows):** BEFORE calling `ms_tclean` on continuum target SPWs, you MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<target fields>, spw=<surviving_spws or ''>)` and confirm the SEFD-invariant within-SPW Gaussianity metrics are clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; treat bandwidth-normalized `spw_noise_density_ratio` / `spw_rms_ratio` strictly as a secondary smoothness diagnostic for discontinuous single-SPW jumps vs smooth `T_sys(nu)` / atmospheric / sky-temperature gradients). If ANY primary metric exceeds threshold on continuum SPWs, run bounded `postcal` (`<= 2` `ms_apply_rflag(..., spw=<continuum_spws>)` rounds on continuum SPWs only, `datacolumn='corrected'`, never amplitude-clipping targets, never running automatic `freqdev` `rflag` or `surviving_spws` dropping on spectral-line / maser SPWs, and never destructively flagging whole SPWs) and RE-RUN `ms_spw_amp_severity(..., spw=<surviving_spws>)` to verify the surviving continuum SPWs are clean BEFORE calling `ms_tclean`.
+- **Mandatory pre-imaging continuum target spectrum gate (NEVER skip on continuum SPWs, `specmode='mfs'`; exempt spectral-line / maser SPWs and rest-frequency line windows):** BEFORE calling `ms_tclean` on continuum target SPWs, you MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<target fields>, spw=<surviving_spws or ''>)` and confirm the noise-scale-invariant within-SPW Gaussianity metrics are clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; treat bandwidth-normalized `spw_noise_density_ratio` / `spw_rms_ratio` strictly as a secondary smoothness diagnostic for discontinuous single-SPW jumps vs smooth `T_sys(nu)` / atmospheric / sky-temperature gradients). If ANY primary metric exceeds threshold on continuum SPWs, run bounded `postcal` (`<= 2` `ms_apply_rflag(..., spw=<continuum_spws>)` rounds on continuum SPWs only, `datacolumn='corrected'`, never amplitude-clipping targets, never running automatic `freqdev` `rflag` or `surviving_spws` dropping on spectral-line / maser SPWs, and never destructively flagging whole SPWs) and RE-RUN `ms_spw_amp_severity(..., spw=<surviving_spws>)` to verify the surviving continuum SPWs are clean BEFORE calling `ms_tclean`.
 - **Read `11-imaging.md`** before calling `ms_tclean` for any target or calibrator imaging (never guess `specmode`, `deconvolver`, `cell`, `imsize`, `gridder`, `threshold`, `nsigma`, `pblimit`, `pbmask`, or masking parameters from memory).

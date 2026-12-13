@@ -165,6 +165,7 @@ def run_spectral_window_list(ms_path: str) -> dict:
 
             record: dict = {
                 "spw_id": spw_id,
+                "spw_name": spw_names.get(spw_id) or None,
                 "centre_freq_hz": field(round(freq_centre, 2)),
                 "centre_freq_human": hz_to_human(freq_centre),
                 "freq_min_hz": field(round(freq_min, 2)),

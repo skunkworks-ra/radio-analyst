@@ -104,8 +104,8 @@ datacolumn='CORRECTED_DATA', field='{TARGET_FIELD}', spw='{SURVIVING_SPWS}',
 workdir={WORKDIR})` and check its sky-cancelling adjacent-channel complex
 difference metrics (`|V(ch) - V(ch-1)| / sqrt(2)` on unflagged parallel hands;
 cancels smooth extended continuum sky emission while exposing narrow-band/burst
-RFI). Gate continuum target cleanliness strictly on the SEFD-invariant
-within-SPW Gaussianity metrics below; treat bandwidth-normalized
+RFI). Gate continuum target cleanliness strictly on the noise-scale-invariant
+within-SPW Gaussianity metrics below (invariant to one common noise level only; uneven noise across the pooled SPWs or times raises `chan_diff_std_over_mad` by itself, to about 1.2 for a 2x noise spread); treat bandwidth-normalized
 `spw_noise_density_ratio` (from `chan_diff_noise_density = chan_diff_rms *
 sqrt(chan_width_hz)`) / `spw_rms_ratio` strictly as a secondary smoothness
 diagnostic (distinguishing a discontinuous single-SPW RFI jump from a smooth
@@ -769,7 +769,7 @@ for `mtmfs`) exists on disk before calling `ms_image_stats` or reporting.
      `edge_pb_max >= 0.02`, missing/off-center `phasecenter`, or undersized
      `imsize < extent + 4.0 * pb_fwhm(min_freq)` and `pixels_per_beam_minor < 2.5`;
      (b) confirm target `CORRECTED_DATA` on `spw={SURVIVING_SPWS}` passed the
-     Step 0.5 SEFD-invariant spectrum gate (`chan_diff_std_over_mad < 1.5`,
+     Step 0.5 noise-scale-invariant spectrum gate (`chan_diff_std_over_mad < 1.5`,
      `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`);
      (c) switch to a tight PyBDSF mask (`ms_make_mask` inside `PB >= 0.1` +
      `usemask='user'`, keeping Phase A shallow at `nsigma=5.0` on wideband

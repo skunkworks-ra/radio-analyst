@@ -74,7 +74,7 @@ bash <plugin_or_repo>/scripts/plugin/run-step.sh <python> <script> --wait 240
 `<script>` is the absolute `script_path` the tool returned; `<python>` is the
 interpreter above. On first call for a script (when neither `<script>.rc` nor a
 live `<script>.pid` exists), `run-step.sh` launches `<python> <script>` detached
-under `setsid` writing `<script>.log` and `<script>.pid`, then waits up to 240 s
+in its own session (`setsid`, or `os.setsid()` where there is no `setsid` binary) writing `<script>.log` and `<script>.pid`, then waits up to 240 s
 (returning before the 5-minute prompt-cache TTL expires):
 
 - `status=done rc=0`: step succeeded; verify the expected output products exist
@@ -162,8 +162,7 @@ IDs, convert to names before proceeding.
 | Initial phase (G0) | `'int'` | -- | Per-integration; removes time-variable phase decorrelation before BP solve |
 | Delay (K) | `'inf'` | `'scan'` | One delay per antenna over all time; delay is quasi-static |
 | Bandpass (B) | `'inf'` | `'scan'` | One BP solution over all scans on the BP calibrator |
-| Gain flux cal (G) | `'inf'` | -- | One solution per scan; preserves scan-level structure |
-| Gain phase cal (G, append) | `'inf'` | -- | Same; appended to the same table |
+| Gain, all calibrators (G) | `'inf'` | -- | One solution per scan per calibrator, one call, one table (Step 4); preserves scan-level structure |
 
 For VLA P-band, the ionosphere varies on timescales of seconds -- see 08-pband-specifics.md
 for P-band-specific solint overrides.
@@ -400,7 +399,7 @@ ms_calsol_stats(caltable_path = {WORKDIR}/delay.K)
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
 | `delay_ns[ant]` / `delay_abs_max_ns` | all antennas | abs value < 30 ns | > 50 ns on one antenna -> hardware or cabling problem; note in summary |
-| `delay_median_ns[spw, field=0]` & `delay_rms_ns[spw, field=0]` (cross-SPW phase-turn check) | all SPWs | No single-SPW outlier with `max(\|delay_median_ns[spw] - med_spw(delay_median_ns)\|, \|delay_rms_ns[spw] - med_spw(delay_rms_ns)\|) * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg` across the SPW; equivalently `* spw_bw_ghz > 0.25`) AND `> 5 * MAD_spw_ns` (checks BOTH signed median shift and symmetric antenna-scatter RMS blowup, since `gaintype='K'` antenna delays around `refant` have both signs) | Single-SPW outlier exceeding both `0.25` cycles across the SPW and `5 * MAD_spw_ns` -> narrowband RFI hijacked the FFT delay peak (even at low visibility flag fraction); flag that SPW's solutions via `ms_flag_caltable(caltable_path='{WORKDIR}/delay.K', mode='manual', spw='<bad_spw>', reason=...)` or flag the RFI visibilities and re-solve / exclude that SPW |
+| `delay_median_ns[spw, field=0]` & `delay_rms_ns[spw, field=0]` (cross-SPW phase-turn check) | all SPWs | No single-SPW outlier with `max(\|delay_median_ns[spw] - med_spw(delay_median_ns)\|, \|delay_rms_ns[spw] - med_spw(delay_rms_ns)\|) * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg` across the SPW; equivalently `* spw_bw_ghz > 0.25`) AND `> 5 * MAD_spw_ns` (median and MAD taken within each baseband: SPWs whose `ms_spectral_window_list` names share a baseband token, e.g. `A0C0` vs `B0D1` in `EVLA_C#A0C0#0`; basebands carry different delays, so a median pooled across them flags the minority baseband; when the names carry no baseband token, pool all SPWs) (checks BOTH signed median shift and symmetric antenna-scatter RMS blowup, since `gaintype='K'` antenna delays around `refant` have both signs) | Single-SPW outlier exceeding both `0.25` cycles across the SPW and `5 * MAD_spw_ns` -> narrowband RFI hijacked the FFT delay peak (even at low visibility flag fraction); flag that SPW's solutions via `ms_flag_caltable(caltable_path='{WORKDIR}/delay.K', mode='manual', spw='<bad_spw>', reason=...)` or flag the RFI visibilities and re-solve / exclude that SPW |
 | `overall_flagged_frac` | scalar | < 0.10 | > 0.10 → check WIDE_CHANNELS selection |
 | `outliers.low_snr` | -- | -- | not reported for delay tables: CASA writes no solution SNR for K |
 | `antennas_lost` | list | empty | also in G0's list → flag it on `{BP_FIELD}` now (Dead antenna, above), no re-solve; only here → note it |
@@ -720,8 +719,10 @@ sets across all stacked tables -- not any single table's set. Each table can pas
 own `n_antennas_lost ≤ 3` gate while the intersection still collapses (observed in
 practice: a target applycal reduced to a 5-antenna intersection). Nothing else in this
 workflow intersects the sets, so the collapse is otherwise silent until it shows up as
-gutted CORRECTED data -- by which point the FLAG damage is done and there is no
-flagversions rollback in this build.
+gutted CORRECTED data -- by which point the FLAG damage is done. Each applycal
+with `flagbackup=True` (7a, 7c; 7b runs with `flagbackup=False` and saves none) saves a flag version in `<ms>.flagversions`, so the
+recovery is restoring that version (`flagmanager(mode='restore')`), not a
+re-split.
 
 Compute the intersection explicitly before applycal:
 

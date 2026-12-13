@@ -161,10 +161,15 @@ else
     done
     rm -f "$RC_FILE" "$PID_FILE" "${RC_FILE}.tmp"
     : > "$LOG_FILE"
-    # macOS has no setsid; nohup still survives the caller's exit.
-    detach=nohup
-    command -v setsid >/dev/null 2>&1 && detach=setsid
-    "$detach" bash -c '
+    # Run the job in its own session so a signal to the caller's process group
+    # (tool timeout, harness cleanup) does not reach CASA. macOS has no setsid
+    # binary, so the fallback calls os.setsid() from the interpreter we already have.
+    if command -v setsid >/dev/null 2>&1; then
+        detach=(setsid)
+    else
+        detach=("$PYTHON_EXE" -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])')
+    fi
+    "${detach[@]}" bash -c '
         "$1" "$2" >>"$3" 2>&1
         rc=$?
         printf "%s\n" "$rc" >"${4}.tmp"

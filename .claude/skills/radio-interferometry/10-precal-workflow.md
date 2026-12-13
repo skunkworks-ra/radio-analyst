@@ -165,7 +165,7 @@ verify with `ms_verify_priorcals`:
 |-------|----------|-----------|
 | `gain_curves.gc` | Yes — hard stop | Data cannot be calibrated without elevation gain curves |
 | `opacities.opac` | K-band and above (`bp_field_centre_ghz` >= 18) | Empty table: hard stop at K-band and above; note and continue below K-band |
-| `requantizer.rq` | VLA WIDAR data; it matters for 3-bit samplers | Pass it whenever gencal writes it. On 8-bit data the solutions are the same value over and over, which is harmless. It is skipped when the MS has no SYSPOWER rows (e.g. a split copy). Do not infer the data's era from the skip, and do not skip by observation date. Nothing to do when the tool reports it skipped; record the reason as reported |
+| `requantizer.rq` | VLA WIDAR data; it matters for 3-bit samplers | Pass it whenever gencal writes it. On 8-bit data the solutions are the same value over and over, which is harmless. It is skipped when the MS has no SYSPOWER rows (`split` copies SYSPOWER, so `calibrators.ms` keeps them). Do not infer the data's era from the skip, and do not skip by observation date. Nothing to do when the tool reports it skipped; record the reason as reported |
 | `antpos.ap` | No | Skip silently if gencal returns empty; note if returned with rows |
 
 A missing `gain_curves.gc` (any band), or a missing `opacities.opac` at K-band
@@ -304,8 +304,10 @@ only (`bp_field`), so it is the only field with a valid solution. The Step 3
 applycal must be restricted to that field — applying to other fields under the
 default `applymode='calflagstrict'` flags them for lack of a matching solution
 and silently corrupts the FLAG state of every non-BP calibrator (observed in
-practice). There is no flagversions rollback in this build, so the only recovery
-is to re-split `calibrators.ms`. Pass `applycal_field=bp_field` here; reserve
+practice). The initial-bandpass applycal runs with `flagbackup=True`, so CASA
+saves a flag version in `calibrators.ms.flagversions`; recover with
+restoring that version (`flagmanager(mode='restore')`), or re-split
+`calibrators.ms`. Pass `applycal_field=bp_field` here; reserve
 `applycal_field=''` (all fields) for stages where all fields genuinely have
 solutions.
 

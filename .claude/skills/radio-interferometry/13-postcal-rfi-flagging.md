@@ -113,7 +113,7 @@ adjacent-channel complex difference metrics (`|V(ch) - V(ch-1)| / sqrt(2)` on
 unflagged parallel hands) cancel smooth continuum sky emission on all baselines
 (including bright extended continuum sources where raw `|V|` is heavy-tailed):
 
-- **Primary SEFD-invariant clean continuum target spectrum gate (within-SPW Gaussianity):**
+- **Primary noise-scale-invariant clean continuum target spectrum gate (within-SPW Gaussianity)** (invariant to one common noise level only; uneven noise across the pooled SPWs or times raises `chan_diff_std_over_mad` by itself, to about 1.2 for a 2x noise spread):
   - `chan_diff_std_over_mad < 1.5`
   - `max_spw_chan_diff_std_over_mad < 1.8`
   - `chan_diff_gt10sigma_frac < 0.001` (`< 0.1%`)
@@ -195,7 +195,8 @@ channels for them.
 
 - `ms_spw_amp_severity` (parallel hands only; `datacolumn='residual'` on the
   primaries) and `ms_residual_stats` (per-channel `chan_*` arrays) measure
-  amplitude per channel. Neither has a time axis.
+  amplitude per channel. Neither has a time axis; `ms_vis_amp_time_stats`
+  does (per-integration mean amplitude and `top_outliers` by time).
 - No tool yet returns per-channel MAD of Re(CORRECTED) on the target; it is a
   short script over CORRECTED (parallel hands, sampled rows).
   `ms_spw_amp_severity` per-channel `robust_sigma` on |CORRECTED| is the

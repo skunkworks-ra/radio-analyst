@@ -3,6 +3,7 @@ description: Polarization calibration sequence on a calibrated MS (Kcross -> D-t
 allowed-tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status,
                mcp__plugin_radio-analyst_ms-inspect__ms_pol_cal_conditions,
                mcp__plugin_radio-analyst_ms-inspect__ms_field_list,
+               mcp__plugin_radio-analyst_ms-inspect__ms_spectral_window_list,
                mcp__plugin_radio-analyst_ms-inspect__ms_parallactic_angle_vs_time,
                mcp__plugin_radio-analyst_ms-inspect__ms_verify_model,
                mcp__plugin_radio-analyst_ms-inspect__ms_verify_priorcals,

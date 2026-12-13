@@ -84,7 +84,8 @@ separation) as a candidate cause in `reason`. Otherwise the remaining gap is
 the imaging. Work down this order, one step per attempt:
 
 1. **Cleaning and masking.** Read `converged` and `stopcode` for the image from
-   `{workdir}/stage_log.jsonl` (the `tclean` line), and its `deconvolver` and
+   `{workdir}/stage_log.jsonl` (the `tclean` line whose `product` is
+   `<target prefix>.image` or `.image.tt0`, never the `<phase cal>_noise` line from Check A), and its `deconvolver` and
    masking parameters from `{workdir}/tclean_<prefix>.py`. If a negative bowl is
    present (`negative_to_peak_ratio > 0.05` or visible bowl in `<prefix>.png`),
    or if cleaning did not converge (except `stopcode=7`: stop and ask), or the
