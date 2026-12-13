@@ -453,8 +453,8 @@ class ApplyPreflagInput(BaseModel):
         default="",
         description=(
             "Optional whole-SpW selection for calibrators.ms ('2~9', '0,3'; no channel ranges;"
-            " empty = all SpWs). The split keeps every SpW so caltable SpW IDs match the full"
-            " MS; SpWs outside the selection are flagged in calibrators.ms."
+            " empty = all SpWs). Copied with mstransform(reindex=False) so calibrators.ms"
+            " keeps the full MS SpW IDs and caltables apply to the right SpWs."
         ),
     )
     do_split: bool = Field(

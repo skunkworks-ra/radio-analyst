@@ -977,7 +977,7 @@ class TestPreflagAndWorkflowStatus:
         first_import = next(
             ln for ln in script.splitlines() if ln.startswith("from casatasks import ")
         )
-        assert first_import == "from casatasks import flagdata, flagmanager, split"
+        assert first_import == "from casatasks import flagdata, flagmanager, mstransform, split"
         assert "flagbackup=False" in script
 
         injected = debug_mode.inject(script, {"flagdata": {"timecutoff": 4.0}})

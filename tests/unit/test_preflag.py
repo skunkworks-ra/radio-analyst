@@ -171,9 +171,10 @@ class TestPreflagRun:
         )
 
         script = (workdir / "preflag.py").read_text()
-        # SpW IDs must match the full MS: split keeps every SpW, the rest are flagged.
-        assert "spw='1~4'" not in script
-        assert "_flag_unselected_spws(cal_ms, [1, 2, 3, 4])" in script
+        # SpW IDs must match the full MS: mstransform with reindex=False, not split.
+        assert "spw='1~4'" in script
+        assert "reindex=False" in script
+        assert "split(\n    vis=ms_path" not in script
         compile(script, "preflag.py", "exec")
 
     def test_channel_range_spw_is_refused(self, tmp_path):
