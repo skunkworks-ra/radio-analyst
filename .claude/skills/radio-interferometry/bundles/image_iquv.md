@@ -117,7 +117,7 @@ directly in bash (not even for read-only inspection, diagnostics, or scratch-MS 
 | `{DATACOLUMN}` | Step 0 | `'corrected'` (default) on full MSs after `applycal`; `'data'` on pre-calibrated/split MSs whose calibrated visibilities live in `DATA` (never run `applycal` with empty `gaintable=[]` to materialize `CORRECTED_DATA`) |
 | `{TARGET_FIELD}` | Step 0 | field **names**, comma-separated, e.g. `'SRC_C1,SRC_C2'` (never numeric IDs; 07 "Field selection") |
 | `{IS_MOSAIC}` | Step 0 | True if imaging multiple pointings together |
-| `{STOKES}` | Step 0 | `'IQUV'` if polcal ran, else `'I'` |
+| `{STOKES}` | Step 0 | `'IQUV'` if requested or polcal ran, else `'I'` |
 | `{POINTING_CENTERS}` | `ms_field_list` | RA/Dec of each target pointing and `mosaic_groups[]` (`extent_ra_arcmin`, `extent_dec_arcmin`, `max_extent_arcmin`) |
 | `{PHASECENTER}` | `ms_field_list` | `mosaic_groups[].bbox_center_j2000` (MANDATORY on every multi-pointing mosaic; check `central_field_id` / `central_field_name` / `central_field_offset_arcmin` for hollow mosaics) |
 | `{SURVIVING_SPWS}` | `postcal` / `ms_spw_amp_severity` | comma-separated clean continuum SPWs (or `''` if all SPWs are clean) |
@@ -145,13 +145,13 @@ nothing; otherwise use the defaults below and state them in the report.
    target fields from `ms_field_list`: one mosaic when they are pointings of one
    source, one image per source when they are separate sources.
 
-2. **Stokes.** `'IQUV'` if polcal ran (skill 09), otherwise `'I'`. Note that
-   `deconvolver='multiscale'` and `ms_make_mask` both support `stokes='IQUV'`
-   continuum MFS imaging directly (`ms_make_mask` builds the PyBDSF mask from
-   the Stokes I plane and broadcasts it across all Stokes planes). Only
-   wideband `deconvolver='mtmfs'` (`nterms > 1`) is Stokes-I-only: when
-   `mtmfs` is needed for wideband Stokes I, pair it with the `specmode='cube'`
-   `IQUV` path below ("Polarization frequency cubes").
+2. **Stokes.** `'IQUV'` if requested or polcal ran (skill 09), otherwise
+   `'I'`. IQUV continuum runs the imaging algorithm: `'hogbom'` seed, then
+   `'multiscale'` masked passes (`ms_make_mask` takes islands from Stokes I
+   and broadcasts the mask to all planes). `mtmfs` cannot image Q and U, so wideband IQUV
+   (`{FRACTIONAL_SPAN} > 0.2`) uses the same deconvolvers; then say in the
+   report that a frequency cube would avoid bandwidth depolarization and
+   allow RM synthesis.
 
 3. **Data column (`{DATACOLUMN}`).** Use `datacolumn='corrected'` (the
    default) on full MSs where `applycal` wrote `CORRECTED_DATA`. On a
@@ -371,34 +371,14 @@ ms_radiometer_estimate(
 Read `thermal_rms_jy` (along with `sefd_jy`, `eta_c`, `n_pol`, `n_ant_unflagged`,
 `on_source_s`, `eff_bw_hz`, and `weighting_factor` for reporting).
 
-**Do NOT clean an unmasked (`usemask='pb'`) dynamic-range-limited mosaic down to
-`3 * thermal_rms_jy`.** On extended or bright sources (for example a supernova
-remnant mosaic), the actual off-source residual RMS can be 5--10x
-higher than the theoretical radiometer floor (`thermal_rms_jy`). Driving an
-unmasked PB clean down to `3 * thermal_rms_jy` with `niter=50000` cleans into
-noise and PSF sidelobes, producing severe negative clean bowls or timeouts.
-
-Instead, choose the stopping criterion from **measured** off-source RMS:
-
-1. **Theoretical reference (always compute):** `thermal_rms_jy` from
-   `ms_radiometer_estimate` is the sensitivity benchmark for Step 9 quality
-   assessment (`residual_rms_jy` vs `thermal_rms_jy`), **not** a blind unmasked
-   clean floor on extended mosaics.
-2. **Measured threshold for unmasked (`usemask='pb'`) cleaning:** Measure the
-   actual off-source RMS from a fast dirty or shallow pass (`ms_image_stats`
-   `residual_rms_jy` inside `PB >= pb_level` with `pb_level=0.1`), and set:
-   ```
-   threshold = max(3 * thermal_rms_jy, 3..5 * measured_off_source_rms)
-   ```
-   and pass `nsigma=3.0` (or `3.5--5.0` on unmasked mosaics) so CASA stops cleanly
-   (`stopcode=8`) at `nsigma * MAD` of the residual instead of cleaning into
-   noise.
-3. **Deep cleaning with an external mask (`usemask='user'`, `mask=<path>`):**
-   When cleaning inside a tight source mask (`ms_make_mask`), noise outside the
-   source is excluded: use `nsigma=2.0..2.5` during mask-growing passes (Phase
-   B) and `nsigma=1.5` with
-   `threshold = max(2 * thermal_rms_jy, 1.5 * residual_out_mask_rms_jy)` for the
-   final deep clean inside the converged mask (Phase C).
+Thresholds per pass (Step 2 pass table):
+1. Phase A and Phase B: `threshold='0mJy'`, and `nsigma` (`T.nsigma`) stops
+   the pass. Always pass `threshold='0mJy'`: the `ms_tclean` default is
+   `'1.0mJy'`.
+2. Phase C: `threshold = max(2 * thermal_rms_jy, 1.5 * residual_out_mask_rms_jy)`.
+3. `thermal_rms_jy` is the sensitivity benchmark for the `T.gates` noise row,
+   not a clean floor: on bright or extended fields the real residual noise can
+   be 5 to 10 times higher.
 
 If `thermal_rms_jy` is marked `UNAVAILABLE` in `field_flags` (for example an
 unmodelled telescope or band), report that explicitly rather than substituting

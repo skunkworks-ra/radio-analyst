@@ -104,8 +104,11 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
     "image": (
         "11-imaging.md",
         (
+            "## Imaging algorithm",
+            "## Thresholds",
             "## Placeholder reference",
             "## Step 0 ",
+            "## Step 0.5 ",
             "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",

@@ -29,7 +29,7 @@ not be resolved.
    `residual_in_model_rms_ratio >= 1.5` (uncleaned flux inside mask or model), flat-noise `negative_to_peak_ratio > 0.05`,
    `converged` false in `stage_log.jsonl` (except `stopcode=7`, zero mask:
    stop and ask instead), `deconvolver` still `hogbom`, or the image is the
-   Phase A seed (11 Step 2 delivery rule: never delivered). If
+   Phase A seed (11 Imaging algorithm: never delivered). If
    any of these hold, retry `radio-analyst:image-stage` first with the concrete
    imaging fix (continue mask growth with `atrous_do=True` / `thresh_pix=4.0,
    thresh_isl=2.5`, run Phase C deep clean at `nsigma=1.5` inside the fixed

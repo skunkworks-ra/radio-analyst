@@ -313,14 +313,14 @@ Stage 4 `image`. If `postcal-stage` runs here:
   if it already cleaned and triaged the surviving continuum SPWs in 3c, do not
   repeat it in Section 4 Step D.
 
-### 4. image (11-imaging.md Step 2 delivery rule; Step 9 quality gates)
+### 4. image (11-imaging.md Imaging algorithm and Thresholds)
 
 The image stage makes a Phase A seed pass (`hogbom`, or `mtmfs nterms=2`
 with `specmode='mfs'`, `nsigma=5.0`, `savemodel='none'` when
 `fractional_span > 0.2` on a mosaic, ALWAYS passing `phasecenter =
 mosaic_groups[].bbox_center_j2000` on multi-pointing mosaics) followed by
-at least one masked `multiscale` / `mtmfs` pass (commands/image.md steps 4-5).
-When the image is done is the 11-imaging.md Step 2 delivery rule: the seed is
+at least one masked `multiscale` / `mtmfs` pass (11-imaging.md Imaging algorithm).
+When the image is done is the 11-imaging.md Imaging algorithm (A14): the seed is
 never delivered, and `converged` alone is not done. Run the checks on the final
 masked image (`.image.pbcor`, or `.image.tt0.pbcor` / `.image.pbcor.tt0` +
 `.psf.tt0` for `mtmfs`) using `pb_level=0.1` (or user `pbmask`); report the
