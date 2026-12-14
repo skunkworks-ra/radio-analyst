@@ -1,7 +1,7 @@
-# `stokes=IQUV` Stage Checks (`precal` pol scope, Stage 3b `polcal`, Stage 5 pol tables, Stage 6 IQUV cube)
+# `stokes=IQUV` Stage Checks (`precal` pol scope, Stage 3b `polcal`, Stage 5 pol tables, Stage 6 IQUV continuum)
 
 Read this file only when `stokes=IQUV` (before checking Stage 2 `pol_scope`,
-Stage 3b `polcal`, Stage 5 `pol_tables`, and Stage 6 `image, IQUV cube`).
+Stage 3b `polcal`, Stage 5 `pol_tables`, and Stage 6 `image, IQUV continuum`).
 
 ## Stage 2 (`precal`): Polarisation scope (`commands/precal.md` step 6)
 
@@ -34,19 +34,18 @@ must carry the polarisation tables again.
 |---|---|---|---|
 | Pol tables in selfcal's apply (12 Step 2) | the last `applycal` line for `{ms}` in `{workdir}/stage_log.jsonl` (Read it), `measurement.pol_types` | holds `Kcross` and `Df` | retry, with the `pol_tables:` line |
 
-## Stage 6: `image, IQUV cube` (`11-imaging.md`, "Polarization frequency cubes")
+## Stage 6: `image, IQUV continuum` (`11-imaging.md` Imaging algorithm)
 
-`stokes=IQUV` only, after every Stokes I stage. The cube is one hogbom pass with
-`savemodel='none'`, so the Stokes I model in MODEL_DATA stays as it was. Pass
-`spw: <surviving_spws>` (noting gap-aware / per-SPW channelization on
-non-contiguous surviving SPWs) and enforce `phasecenter = bbox_center_j2000` on
-multi-pointing mosaics; orchestrator retry cap is `<= 3`.
+`stokes=IQUV` only, after selfcal. The image stage runs the same algorithm with
+`stokes='IQUV'`: `hogbom` seed, `multiscale` masked passes, mask from Stokes I.
+Section 4 applies to the delivered image. Wideband
+(`fractional_span > 0.2`): the report says a frequency cube would avoid
+bandwidth depolarization and allow RM synthesis.
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| Cube measures | `ms_image_stats(<prefix>_iquv.image.pbcor, psf_path, pb_level)` | status ok, `planes` present | retry |
-| Cube geometry & Nyquist (11 Step 3, 4 & 9) | same: `edge_pb_max`, `pixels_per_beam_minor`, `fov >= extent + 4.0 * pb_fwhm(nu_cube_min, D_min)` (tapered `1.15 * lambda / D_min`) | `edge_pb_max < 0.02` + `fov` padded `2.0 * pb_fwhm(nu_cube_min, D_min)` per side, `pixels_per_beam_minor >= 2.5` (prefer `>= 3.0`) | retry with `phasecenter = bbox_center_j2000`, `cell` at cube's imaged `nu_cube_max` (divisor `4`), `imsize` at cube's imaged `nu_cube_min` (`4.0 * pb_fwhm`, growing `imsize` by `+1.0 * pb_fwhm` per side if `edge_pb_max >= 0.02` persists) |
-| Stokes V near the noise (11 "Quality gates (per-plane)") | same, `planes`: V `peak_jy` / `rms_jy` per plane | report it | V over 5 times its rms in every plane: stop and ask. 11 gives no number, so 5 is our rule: say so |
-| Q and U present (same table) | same, Q and U `peak_jy` per plane | report it | none |
+| Per-Stokes measures | `ms_image_stats(<prefix>_iquv.image.pbcor, psf_path, pb_level)` | status ok, `planes` present | rerun with a named change (section 4) |
+| Stokes V near the noise | same, `planes`: V `peak_jy` / `rms_jy` | report it | V over 5 times its rms: stop and ask. 11 gives no number, so 5 is our rule: say so |
+| Q and U present | same, Q and U `peak_jy` | report it | none |
 
 Read `<prefix>_iquv.png` and record `png_reviewed` as in section 4.

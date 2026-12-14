@@ -1,11 +1,11 @@
 # Stage 4 Diagnostic Ladder: When Noise, Convergence, Bowls, or Visual Checks Fail
 
-Read and follow this file whenever any Stage 4 trigger holds:
-`residual_out_mask_rms_jy` (else `residual_rms_jy`) `> 2.0 * thermal_rms_jy`,
-`negative_to_peak_ratio > 0.05` (severe `> 0.10`),
-`residual_out_mask_peak_snr >= 5.0` / `residual_in_mask_peak_snr >= 3.5` /
-`residual_in_to_out_rms_ratio >= 1.5` / `residual_in_model_rms_ratio >= 1.5`, or `Read(<prefix>.png)` shows stripes,
-rings, or negative bowls.
+Read and follow this file whenever a Stage 4 trigger holds: any failing
+11-imaging.md `T.gates` row other than the input rows (SKILL.md section 4
+step 3), or `Read(<prefix>.png)` shows stripes, rings, or negative bowls.
+Imaging is the image skill's job: this ladder records what the image stage
+found and looks for causes outside imaging. It never reruns `image-stage` to
+improve cleaning.
 
 **No bailout or rationalization on unresolved noise or bowls.** Never accept a
 target image and proceed to `ms_report` while `residual_out_mask_rms_jy` (or
@@ -16,26 +16,18 @@ rings, or negative bowls. "Products exist", "stage status completed",
 speculating that `thermal_rms_jy` is "optimistic" / "only for point sources"
 are NEVER a pass. If you suspect `thermal_rms_jy` is unreachable, **Check A
 (calibrator noise image) is the mandatory empirical test -- never skip Check A
-to jump straight to B/C and bail out.** You MUST either resolve deconvolution
-first (Check 0), execute Checks A -> B -> C in strict order and follow through
+to jump straight to B/C and bail out.** You MUST record the image stage's findings
+(Check 0), execute Checks A -> B -> C in strict order and follow through
 (postcal, re-image, or selfcal) until the gate passes, or emit
 `decision: "stop_ask_user"` with the diagnostic numbers explaining why it could
 not be resolved.
 
-0. **Deconvolution convergence first (from `ms_image_stats` + `stage_log.jsonl`).**
-   Before running Checks A--C, check whether deconvolution itself stalled:
-   `residual_out_mask_peak_snr >= 5.0` (unmasked emission outside mask),
-   `residual_in_mask_peak_snr >= 3.5`, `residual_in_to_out_rms_ratio >= 1.5`, or
-   `residual_in_model_rms_ratio >= 1.5` (uncleaned flux inside mask or model), flat-noise `negative_to_peak_ratio > 0.05`,
-   `converged` false in `stage_log.jsonl` (except `stopcode=7`, zero mask:
-   stop and ask instead), `deconvolver` still `hogbom`, or the image is the
-   Phase A seed (11 Imaging algorithm: never delivered). If
-   any of these hold, retry `radio-analyst:image-stage` first with the concrete
-   imaging fix (continue mask growth with `atrous_do=True` / `thresh_pix=4.0,
-   thresh_isl=2.5`, run Phase C deep clean at `nsigma=1.5` inside the fixed
-   mask, or switch to `multiscale` / `asp` last).
+0. **Record what the image stage found.** From the handoff and
+   `ms_image_stats`, record in `ms_record_stage_decision`: every failing
+   `T.gates` row (metric, value, limit), `stopcode`, `deconvolver`, and the
+   delivered prefix. Do not rerun `image-stage`. Go to Check A.
 
-Once deconvolution is converged, rule out calibration and data errors in this
+Then rule out calibration and data errors in this
 strict order, running A, B, and C in order even when slow; a later step NEVER
 stands in for an earlier one:
 
@@ -79,21 +71,13 @@ D. **Flag, then check again.** If Stage 3c did not already run `postcal-stage`,
 
 With A to C clear, the calibrator's solutions and the target data are ruled
 out. Gain transfer to the target is not: if A passed, B and C found no RFI, and
-the target is still above 2x thermal after step 1 below, stop and ask, naming
+the target is still above 2x thermal after Check D, stop and ask, naming
 gain transfer (interpolation between phase-calibrator scans, calibrator-target
 separation) as a candidate cause in `reason`. Otherwise the remaining gap is
 the imaging. Work down this order, one step per attempt:
 
-1. **Cleaning and masking.** Read `converged` and `stopcode` for the image from
-   `{workdir}/stage_log.jsonl` (the `tclean` line whose `product` is
-   `<target prefix>.image` or `.image.tt0`, never the `<phase cal>_noise` line from Check A), and its `deconvolver` and
-   masking parameters from `{workdir}/tclean_<prefix>.py`. If a negative bowl is
-   present (`negative_to_peak_ratio > 0.05` or visible bowl in `<prefix>.png`),
-   or if cleaning did not converge (except `stopcode=7`: stop and ask), or the
-   deconvolver was hogbom: retry
-   `radio-analyst:image-stage` with a concrete change (tighter masking/`nsigma`/
-   `threshold` to eliminate the bowl, `deconvolver: multiscale`, or
-   `deconvolver: asp` last: 11 Step 2; asp is expensive, say so in `reason`).
+1. **Cleaning and masking.** Recorded in Check 0. Do not rerun `image-stage`
+   for it.
 2. **Verify the image visually.** Confirm `Read(<prefix>.png)` from the primary
    check table (re-Read after any retry) and pass what you see in
    `ms_record_stage_decision(..., png_reviewed=...)`: is the source structure

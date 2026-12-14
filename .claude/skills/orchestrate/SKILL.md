@@ -36,7 +36,7 @@ any explicit user science/imaging constraints (`field`, `spw`, `spw_mode`, `cell
 `deconvolver`, `pblimit`, `pbmask`, `nsigma`, `cube_width`).
 If the input path (`<ms_path>` or `sdm_path`) or `workdir` (or `online_flags`
 when starting from an existing MS) is missing, stop and ask for it. `stokes`
-defaults to `I`. `IQUV` adds the polcal stage and an IQUV cube; every Stokes I
+defaults to `I`. `IQUV` adds the polcal stage and an IQUV continuum image (stage 6); every Stokes I
 stage and check runs as for `I`.
 
 You do not run CASA, you do not run Bash, and you do not write files directly.
@@ -136,7 +136,7 @@ Find them once from context; the stages do not search for them.
 | 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 | 4b | postcal (post-imaging fallback, if 3c did not run and section 4 B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>` |
 | 5 | selfcal (when section 4 says so) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`); with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, and polangle.X if solved, full paths>` |
-| 6 | image, IQUV cube (`stokes=IQUV` only, last) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the last target image>`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`, noting gap-aware / per-SPW channelization when surviving SPWs are non-contiguous), plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `cube_width:`, `constraints:`) |
+| 6 | image, IQUV continuum (`stokes=IQUV` only, last, after selfcal) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the last target image>_iquv`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 
 **User constraint & `surviving_spws` forwarding (mandatory):** Whenever the user
 prompt states explicit constraints (`field`, `spw`, `cell`, `imsize`,
@@ -150,8 +150,7 @@ when all SPWs are clean -- NEVER pass the literal word `all`, which
 `spw: <surviving_spws>` (respecting any narrower user `spw:`) to ALL FOUR
 downstream consumers: (1) post-check `ms_spw_amp_severity`, (2) Stage 4
 `image-stage` + `ms_radiometer_estimate`, (3) Stage 5 `selfcal-stage`, and (4)
-Stage 6 `image_iquv` (with gap-aware / per-SPW channelization on non-contiguous
-surviving SPWs).
+Stage 6 `image_iquv` (IQUV continuum).
 
 ## Skill excerpts: static stage bundles
 
@@ -171,7 +170,7 @@ takes none):
 | image | `{ri}/bundles/image.md` |
 | postcal | `{ri}/bundles/postcal.md` |
 | selfcal | `{ri}/bundles/selfcal.md` |
-| image, IQUV cube | `{ri}/bundles/image_iquv.md` |
+| image, IQUV continuum | `{ri}/bundles/image.md` |
 
 Note: `07b-gaincal-recovery.md` is deferred by design -- `bundles/calibrate.md`
 instructs `calibrate-stage` to `Read` `{ri}/07b-gaincal-recovery.md` only when a
@@ -315,47 +314,47 @@ Stage 4 `image`. If `postcal-stage` runs here:
 
 ### 4. image (11-imaging.md Imaging algorithm and Thresholds)
 
-The image stage makes a Phase A seed pass (`hogbom`, or `mtmfs nterms=2`
-with `specmode='mfs'`, `nsigma=5.0`, `savemodel='none'` when
-`fractional_span > 0.2` on a mosaic, ALWAYS passing `phasecenter =
-mosaic_groups[].bbox_center_j2000` on multi-pointing mosaics) followed by
-at least one masked `multiscale` / `mtmfs` pass (11-imaging.md Imaging algorithm).
-When the image is done is the 11-imaging.md Imaging algorithm (A14): the seed is
-never delivered, and `converged` alone is not done. Run the checks on the final
-masked image (`.image.pbcor`, or `.image.tt0.pbcor` / `.image.pbcor.tt0` +
-`.psf.tt0` for `mtmfs`) using `pb_level=0.1` (or user `pbmask`); report the
-Phase A seed numbers beside them, labelled as the seed.
-Compute the radiometer prediction directly with
+The image stage runs the 11-imaging.md Imaging algorithm and delivers its last
+kept masked pass with every failing `T.gates` row listed (A14). The Phase A seed
+is never delivered. Compute the radiometer prediction with
 `ms_radiometer_estimate({ms}, field=<targets>, spw=<surviving_spws or user spw or ''>, stokes='I', weighting='briggs', robust=0.5)`
 (`thermal_rms_jy`, `fractional_span`, `min_freq_hz`, `max_freq_hz`). Orchestrator
-retry cap for `image` is **`<= 3`** (never retry by coarsening `cell` below
-Nyquist or shrinking `imsize` below `extent + 4.0 * pb_fwhm(min_freq)`).
+retry cap for `image` is `<= 3`, and every rerun names its change.
 
-| Check | Tool, field | Pass | On fail |
-|---|---|---|---|
-| Image measures | `ms_image_stats(<imagename>.image.pbcor, psf_path, pb_level)` | status ok | retry |
-| `tclean` convergence & deliverable hygiene (11 Step 8 & 9) | Read the `tclean` entry in `{workdir}/stage_log.jsonl` whose `product` is `<target prefix>.image` (`.image.tt0` for mtmfs) (not simply the last line: noise-ladder Check A writes a `<phase cal>_noise` entry): `measurement.converged`, `measurement.stopcode`, and verify delivered product prefix | `converged == true` (`stopcode` is `2` or `8`) AND no rejected/diverged image listed or left unquarantined in `{workdir}` AND the delivered prefix is a masked pass, not the Phase A seed (`<name>_hogbom`, `<name>_mtmfs_init`; else retry `image-stage` to run Phase B) | **`stopcode=7`** (zero mask, nothing to deconvolve, e.g. no emission above the mask threshold): not a convergence failure and not retried; stop and ask. **HARD FAIL** on `stopcode=1`, `5`, or `6`: NEVER accept or ship (`tclean.py` auto-quarantines `stopcode in (5, 6)` to `{workdir}/rejected/`). Fix root cause (`phasecenter = bbox_center_j2000`, `fov >= extent + 4.0 * pb_fwhm(min_freq)`, `pixels_per_beam_minor >= 2.5`, clean `spw=<surviving_spws>` spectrum, shallow Phase A `nsigma=5.0` + tight PyBDSF `usemask='user'` mask inside `PB >= 0.1`, never retrying unmasked `usemask='pb'` more than once after `stopcode=5/6`, never coarsening `cell` / shrinking `imsize` / raising `threshold` above `~3--5x` rms) |
-| Mosaic `edge_pb_max` + geometric FOV padding (11 Step 4 & 9) | `ms_image_stats` `edge_pb_max` **AND** `imsize * cell` vs `extent + 4.0 * pb_fwhm(nu_low, D_min)` (`ms_field_list` `mosaic_groups[]` + tapered `1.15 * lambda / D_min`) | `edge_pb_max < 0.02` **AND** `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)` (`4.0 * pb_fwhm` single-pointing) with `phasecenter = bbox_center_j2000` (a 1st-null border reads `0.0` while still wrapping the 1st positive sidelobe!) | retry `image-stage` with `phasecenter = mosaic_groups[].bbox_center_j2000` (passing `psfphasecenter = central_field_id` if `central_field_offset_arcmin > 0.5 * pb_fwhm`; for both `phasecenter` and `psfphasecenter`, CASA `tclean` accepts an integer field ID or a `J2000` direction string using `d/m/s` or `.` for Declination, never `:` or `FK5`, and `ms_tclean` also accepts `central_field_name` and converts it to the integer field ID for CASA) and `imsize` padded by `2.0 * pb_fwhm(nu_low, D_min)` per side; if `edge_pb_max >= 0.02` persists on retry, explicitly **grow `imsize` beyond the formula** (e.g. `+1.0 * pb_fwhm` per side, rounded up to an even `2^a * 3^b * 5^c` within available RAM) instead of re-evaluating the identical formula |
-| Nyquist sampling (11 Step 3 & 9) | `ms_image_stats` `pixels_per_beam_minor` | `>= 2.5` (prefer `>= 3.0`, derived with divisor `4`) | `< 2.5` (sub-Nyquist): retry `image-stage` with finer `cell` (`<= beam_minor_arcsec / 3.0`); NEVER coarsen `cell` below Nyquist on retry |
-| `.model` positivity (Stokes I, 11 Step 9) | `ms_image_stats`: `model_neg_to_pos_flux_ratio`, `model_neg_pixel_fraction`, `model_neg_to_pos_peak_ratio`, `model_outer_pb_flux_frac` | Predominantly positive (`model_neg_to_pos_flux_ratio < 0.25`, `model_neg_to_pos_peak_ratio < 0.25`) | Negative-dominated or surging negative `.model`: quarantine rejected image and retry `image-stage` with tighter mask/scales or revert to cleaner earlier round (programmatic check; does not require vision) |
-| Deconvolution convergence inside `PB >= 0.1` (11 Step 2 & 9) | `ms_image_stats`: `residual_out_mask_peak_snr`, `residual_in_mask_peak_snr`, `residual_in_to_out_rms_ratio`, `residual_in_model_rms_ratio` | `< 5.0`, `< 3.5`, `< 1.5`, `< 1.5` on the final masked pass | unmasked flux outside mask (`>= 5.0`) or uncleaned flux inside mask/model (`>= 3.5` or ratio `>= 1.5`): retry `image-stage` with `ms_make_mask` (`pb_level=0.1`) or Phase C deep clean (`nsigma=1.5`) BEFORE blaming calibration/RFI |
-| Outer-PB residual probe (`0 < PB < 0.1`, 11 Step 2 & 9) | `ms_image_stats`: `residual_outer_pb_peak_snr`, `residual_outer_pb_peak_pb`, `residual_outer_pb_peak_j2000` | Report always; **trigger Version-1 baby-peel probe** whenever `residual_outer_pb_peak_snr >= 20` AND science-PB RMS `> 1.3 * thermal_rms_jy` | When triggered: cross-match `(ra_deg, dec_deg)` against `ms_field_list` (if phasecal, include pointing), else retry `image-stage` to run Version-1 baby-peel probe (before/after dirty mosaic RMS) -- keep peeled MS if science-PB RMS improves, else keep unpeeled and report probe delta |
-| `residual_out_mask_rms_jy` (else `residual_rms_jy`) vs `thermal_rms_jy` (11 Step 9) | `ms_image_stats` vs `ms_radiometer_estimate` | within 2x | over 2x after deconvolution converges: "When noise is not met" below |
-| `residual_dynamic_range` (11 Step 9) | `ms_image_stats` | > 20 for a target | retry |
-| Negative clean bowl (11 Step 9) | `ms_image_stats`: `flat_noise_min_jy`, `negative_to_peak_ratio` (flat-noise `.image`) | `negative_to_peak_ratio <= 0.05` (Stokes I) | > 0.05 (severe if > 0.10): negative clean bowl; check mask/`nsigma`/threshold and `.model` positivity, retry `image-stage` with tighter masking/threshold (or run "When noise is not met" if off-source RMS > 2x) |
-| Visual PNG inspection (optional when vision available, 11 Step 9) | `Read(<prefix>.png)` from `ms_image_stats` `png_path` | Do not assume vision -- programmatic `.model` positivity and residual stats are primary; open PNG if vision is available | visible stripes, rings, or negative bowls: do not accept; run "When noise is not met" or retry `image-stage` with a concrete change |
-| `detection` label (11 Step 9) | `ms_image_stats` | report it; not a pass/fail | none |
-
-Note as `not_checked` unless the handoff gives the expected beam:
-`beam_major_arcsec` and `peak_jy` (11 Step 9).
+1. **Hygiene.** Read the `tclean` entry in `{workdir}/stage_log.jsonl` whose
+   `product` is `<target prefix>.image` (`.image.tt0` for mtmfs), not simply the
+   last line (noise-ladder Check A writes a `<phase cal>_noise` entry). Pass:
+   `converged == true` (`stopcode` 2 or 8), the delivered prefix is a masked pass
+   (not `<name>_hogbom` or `<name>_mtmfs_init`), and no rejected image is left
+   outside `{workdir}/rejected/`.
+   - `stopcode=7` -> stop and ask. Not retried.
+   - `stopcode` 1, 5, 6, or the stage crashed -> rerun `image-stage` with a named
+     change (11 Step 8 recovery list).
+2. **Measure.** `ms_image_stats(<delivered>.image.pbcor` (or `.image.tt0.pbcor`
+   / `.image.pbcor.tt0` + `.psf.tt0` for mtmfs)`, psf_path, pb_level=0.1` (or
+   user `pbmask`)`)`. Read every 11 `T.gates` row.
+3. **Input fixes (rerun `image-stage`):**
+   - `edge_pb_max >= 0.02` or `fov < extent + 4.0 * pb_fwhm(nu_low, D_min)` ->
+     `phasecenter = mosaic_groups[].bbox_center_j2000` (`psfphasecenter =
+     central_field_id` if `central_field_offset_arcmin > 0.5 * pb_fwhm`) and
+     `imsize` padded by `2.0 * pb_fwhm(nu_low, D_min)` per side. Still failing
+     -> grow `imsize` by `+1.0 * pb_fwhm` per side (even `2^a * 3^b * 5^c`,
+     within RAM). `phasecenter` / `psfphasecenter`: integer field ID or `J2000`
+     with `d/m/s` or `.` in Declination, never `:` or `FK5`; `ms_tclean` also
+     accepts `central_field_name`.
+   - `pixels_per_beam_minor < 2.5` -> finer `cell` (`<= beam_minor_arcsec / 3.0`).
+   - Never coarsen `cell`, shrink `imsize`, or raise `threshold` on a rerun.
+4. **Any other failing `T.gates` row** -> "When noise is not met" below. Do not
+   rerun `image-stage` for it.
+5. **Report:** the failing rows, the `T.report` numbers, the `detection` label,
+   and `png_reviewed` (`Read(<prefix>.png)` when vision is available).
+   `beam_major_arcsec` and `peak_jy` are `not_checked` unless the handoff gives
+   the expected beam.
 
 #### When noise is not met (MANDATORY diagnostic trigger)
 
-If ANY of these 4 conditions holds on the target image:
-1. `residual_out_mask_rms_jy` (else `residual_rms_jy`) `> 2.0 * thermal_rms_jy`, OR
-2. flat-noise `negative_to_peak_ratio > 0.05` (severe if `> 0.10`), OR
-3. `residual_out_mask_peak_snr >= 5.0`, `residual_in_mask_peak_snr >= 3.5`, `residual_in_to_out_rms_ratio >= 1.5`, or `residual_in_model_rms_ratio >= 1.5`, OR
-4. `Read(<prefix>.png)` shows visible stripes, rings, or negative bowls:
+If any `T.gates` row other than the step 3 input rows fails on the delivered
+target image, or `Read(<prefix>.png)` shows stripes, rings, or negative bowls:
 
 **MANDATORY:** `Read({orch}/noise-ladder.md)` immediately before deciding. Never
 rationalize away `thermal_rms_jy` or call `ms_report` while any condition above
@@ -383,9 +382,9 @@ With `stokes=IQUV`, also apply Stage 5's `pol_tables` check in `{orch}/checks-po
 
 Read `<prefix>_sc1.png` and record `png_reviewed` as in section 4.
 
-### 6. image, IQUV cube (`stokes=IQUV` only)
+### 6. image, IQUV continuum (`stokes=IQUV` only)
 
-Only when `stokes=IQUV`: `Read({orch}/checks-polcal-iquv.md)` and apply its Stage 6 cube check table and PNG review.
+Only when `stokes=IQUV`: apply section 4 to the IQUV image, then `Read({orch}/checks-polcal-iquv.md)` and apply its Stage 6 Stokes checks and PNG review.
 
 ## Retries and debug mode
 

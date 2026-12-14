@@ -271,12 +271,14 @@ def test_orchestrator_stage_bundles_synced_and_grant_clean():
         "calibrate.md",
         "polcal.md",
         "image.md",
-        "image_iquv.md",
         "postcal.md",
         "selfcal.md",
     }
     for name in referenced:
         assert (bundles_dir / name).is_file(), name
+    # Stage 6 is an IQUV continuum image (bundles/image.md); the cube bundle
+    # stays generated for a standalone cube request.
+    assert (bundles_dir / "image_iquv.md").is_file()
 
     assert (bundles_dir / "image.md").read_text() != (bundles_dir / "image_iquv.md").read_text()
     cal_bundle = (bundles_dir / "calibrate.md").read_text()
