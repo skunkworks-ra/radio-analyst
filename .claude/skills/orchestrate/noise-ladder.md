@@ -4,7 +4,7 @@ Read and follow this file whenever any Stage 4 trigger holds:
 `residual_out_mask_rms_jy` (else `residual_rms_jy`) `> 2.0 * thermal_rms_jy`,
 `negative_to_peak_ratio > 0.05` (severe `> 0.10`),
 `residual_out_mask_peak_snr >= 5.0` / `residual_in_mask_peak_snr >= 3.5` /
-`residual_in_to_out_rms_ratio >= 1.5`, or `Read(<prefix>.png)` shows stripes,
+`residual_in_to_out_rms_ratio >= 1.5` / `residual_in_model_rms_ratio >= 1.5`, or `Read(<prefix>.png)` shows stripes,
 rings, or negative bowls.
 
 **No bailout or rationalization on unresolved noise or bowls.** Never accept a
@@ -25,10 +25,11 @@ not be resolved.
 0. **Deconvolution convergence first (from `ms_image_stats` + `stage_log.jsonl`).**
    Before running Checks A--C, check whether deconvolution itself stalled:
    `residual_out_mask_peak_snr >= 5.0` (unmasked emission outside mask),
-   `residual_in_mask_peak_snr >= 3.5` or `residual_in_to_out_rms_ratio >= 1.5`
-   (uncleaned flux inside mask), flat-noise `negative_to_peak_ratio > 0.05`,
+   `residual_in_mask_peak_snr >= 3.5`, `residual_in_to_out_rms_ratio >= 1.5`, or
+   `residual_in_model_rms_ratio >= 1.5` (uncleaned flux inside mask or model), flat-noise `negative_to_peak_ratio > 0.05`,
    `converged` false in `stage_log.jsonl` (except `stopcode=7`, zero mask:
-   stop and ask instead), or `deconvolver` still `hogbom`. If
+   stop and ask instead), `deconvolver` still `hogbom`, or the image is the
+   Phase A seed (11 Step 2 delivery rule: never delivered). If
    any of these hold, retry `radio-analyst:image-stage` first with the concrete
    imaging fix (continue mask growth with `atrous_do=True` / `thresh_pix=4.0,
    thresh_isl=2.5`, run Phase C deep clean at `nsigma=1.5` inside the fixed
@@ -105,7 +106,7 @@ the imaging. Work down this order, one step per attempt:
    clean, bowl-free model and both pass, call `ms_verify_model({ms},
    field=<target field names>)`. The image stage writes MODEL_DATA only on a
    Phase C pass with `savemodel='modelcolumn'` (commands/image.md step 5), so a
-   Phase A or B image leaves the 1 Jy default or no model. Stop and ask if
+   Phase B image leaves the 1 Jy default or no model. Stop and ask if
    `per_field` misses a target field, any target field is `UNAVAILABLE`, or a
    `note` says `pinned at MODEL=1 Jy default` (`outside plausible band` alone is
    expected for a faint target). Otherwise run stage 5

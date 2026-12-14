@@ -43,7 +43,7 @@ See `ledger.md`.
 - 08-pband-specifics.md — VLA P-band
 - 09-polcal-execution.md — polarization
 - 10-precal-workflow.md — pre-calibration pipeline
-- 11-imaging.md — first-pass imaging
+- 11-imaging.md -- target imaging (seed pass, masked passes, delivery rule)
 - 12-selfcal.md — single-pass phase selfcal with before/after DR comparison
 - 13-postcal-rfi-flagging.md — residual clip on the primaries only + per-channel triage on the target (no clip on phase cal or target)
 
