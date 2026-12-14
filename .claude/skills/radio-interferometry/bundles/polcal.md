@@ -74,7 +74,7 @@ bash <plugin_or_repo>/scripts/plugin/run-step.sh <python> <script> --wait 240
 `<script>` is the absolute `script_path` the tool returned; `<python>` is the
 interpreter above. On first call for a script (when neither `<script>.rc` nor a
 live `<script>.pid` exists), `run-step.sh` launches `<python> <script>` detached
-under `setsid` writing `<script>.log` and `<script>.pid`, then waits up to 240 s
+in its own session (`setsid`, or `os.setsid()` where there is no `setsid` binary) writing `<script>.log` and `<script>.pid`, then waits up to 240 s
 (returning before the 5-minute prompt-cache TTL expires):
 
 - `status=done rc=0`: step succeeded; verify the expected output products exist
@@ -291,7 +291,7 @@ Do not assume multiband; decide per dataset.
   unsigned `delay_rms_ns` hides). Flag a single-SPW outlier whenever
   `|delay_ns - median_delay_ns| * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg`
   across the SPW; equivalently `|delay_ns - median_delay_ns| * spw_bw_ghz > 0.25`)
-  **AND** `|delay_ns - median_delay_ns| > 5 * MAD_spw_ns` -- this indicates
+  **AND** `|delay_ns - median_delay_ns| > 5 * MAD_spw_ns` (median and MAD taken within each baseband: SPWs whose `ms_spectral_window_list` names share a baseband token, e.g. `A0C0` vs `B0D1` in `EVLA_C#A0C0#0`; basebands carry different delays, so a median pooled across them flags the minority baseband; when the names carry no baseband token, pool all SPWs) -- this indicates
   narrowband RFI hijacked the FFT delay peak on that SPW (even at low visibility
   flag fraction). Flag the bad SPW's solutions immediately via
   `ms_flag_caltable(caltable_path='{WORKDIR}/kcross.K', mode='manual',
@@ -410,15 +410,9 @@ carries the phase calibrator's pre-fluxscale amplitudes, so applying it leaves
 the target off the flux scale. The solves in Steps 2-4 may use `gain.G` as a
 prior; the final apply may not.
 
-**Which MS receives calibrator `applycal` (5a):**
-- When `do_split=False` (`{VIS} == {FULL_MS}`), apply every calibrator (5a) and
-  target (5b) directly in place to `{FULL_MS}`.
-- Even if a helper `calibrators.ms` (`{VIS} != {FULL_MS}`) was split for
-  solving, also apply calibrator solutions (5a) to `{FULL_MS}` whenever
-  downstream inspection or deliverables expect calibrated `CORRECTED_DATA`
-  across all fields in `{FULL_MS}` (applying calibrators only to
-  `calibrators.ms` leaves calibrator `CORRECTED_DATA` uncalibrated in
-  `{FULL_MS}`).
+**Which MS receives calibrator `applycal` (5a):** always `{FULL_MS}`, the
+same MS as the target call (5b), as in 07 Step 7. A split `calibrators.ms` is
+for solving only.
 
 ```
 POLTABLES = [kcross.K, dterms.D, polangle.X]
@@ -429,7 +423,7 @@ POLINTERP = ['nearest', 'nearest', 'nearest']   # one solution each (solint='inf
 # one call per calibrator field, ALWAYS using its OWN gainfield=<calibrator field>
 # (NEVER transfer a phase cal's gain onto a distinct polarization-angle or leakage calibrator, and never leave gainfield='' on gain.fluxscaled!)
 ms_applycal(
-    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
+    ms_path    = {FULL_MS},   # always the full MS; equals {VIS} only when do_split=False
     field      = <calibrator field>,
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled] + POLTABLES,
     gainfield  = [''] * len(PRIORCALS) + ['', '', <calibrator field>] + POLFIELD,

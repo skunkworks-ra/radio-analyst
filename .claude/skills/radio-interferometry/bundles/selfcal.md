@@ -74,7 +74,7 @@ bash <plugin_or_repo>/scripts/plugin/run-step.sh <python> <script> --wait 240
 `<script>` is the absolute `script_path` the tool returned; `<python>` is the
 interpreter above. On first call for a script (when neither `<script>.rc` nor a
 live `<script>.pid` exists), `run-step.sh` launches `<python> <script>` detached
-under `setsid` writing `<script>.log` and `<script>.pid`, then waits up to 240 s
+in its own session (`setsid`, or `os.setsid()` where there is no `setsid` binary) writing `<script>.log` and `<script>.pid`, then waits up to 240 s
 (returning before the 5-minute prompt-cache TTL expires):
 
 - `status=done rc=0`: step succeeded; verify the expected output products exist
@@ -109,7 +109,7 @@ Before starting, confirm all of the following:
 | Requirement | How to verify |
 |---|---|
 | `CORRECTED_DATA` populated | `ms_workflow_status` returns `selfcal_or_done` |
-| `MODEL_DATA` populated | `ms_tclean` was run with `savemodel='modelcolumn'` |
+| `MODEL_DATA` populated | `ms_verify_model(ms_path, field=<target field names>)` lists every target field, none is `UNAVAILABLE`, and no `note` says `pinned at MODEL=1 Jy default` (a faint model reading `outside plausible band` is fine) |
 | First-pass image exists on disk | `{WORKDIR}/{imagename}.image.pbcor` present |
 | First-pass `ms_image_stats` result available | Has `rms_jy`, `dynamic_range`, `peak_jy` values |
 

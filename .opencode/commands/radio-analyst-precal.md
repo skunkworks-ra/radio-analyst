@@ -40,7 +40,7 @@ MCP tools take one arg `params`: `{"ms_path": ..., ...}`; writes log to `<workdi
 6. If `pol_scope: off` in args, run `ms_setjy(<cal_ms>, workdir, usescratch=True, execute=False)` -> run and check warnings. Else call `ms_pol_cal_conditions(<cal_ms>)` + `ms_correlator_config(<cal_ms>)` and follow bundle Step 4 (if pol in scope: exclude angle cal from `ms_setjy`, run `ms_setjy_polcal` + `ms_verify_model(polcal_fields=...)` before step 8; else `ms_setjy`). Record `pol_scope` (`on` + angle cal, or `off` + reason/tool value).
 7. `ms_refant(<cal_ms>, field=bp_field)`, one call.
 8. `ms_field_list(<cal_ms>)` -> pick `uvrange` (bundle Step 5), then `ms_initial_bandpass(<cal_ms>, bp_field, applycal_field=bp_field, ref_ant=ref_ant, workdir=workdir, priorcals=<priorcals_list>, uvrange=<uvrange>, execute=False)` -> run.
-9. `ms_verify_model(<cal_ms>, field=bp_field)` -- skip rflag if 1 Jy default; else `ms_apply_initial_rflag(<cal_ms>, workdir, field=bp_field, execute=False)` -> run.
+9. `ms_verify_model(<cal_ms>, field=bp_field)`. If its `note` says `pinned at MODEL=1 Jy default`: when `bp_field` is in `ms_setjy` `skipped_fields` (not a flux standard), call `ms_apply_initial_rflag(<cal_ms>, workdir, field=bp_field, skip_no_model=True)` (flags nothing, records the skip); otherwise STOP (setjy should have modelled a flux standard). Else `ms_apply_initial_rflag(<cal_ms>, workdir, field=bp_field, execute=False)` -> run.
 10. Gate: `ms_workflow_status(ms_path, workdir)` -- confirm `missing_precal_steps == []` and `next_recommended_step == "delay_bandpass_gain"`; report go/no-go.
 
 **Output:** per-step outcomes, warnings, `workdir` for `/calibrate`, ending with:

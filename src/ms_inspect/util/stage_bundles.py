@@ -213,9 +213,9 @@ _POSTCAL_BODY = """\
   `MSSelection` reject), and verify them with `ms_spw_amp_severity(ms_path,
   datacolumn='CORRECTED_DATA', field=<target fields>, spw=<surviving_spws>,
   workdir=workdir)`.
-- **SEFD-invariant continuum spectrum cleanliness gate:** adjacent-channel
+- **noise-scale-invariant continuum spectrum cleanliness gate:** adjacent-channel
   complex difference stats cancel smooth continuum sky emission on all
-  baselines. Gate continuum cleanliness strictly on the SEFD-invariant
+  baselines. Gate continuum cleanliness strictly on the noise-scale-invariant
   within-SPW Gaussianity metrics: `chan_diff_std_over_mad < 1.5`,
   `max_spw_chan_diff_std_over_mad < 1.8`, and `chan_diff_gt10sigma_frac < 0.001`.
   Treat bandwidth-normalized `spw_noise_density_ratio` (from

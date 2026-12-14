@@ -13,6 +13,7 @@ tools:
   ms-inspect_ms_workflow_status: true
   ms-inspect_ms_pol_cal_conditions: true
   ms-inspect_ms_field_list: true
+  ms-inspect_ms_spectral_window_list: true
   ms-inspect_ms_parallactic_angle_vs_time: true
   ms-inspect_ms_verify_model: true
   ms-inspect_ms_verify_priorcals: true
@@ -33,6 +34,7 @@ permission:
   ms-inspect_ms_workflow_status: allow
   ms-inspect_ms_pol_cal_conditions: allow
   ms-inspect_ms_field_list: allow
+  ms-inspect_ms_spectral_window_list: allow
   ms-inspect_ms_parallactic_angle_vs_time: allow
   ms-inspect_ms_verify_model: allow
   ms-inspect_ms_verify_priorcals: allow

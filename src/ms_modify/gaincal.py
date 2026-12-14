@@ -5,7 +5,8 @@ Solve for antenna-based gain calibration solutions. Covers four use cases
 driven by gaintype and calmode:
 
   gaintype='K'           → delay solutions (one per antenna per SPW)
-  gaintype='KCROSS'      → cross-hand delay (requires smodel=[1,0,1,0])
+  gaintype='KCROSS'      → cross-hand delay (omit smodel when the angle calibrator has
+                           a polarized MODEL_DATA from ms_setjy_polcal; 09 Step 2)
   gaintype='G', calmode='p'  → phase-only gains (initial phase for bandpass)
   gaintype='G', calmode='ap' → amplitude+phase gains (final gain calibration)
 

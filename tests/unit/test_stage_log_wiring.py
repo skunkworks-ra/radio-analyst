@@ -430,7 +430,7 @@ def test_rflag_measures_the_flagged_fraction(ms_and_workdir):
     script = _script_from(
         run(ms_path=str(ms), field="0", spw="", workdir=str(wd), datacolumn="corrected")
     )
-    assert _measurements(script) == [{"flagged_fraction": "_flagged"}]
+    assert _measurements(script) == [{"flagged_fraction": "_flagged", "field": "0"}]
     assert _module_level_index(script, "flagdata") < _module_level_index(script, "_record_stage")
 
 
@@ -598,7 +598,7 @@ def test_postcal_flag_measures_the_flagged_fraction(ms_and_workdir):
 
     ms, wd = ms_and_workdir
     script = _script_from(run(ms_path=str(ms), workdir=str(wd), field="0"))
-    assert _measurements(script) == [{"flagged_fraction": "_flagged"}]
+    assert _measurements(script) == [{"flagged_fraction": "_flagged", "field": "0"}]
 
 
 def test_set_intents_records_the_state_row_count(tmp_path):

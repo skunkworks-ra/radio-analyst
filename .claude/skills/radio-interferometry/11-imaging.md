@@ -1,9 +1,10 @@
-# 11 — First-Pass Imaging
+# 11 -- Target Imaging
 
 ## Purpose
 
-Guide the first-pass continuum or spectral-cube imaging after
-`CORRECTED_DATA` has been written by applycal. This is Phase 3.
+Guide continuum or spectral-cube imaging of the target after `CORRECTED_DATA`
+has been written by applycal. This is Phase 3. When a continuum image is done
+is defined once, by the delivery rule in Step 2.
 
 Self-calibration is Phase 4 and is out of scope here.
 
@@ -104,8 +105,8 @@ datacolumn='CORRECTED_DATA', field='{TARGET_FIELD}', spw='{SURVIVING_SPWS}',
 workdir={WORKDIR})` and check its sky-cancelling adjacent-channel complex
 difference metrics (`|V(ch) - V(ch-1)| / sqrt(2)` on unflagged parallel hands;
 cancels smooth extended continuum sky emission while exposing narrow-band/burst
-RFI). Gate continuum target cleanliness strictly on the SEFD-invariant
-within-SPW Gaussianity metrics below; treat bandwidth-normalized
+RFI). Gate continuum target cleanliness strictly on the noise-scale-invariant
+within-SPW Gaussianity metrics below (invariant to one common noise level only; uneven noise across the pooled SPWs or times raises `chan_diff_std_over_mad` by itself, to about 1.2 for a 2x noise spread); treat bandwidth-normalized
 `spw_noise_density_ratio` (from `chan_diff_noise_density = chan_diff_rms *
 sqrt(chan_width_hz)`) / `spw_rms_ratio` strictly as a secondary smoothness
 diagnostic (distinguishing a discontinuous single-SPW RFI jump from a smooth
@@ -167,15 +168,37 @@ Default to `'mfs'` unless the user explicitly asks for a cube.
 
 | Condition | `deconvolver` | Notes |
 |---|---|---|
-| `specmode='cube'` | `'hogbom'` | Always |
+| `specmode='cube'` | `'hogbom'` or `'multiscale'` | One pass; not covered by the delivery rule below |
 | `{FRACTIONAL_SPAN} > 0.2` (`freq_span_hz / center_freq_hz > 0.2`) | `'mtmfs'`, `nterms=2` | Wideband (uses spanned frequency range across surviving SPWs, not summed `total_bw_hz`); add `scales` for extended emission |
-| Otherwise | `'hogbom'` | Default for first-pass |
+| Otherwise | `'hogbom'` for the Phase A seed only | Masked passes (Phase B, C) use `'multiscale'`; `hogbom` is never the final deconvolver of a continuum image (delivery rule below) |
 
-**Extended emission needs a scale-sensitive deconvolver (Stokes `I` and full-Stokes `IQUV`).**
+**Delivery rule (continuum, `specmode='mfs'`, Stokes `I` or `IQUV`).**
+The one definition of done; other files point here.
+```
+1. Run Phase A (seed). Never deliver it.
+2. Run Phase B round N (N = 1 first): masked, deconvolver='multiscale'
+   ('mtmfs' with scales if FRACTIONAL_SPAN > 0.2).
+3. Read every Step 9 gate on this pass.
+4. All gates pass -> go to 7.
+5. In Phase B, Phase B stop rule not met, N < 4 -> N = N + 1, go to 2.
+6. Phase C trigger met, Phase C not run yet -> run Phase C, go to 3.
+7. Deliver the last kept pass (the Phase C rule may keep the Phase B round).
+   List every failing Step 9 gate: metric, value, threshold.
+```
+- A delivered pass needs `converged=True` (`stopcode in (2, 8)`). Converged
+  alone is not done.
+- A call fails (`ms_make_mask` or `ms_tclean` error, `status=crashed`): fix
+  and retry (`<= 2`), else stop and report. Never hand back Phase A.
+- `passes: 1` (Phase A only) is for diagnostic images such as the noise-ladder
+  calibrator check, never a delivered target image.
+- `specmode='cube'`: not covered by this rule. One pass, `hogbom` or
+  `multiscale`.
+
+**Why masked passes use a scale-sensitive deconvolver (Stokes `I` and full-Stokes `IQUV`).**
 Hogbom models the sky as point components; on emission much larger than the
 beam (a supernova remnant, a radio halo, a nearby galaxy) it leaves the
 extended flux in the residual and the RMS reads high. That is a modelling
-failure, not noise. When the source is known or seen to be extended, use
+failure, not noise. Masked passes use
 `deconvolver='multiscale'` with scales `round(k * B)` for `k = 0, 1, 3, 5`,
 where `B = beam_major_arcsec / {CELL}` from the Phase A seed pass (0 is a point
 component). **`deconvolver='multiscale'` works with `stokes='IQUV'` as well as
@@ -206,9 +229,8 @@ Stokes `I` or `IQUV`), separate masking from deep cleaning into three
 physics-driven phases instead of stopping after an arbitrary fixed pass count:
 
 1. **Phase A -- Initial shallow seed pass (`usemask='pb'`, `savemodel='none'`):**
-   Phase A is **strictly a seed pass** to measure the restoring beam / `scales`
-   and seed the first PyBDSF mask -- never deliver Phase A as the final science
-   image when extended structure or elevated residuals remain. Run the first
+   The seed of the delivery rule above: it measures the restoring beam /
+   `scales` and seeds the first PyBDSF mask, and is never delivered. Run the first
    `hogbom` (or `mtmfs`, `nterms=2`, `specmode='mfs'` when
    `fractional_span > 0.2` and `stokes='I'`) pass (`<name>_hogbom` or
    `<name>_mtmfs_init`) with `datacolumn={DATACOLUMN}`,
@@ -226,7 +248,8 @@ physics-driven phases instead of stopping after an arbitrary fixed pass count:
    pb_level=0.1)` on it (for `mtmfs`, use the `.pbcor` image on disk:
    `.image.tt0.pbcor` or `.image.pbcor.tt0`, plus `.psf.tt0`).
 2. **Phase B -- Adaptive mask-growing passes (`usemask='user'`, `savemodel='none'`
-   on intermediate passes, safety cap 4 rounds, early stop on convergence):**
+   on intermediate passes, at least 1 round, safety cap 4 rounds, stop when mask
+   growth stops as below):**
    - Build or update the mask on the flat-noise `.image` (or `.image.tt0` for
      `mtmfs`; never `.pbcor`) via `ms_make_mask(image_path=<prev>.image[.tt0],
      mask_path=<name>_rN.mask, prior_mask=<prev_mask if N>1 else None>,
@@ -319,26 +342,16 @@ keeping the clean boundary inside the primary beam:
   `residual_outer_pb_peak_j2000` (measured in `0 < PB < pb_level`) to detect
   offending outer-PB sources.
 
-**Quick-look seed (`usemask='pb'`, `hogbom`) pass vs. Delivered Noise-Limited Science Image.**
-An initial shallow `usemask='pb'` pass (Phase A) is **strictly a seed / quick-look
-image** -- NEVER deliver it as the final science image when extended structure,
-uncleaned source flux, or elevated residual-to-off-source RMS remains (applies
-equally to Stokes `I` and full-Stokes `IQUV`). Before declaring target imaging
-complete, ALL THREE criteria below must be met:
-- **(a) Hard convergence:** `converged == True` (`stopcode in (2, 8)`) on the
-  final delivered image.
-- **(b) Masked deep clean required when quick-look is not noise-limited:** Run
-  Phase B (`ms_make_mask` + `usemask='user'` with `deconvolver='multiscale'` /
-  `mtmfs`, plus Phase C if needed) whenever the initial pass shows extended
-  emission, `residual_in_model_rms_ratio > 1.5` (or
-  `residual_in_to_out_rms_ratio > 1.5`), **OR** `residual_rms_jy > 1.3 * thermal_rms_jy`.
-  Do NOT stop after Phase A just because `usemask='pb'` converged (`stopcode=8`).
-- **(c) Quantitative outer-PB baby-peel probe trigger:** Whenever
-  `residual_outer_pb_peak_snr >= 20` **AND** science-PB RMS (`residual_out_mask_rms_jy`,
-  else `residual_rms_jy`) `> 1.3 * thermal_rms_jy`, run the Version-1 baby-peel
-  probe below (compare science-PB dirty mosaic RMS before vs. after peeling):
-  keep the peeled MS and re-image if science-PB RMS improves, otherwise keep the
-  unpeeled image and report the measured before/after probe delta.
+**When imaging is complete:** the delivery rule above, with the Step 9 gates
+read on the final masked pass. `stopcode=7` (zero mask, nothing to deconvolve)
+is its own outcome: do not retry, stop and report it.
+
+**Quantitative outer-PB baby-peel probe trigger:** Whenever
+`residual_outer_pb_peak_snr >= 20` **AND** science-PB RMS (`residual_out_mask_rms_jy`,
+else `residual_rms_jy`) `> 1.3 * thermal_rms_jy`, run the Version-1 baby-peel
+probe below (compare science-PB dirty mosaic RMS before vs. after peeling):
+keep the peeled MS and re-image if science-PB RMS improves, otherwise keep the
+unpeeled image and report the measured before/after probe delta.
 
 **Outer-PB Offending Source Workflow (phasecal inclusion, outlier fields, and baby peeling).**
 Uncleaned sources outside `PB >= 0.1` are common and are NOT a failure by
@@ -767,13 +780,14 @@ for `mtmfs`) exists on disk before calling `ms_image_stats` or reporting.
      `edge_pb_max >= 0.02`, missing/off-center `phasecenter`, or undersized
      `imsize < extent + 4.0 * pb_fwhm(min_freq)` and `pixels_per_beam_minor < 2.5`;
      (b) confirm target `CORRECTED_DATA` on `spw={SURVIVING_SPWS}` passed the
-     Step 0.5 SEFD-invariant spectrum gate (`chan_diff_std_over_mad < 1.5`,
+     Step 0.5 noise-scale-invariant spectrum gate (`chan_diff_std_over_mad < 1.5`,
      `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`);
      (c) switch to a tight PyBDSF mask (`ms_make_mask` inside `PB >= 0.1` +
      `usemask='user'`, keeping Phase A shallow at `nsigma=5.0` on wideband
      `mtmfs` mosaics).
   4. **Failed-convergence recovery retry cap:** Cap *failed-convergence recovery
-     retries* (`stopcode not in (2, 8)`) at **`<= 2`** per `image-stage`
+     retries* (`stopcode not in (2, 7, 8)`; `stopcode=7` is never retried:
+     stop and report) at **`<= 2`** per `image-stage`
      invocation (separate from normal Phase A -> Phase B up to 4 mask-grow
      rounds -> Phase C progression), and **`<= 3`** orchestrator `image` stage
      retries. If still failing after 2 recovery attempts, STOP and report the
@@ -821,18 +835,21 @@ from `ms_image_stats` on every round. If vision is available, also open `png_pat
 with Read to inspect inside the PB contour and outer PB for bowls, stripes,
 rings, and edge artefacts.
 
-Quality gates (every delivered target image MUST report and verify all convergence gates):
+Quality gates for the Step 2 delivery rule. Read every row with a threshold
+on each masked pass. While a masked pass is left, follow "Action if not met".
+When none is left, list the failing rows with the delivered pass.
+(`residual_outer_pb_peak_*` is a diagnostic with its own trigger.)
 
 | Metric | Expected | Action if not met |
 |---|---|---|
-| `tclean` convergence (`stage_log.jsonl`) | `converged == True` (`stopcode` is `2` or `8`) | **HARD FAIL** on `stopcode=1`, `5`, or `6`: NEVER deliver (`tclean.py` auto-quarantines `stopcode in (5, 6)` to `{WORKDIR}/rejected/`). Fix root cause (`phasecenter = bbox_center_j2000`, `fov >= extent + 4.0 * pb_fwhm(min_freq)`, `pixels_per_beam_minor >= 2.5`, clean `spw={SURVIVING_SPWS}` spectrum, shallow Phase A `nsigma=5.0` + tight PyBDSF `usemask='user'` mask inside `PB >= 0.1`, or higher `niter`) -- NEVER coarsen `cell`, shrink `imsize`, or raise `threshold` above `~3--5x` rms to mask divergence |
+| `tclean` convergence (`stage_log.jsonl`) | `converged == True` (`stopcode` is `2` or `8`) | **`stopcode=7`** (zero mask, nothing to deconvolve): not retried; stop and report. **HARD FAIL** on `stopcode=1`, `5`, or `6`: NEVER deliver (`tclean.py` auto-quarantines `stopcode in (5, 6)` to `{WORKDIR}/rejected/`). Fix root cause (`phasecenter = bbox_center_j2000`, `fov >= extent + 4.0 * pb_fwhm(min_freq)`, `pixels_per_beam_minor >= 2.5`, clean `spw={SURVIVING_SPWS}` spectrum, shallow Phase A `nsigma=5.0` + tight PyBDSF `usemask='user'` mask inside `PB >= 0.1`, or higher `niter`) -- NEVER coarsen `cell`, shrink `imsize`, or raise `threshold` above `~3--5x` rms to mask divergence |
 | `edge_pb_max` + geometric FOV padding (`ms_image_stats` + Step 4) | `edge_pb_max < 0.02` **AND** `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)` (single-pointing: `>= 4.0 * pb_fwhm(nu_low, D_min)`, tapered `1.15 * lambda / D_min`) | Both checks are required together: a border sitting in the 1st PB null reads `edge_pb_max == 0.0` while STILL wrapping the 1st positive sidelobe toroidally across the FFT boundary! First ensure `phasecenter = mosaic_groups[].bbox_center_j2000` and `imsize` covers `extent + 4.0 * pb_fwhm`; if `edge_pb_max >= 0.02` persists on retry, **grow `imsize` beyond the formula** (e.g. `+1.0 * pb_fwhm` per side, rounded up to the next even `2^a * 3^b * 5^c` within available RAM) rather than re-evaluating the identical formula |
 | `pixels_per_beam_minor` (`ms_image_stats`) | `>= 2.5` (prefer `>= 3.0`, derived with divisor `4` in Step 3) | `< 2.5` is sub-Nyquist (causes clean oscillation / peak bias): re-image with finer `cell` (`<= beam_minor_arcsec / 3.0`, never coarsen `cell` on retry) |
 | `.model` positivity (Stokes I: `model_neg_to_pos_flux_ratio`, `model_neg_pixel_fraction`, `model_neg_to_pos_peak_ratio`, `model_outer_pb_flux_frac`) | Predominantly positive (`model_neg_to_pos_flux_ratio < 0.25`, `model_neg_to_pos_peak_ratio < 0.25`, `model_outer_pb_flux_frac` small) | Surging negative model flux/components: stop deepening, tighten mask or drop overly large `scales`, or keep the cleaner earlier round (never subtract or deliver a negative-dominated Stokes I model) |
 | `residual_out_mask_peak_snr` | `< 5.0` (masked pass, inside `PB >= 0.1`) | `>= 5.0`: unmasked emission remains inside `PB >= 0.1`; grow mask via `ms_make_mask(..., pb_level=0.1, prior_mask=...)` (enable `atrous_do=True` / `thresh_pix=4.0, thresh_isl=2.5` if diffuse) and re-image |
 | `residual_outer_pb_peak_snr`, `residual_outer_pb_peak_pb`, `residual_outer_pb_peak_j2000` (`0 < PB < 0.1`) | Diagnostic (uncleaned outer-PB sources are normal; probe required when `>= 20` AND science-PB RMS `> 1.3 * thermal_rms_jy`) | If `residual_outer_pb_peak_snr >= 20` AND `residual_out_mask_rms_jy` (else `residual_rms_jy`) `> 1.3 * thermal_rms_jy`: (1) cross-match `(ra_deg, dec_deg)` against `ms_field_list` (if phasecal, include pointing), else (2) run the Version-1 baby-peel probe (before/after dirty mosaic RMS) -- keep the peeled MS and re-image if science-PB RMS improves, otherwise keep unpeeled and report the probe delta |
-| `residual_in_mask_peak_snr`, `residual_in_to_out_rms_ratio`, `residual_in_model_rms_ratio` | `< 3.5` and `< 1.5` (near `1.0`, checked even on `usemask='pb'` passes via `residual_in_model_rms_ratio`) | Above `1.5` on Phase A (`usemask='pb'`): quick-look only -- MUST run Phase B masked deep clean (`ms_make_mask` + `usemask='user'`). Above either on a masked pass: run Phase C deep clean inside the fixed mask (`nsigma=1.5`, `threshold = max(2 * thermal_rms_jy, 1.5 * residual_out_mask_rms_jy)`) |
-| `residual_out_mask_rms_jy` (else `residual_rms_jy`) | Within 2x of `thermal_rms_jy` | > 2x after deconvolution converges: separate outer-PB sidelobes, calibration, residual RFI, and self-cal/confusion causes below; do not ship unresolved or dismiss `thermal_rms_jy` as "optimistic" without testing a point-source calibrator |
+| `residual_in_mask_peak_snr`, `residual_in_to_out_rms_ratio`, `residual_in_model_rms_ratio` | `< 3.5` and `< 1.5` (near `1.0`, checked even on `usemask='pb'` passes via `residual_in_model_rms_ratio`) | Phase A is never delivered (Step 2 delivery rule), so read this row on masked passes. Above either: run Phase C deep clean inside the fixed mask (`nsigma=1.5`, `threshold = max(2 * thermal_rms_jy, 1.5 * residual_out_mask_rms_jy)`) |
+| `residual_out_mask_rms_jy` (else `residual_rms_jy`) | Within 2x of `thermal_rms_jy` | > 2x after deconvolution converges: separate outer-PB sidelobes, calibration, residual RFI, and self-cal/confusion causes below; do not report it as resolved or dismiss `thermal_rms_jy` as "optimistic" without testing a point-source calibrator |
 | `residual_dynamic_range` | > 100 for calibrators; > 20 for typical targets | < 20: imaging artefacts dominant; check PSF sidelobes |
 | `flat_noise_min_jy`, `negative_to_peak_ratio` | `negative_to_peak_ratio` <= 0.05 (Stokes I, flat-noise `.image` inside PB >= `pb_level`) | > 0.05 (severe if > 0.10): negative clean bowl from over-cleaning unmasked noise, too-low threshold, or missing short spacings; verify mask and `nsigma`, re-image with tighter masking/threshold before self-cal or shipping |
 | `beam_major_arcsec` | Close to `lambda/max_baseline_m * (180*3600/pi)` | Large deviation: uv coverage gaps or flagging holes |
@@ -840,7 +857,7 @@ Quality gates (every delivered target image MUST report and verify all convergen
 
 When `residual_out_mask_rms_jy` (or `residual_rms_jy` if unmasked) exceeds 2x
 the radiometer estimate (including > 3x), do not assume a single cause, do not
-dismiss `thermal_rms_jy` as "optimistic", and do not ship the image unresolved.
+dismiss `thermal_rms_jy` as "optimistic", and do not report it as resolved.
 First verify deconvolution converged (`converged == True`, `stopcode in (2, 8)`,
 `residual_out_mask_peak_snr < 5.0`, `residual_in_mask_peak_snr < 3.5`,
 `residual_in_to_out_rms_ratio < 1.5`, `.model` predominantly positive,

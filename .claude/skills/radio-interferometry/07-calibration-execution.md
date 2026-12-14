@@ -5,7 +5,7 @@
 This document guides the full calibration solve sequence after the pre-calibration
 workflow (skill 10) has produced a clean calibrators.ms with CORRECTED populated.
 
-Sequence: initial phase → delay → bandpass → gain (flux) → gain (phase, append)
+Sequence: initial phase → delay → bandpass → gain (one solve, all calibrators)
 → fluxscale → quality gate → applycal per field type.
 
 ## Execution protocol
@@ -109,8 +109,7 @@ substitute standard. Supply `manual_flux={'<field>': {'fluxdensity': [I,Q,U,V],
 | Initial phase (G0) | `'int'` | — | Per-integration; removes time-variable phase decorrelation before BP solve |
 | Delay (K) | `'inf'` | `'scan'` | One delay per antenna over all time; delay is quasi-static |
 | Bandpass (B) | `'inf'` | `'scan'` | One BP solution over all scans on the BP calibrator |
-| Gain flux cal (G) | `'inf'` | — | One solution per scan; preserves scan-level structure |
-| Gain phase cal (G, append) | `'inf'` | — | Same; appended to the same table |
+| Gain, all calibrators (G) | `'inf'` | — | One solution per scan per calibrator, one call, one table (Step 4); preserves scan-level structure |
 
 For VLA P-band, the ionosphere varies on timescales of seconds — see 08-pband-specifics.md
 for P-band-specific solint overrides.
@@ -160,16 +159,21 @@ flag the bad data by hand (next subsection); do not force `mode='rflag'` unless
 the counts justify it. Bandpass and D-term tables vary along frequency and are
 not affected.
 
-### Dead antenna: lost in G0 and K, flag it everywhere
+### Dead antenna: lost in G0 and K, flag it on the bandpass field
 
 After the K solve, compare `antennas_lost` from the G0 and K
-`ms_calsol_stats`. An antenna in both lists has no solution in either table,
-on any field: it is dead for this observation. If more than 3 antennas are in
-both, stop and report; do not flag. Otherwise, before the bandpass solve, flag
-each one on `{VIS}` and on `{FULL_MS}`, all fields and times:
+`ms_calsol_stats`. G0 and K are both solved on `{BP_FIELD}` only, so an
+antenna in both lists has no solution during the bandpass scans. That does not
+show it is dead for the whole observation: it may have joined late or been
+stowed during those scans only. If more than 3 antennas are in both, stop and
+report; do not flag. Otherwise, before the bandpass solve, flag each one on
+`{VIS}` and on `{FULL_MS}`, on the bandpass field only:
 `ms_flag_data(ms_path=<each>, workdir={WORKDIR}, antenna=<name>,
-reason="<name> in antennas_lost of G0 and K", execute=True)` (both calls record
-automatically to `stage_log.jsonl`). Do not re-solve.
+field={BP_FIELD}, reason="<name> in antennas_lost of G0 and K (bandpass field)",
+execute=True)` (both calls record automatically to `stage_log.jsonl`). Do not
+re-solve. If the antenna is dead on the other fields too, the gain solve (G,
+all calibrators) loses it as well, and target applycal with
+`applymode='calflag'` flags its target rows where no solution exists.
 
 An antenna lost in only some tables (G0 or K alone, or first at B or G) is not
 flagged here: applycal (`applymode='calflag'`) flags its data where it has no
@@ -342,10 +346,10 @@ ms_calsol_stats(caltable_path = {WORKDIR}/delay.K)
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
 | `delay_ns[ant]` / `delay_abs_max_ns` | all antennas | abs value < 30 ns | > 50 ns on one antenna -> hardware or cabling problem; note in summary |
-| `delay_median_ns[spw, field=0]` & `delay_rms_ns[spw, field=0]` (cross-SPW phase-turn check) | all SPWs | No single-SPW outlier with `max(\|delay_median_ns[spw] - med_spw(delay_median_ns)\|, \|delay_rms_ns[spw] - med_spw(delay_rms_ns)\|) * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg` across the SPW; equivalently `* spw_bw_ghz > 0.25`) AND `> 5 * MAD_spw_ns` (checks BOTH signed median shift and symmetric antenna-scatter RMS blowup, since `gaintype='K'` antenna delays around `refant` have both signs) | Single-SPW outlier exceeding both `0.25` cycles across the SPW and `5 * MAD_spw_ns` -> narrowband RFI hijacked the FFT delay peak (even at low visibility flag fraction); flag that SPW's solutions via `ms_flag_caltable(caltable_path='{WORKDIR}/delay.K', mode='manual', spw='<bad_spw>', reason=...)` or flag the RFI visibilities and re-solve / exclude that SPW |
+| `delay_median_ns[spw, field=0]` & `delay_rms_ns[spw, field=0]` (cross-SPW phase-turn check) | all SPWs | No single-SPW outlier with `max(\|delay_median_ns[spw] - med_spw(delay_median_ns)\|, \|delay_rms_ns[spw] - med_spw(delay_rms_ns)\|) * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg` across the SPW; equivalently `* spw_bw_ghz > 0.25`) AND `> 5 * MAD_spw_ns` (median and MAD taken within each baseband: SPWs whose `ms_spectral_window_list` names share a baseband token, e.g. `A0C0` vs `B0D1` in `EVLA_C#A0C0#0`; basebands carry different delays, so a median pooled across them flags the minority baseband; when the names carry no baseband token, pool all SPWs) (checks BOTH signed median shift and symmetric antenna-scatter RMS blowup, since `gaintype='K'` antenna delays around `refant` have both signs) | Single-SPW outlier exceeding both `0.25` cycles across the SPW and `5 * MAD_spw_ns` -> narrowband RFI hijacked the FFT delay peak (even at low visibility flag fraction); flag that SPW's solutions via `ms_flag_caltable(caltable_path='{WORKDIR}/delay.K', mode='manual', spw='<bad_spw>', reason=...)` or flag the RFI visibilities and re-solve / exclude that SPW |
 | `overall_flagged_frac` | scalar | < 0.10 | > 0.10 → check WIDE_CHANNELS selection |
 | `outliers.low_snr` | — | — | not reported for delay tables: CASA writes no solution SNR for K |
-| `antennas_lost` | list | empty | also in G0's list → flag it everywhere now (Dead antenna, above), no re-solve; only here → note it |
+| `antennas_lost` | list | empty | also in G0's list → flag it on `{BP_FIELD}` now (Dead antenna, above), no re-solve; only here → note it |
 
 VLA typically shows delays within ±5 ns after a recent configuration change.
 Delays of ±200+ ns on any antenna may indicate a polarization feed swap — escalate.
@@ -386,7 +390,7 @@ ms_calsol_stats(caltable_path = {WORKDIR}/bandpass.B)
 
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
-| `overall_flagged_frac` | scalar | < 0.10 | 0.10-0.20 -> note; > 0.20 -> loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries) |
+| `overall_flagged_frac` | scalar | < 0.10 | 0.10-0.20 -> note; > 0.20 -> loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries; in an orchestrated reduction no stage runs these, so stop and ask) |
 | `n_antennas_lost` | scalar | <= 1 | 2-3 -> check refant and bp_field; > 3 -> hard stop |
 | `phase_rms_deg[ant]` | all antennas | < 10 deg | 10-30 deg -> warn; > 30 deg -> delay solve likely failed; re-run Step 2. On a single-solution bandpass `phase_rms_axis` is `channel`: scatter across the band about the mean, so a leftover delay slope shows here |
 | `amp_mean[ant]`, `amp_std[ant]` | all antennas | consistent across array, low scatter | Large mid-band excursions show in `outliers.amp_outliers` (call `ms_calsol_stats_detail` on named antennas); edge roll-off is normal |
@@ -543,7 +547,7 @@ place will bias the fluxscale transfer.
 
 | Field | Index | Threshold | Action if exceeded |
 |---|---|---|---|
-| `overall_flagged_frac` | scalar | < 0.08 | 0.08–0.15 → note; > 0.15 → loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries) |
+| `overall_flagged_frac` | scalar | < 0.08 | 0.08–0.15 → note; > 0.15 → loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries; in an orchestrated reduction no stage runs these, so stop and ask) |
 | `n_antennas_lost` | scalar | ≤ 1 | > 3 → check data quality and refant |
 | `amp_std[ant]` / `outliers.amp_reference` | all cals | < 5% of `amp_mean` | > 15% -> suspect antenna or RFI (call `ms_calsol_stats_detail` on outlying antennas) |
 | `phase_rms_deg[ant]` | all cals | < 20 deg | > 45 deg -> ionospheric or bad data |
@@ -681,11 +685,11 @@ Advance to applycal only when all of the following hold:
 | BP flagged fraction | < 0.20 |
 | Gain flagged fraction | < 0.15 |
 | Antennas lost | ≤ 3 |
-| Every antenna in `antennas_lost` of both G0 and K | flagged on `{VIS}` and `{FULL_MS}` (Dead antenna) |
+| Every antenna in `antennas_lost` of both G0 and K | flagged on `{BP_FIELD}` in `{VIS}` and `{FULL_MS}` (Dead antenna) |
 | fluxscale derived flux density | 1-Jy-default transfer calibrators (phase cals): not an order of magnitude off `flux_estimate` (> 20% off: check priorcals and flux cal model, then proceed); pre-modeled calibrators with a physical `setjy`/`setjy_polcal` model in `MODEL_DATA`: dimensionless $S_{\text{obs}}/S_{\text{model}} \approx 1.0$ is expected (NOT a `~10x low` failure) |
 | `gain.fluxscaled` exists on disk | confirmed |
 
-If BP or gain flagged fraction exceeds threshold: loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries).
+If BP or gain flagged fraction exceeds threshold: loop back to RFI excision (10 Steps 2 and 8; 13 Step 1 on the primaries; in an orchestrated reduction no stage runs these, so stop and ask).
 More RFI excision in the DATA column is needed before the solutions will be usable.
 
 If `n_antennas_lost > 3`: stop and report, naming the lost antennas and the
@@ -702,8 +706,10 @@ sets across all stacked tables — not any single table's set. Each table can pa
 own `n_antennas_lost ≤ 3` gate while the intersection still collapses (observed in
 practice: a target applycal reduced to a 5-antenna intersection). Nothing else in this
 workflow intersects the sets, so the collapse is otherwise silent until it shows up as
-gutted CORRECTED data — by which point the FLAG damage is done and there is no
-flagversions rollback in this build.
+gutted CORRECTED data — by which point the FLAG damage is done. Each applycal
+with `flagbackup=True` (7a, 7c; 7b runs with `flagbackup=False` and saves none) saves a flag version in `<ms>.flagversions`, so the
+recovery is restoring that version (`flagmanager(mode='restore')`), not a
+re-split.
 
 Compute the intersection explicitly before applycal:
 
@@ -771,21 +777,19 @@ target. Read `per_field.flag_fraction`.
 One fully lost antenna of 26 adds about 4 points, so it does not trip this
 check; `ms_calsol_stats` `antennas_lost` names it.
 
-**Which MS receives calibrator `applycal` (7a and 7b):**
-- When precal ran in-place (`do_split=False`, so `{VIS} == {FULL_MS}`), every
-  calibrator call (7a, 7b) and target call (7c) runs directly on `{FULL_MS}`.
-- Even when a helper `{WORKDIR}/calibrators.ms` (`{VIS} != {FULL_MS}`) was
-  split for solving, also apply the calibrator calls (7a, 7b) to `{FULL_MS}`
-  whenever downstream inspection, imaging (e.g. point-source phase-calibrator
-  check), or deliverables expect calibrated `CORRECTED_DATA` across all fields
-  in `{FULL_MS}` -- applying calibrators only to `calibrators.ms` leaves
-  calibrator `CORRECTED_DATA` uncalibrated in `{FULL_MS}`.
+**Which MS receives calibrator `applycal` (7a and 7b):** always `{FULL_MS}`,
+the same MS as the target call (7c). When precal ran in-place (`do_split=False`)
+that is also `{VIS}`. When `{WORKDIR}/calibrators.ms` was split for solving, it
+is used for solving only: the orchestrator's coherence checks on the
+phase calibrator, the noise-ladder calibrator image and the deliverables all
+read `CORRECTED_DATA` from `{FULL_MS}`. Run `ms_flag_summary` before and after
+each call on `{FULL_MS}`.
 
 ### 7a — Flux calibrator
 
 ```
 ms_applycal(
-    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
+    ms_path    = {FULL_MS},   # always the full MS; equals {VIS} only when do_split=False
     field      = {FLUX_FIELD},
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled],
     gainfield  = [''] * len(PRIORCALS) + ['', '', {FLUX_FIELD}],
@@ -808,7 +812,7 @@ calibrator's gain onto another calibrator, and never leave `gainfield=''` for
 
 ```
 ms_applycal(
-    ms_path    = {FULL_MS},   # equals {VIS} when do_split=False; also apply to {VIS} if inspecting a split calibrators.ms
+    ms_path    = {FULL_MS},   # always the full MS; equals {VIS} only when do_split=False
     field      = <cal>,
     gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled],
     gainfield  = [''] * len(PRIORCALS) + ['', '', <cal>],
@@ -890,5 +894,5 @@ solves replace them.
 Once Step 7c target `applycal` completes and `ms_workflow_status` advances past
 `applycal_target`:
 - If polarization calibration is in scope: **Read `09-polcal-execution.md` and call `ms_pol_cal_conditions`** before calling `ms_polcal` (use `leakage_calibrator` + `recommended_df_poltype` for `Df`/`Df+QU` and `pol_angle_calibrator` for `Xf`; never guess polarization calibrator roles from memory).
-- **Mandatory pre-imaging continuum target spectrum gate (NEVER skip on continuum SPWs, `specmode='mfs'`; exempt spectral-line / maser SPWs and rest-frequency line windows):** BEFORE calling `ms_tclean` on continuum target SPWs, you MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<target fields>, spw=<surviving_spws or ''>)` and confirm the SEFD-invariant within-SPW Gaussianity metrics are clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; treat bandwidth-normalized `spw_noise_density_ratio` / `spw_rms_ratio` strictly as a secondary smoothness diagnostic for discontinuous single-SPW jumps vs smooth `T_sys(nu)` / atmospheric / sky-temperature gradients). If ANY primary metric exceeds threshold on continuum SPWs, run bounded `postcal` (`<= 2` `ms_apply_rflag(..., spw=<continuum_spws>)` rounds on continuum SPWs only, `datacolumn='corrected'`, never amplitude-clipping targets, never running automatic `freqdev` `rflag` or `surviving_spws` dropping on spectral-line / maser SPWs, and never destructively flagging whole SPWs) and RE-RUN `ms_spw_amp_severity(..., spw=<surviving_spws>)` to verify the surviving continuum SPWs are clean BEFORE calling `ms_tclean`.
+- **Mandatory pre-imaging continuum target spectrum gate (NEVER skip on continuum SPWs, `specmode='mfs'`; exempt spectral-line / maser SPWs and rest-frequency line windows):** BEFORE calling `ms_tclean` on continuum target SPWs, you MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<target fields>, spw=<surviving_spws or ''>)` and confirm the noise-scale-invariant within-SPW Gaussianity metrics are clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; treat bandwidth-normalized `spw_noise_density_ratio` / `spw_rms_ratio` strictly as a secondary smoothness diagnostic for discontinuous single-SPW jumps vs smooth `T_sys(nu)` / atmospheric / sky-temperature gradients). If ANY primary metric exceeds threshold on continuum SPWs, run bounded `postcal` (`<= 2` `ms_apply_rflag(..., spw=<continuum_spws>)` rounds on continuum SPWs only, `datacolumn='corrected'`, never amplitude-clipping targets, never running automatic `freqdev` `rflag` or `surviving_spws` dropping on spectral-line / maser SPWs, and never destructively flagging whole SPWs) and RE-RUN `ms_spw_amp_severity(..., spw=<surviving_spws>)` to verify the surviving continuum SPWs are clean BEFORE calling `ms_tclean`.
 - **Read `11-imaging.md`** before calling `ms_tclean` for any target or calibrator imaging (never guess `specmode`, `deconvolver`, `cell`, `imsize`, `gridder`, `threshold`, `nsigma`, `pblimit`, `pbmask`, or masking parameters from memory).

@@ -535,7 +535,8 @@ def test_hook_skips_quietly_when_env_lacks_ms_create(tmp_path, plugin_env, scrip
     (_data(plugin_env) / "env.prefix").write_text(f"{venv}\n")
     proc = _run_hook(script, plugin_env)
     assert proc.returncode == 0
-    assert proc.stderr == ""
+    # Skipped, but not silently: one line on stderr names the cause.
+    assert "ms_create is not importable" in proc.stderr
 
 
 @pytest.mark.parametrize("script", sorted(_HOOK_MODULES))
