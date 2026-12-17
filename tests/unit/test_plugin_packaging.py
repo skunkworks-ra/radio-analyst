@@ -368,7 +368,7 @@ def test_section3_command_and_skill_argument_and_grant_fixes():
     assert "ms_residual_stats" not in img_cmd
 
     orch = (REPO_ROOT / ".claude" / "skills" / "orchestrate" / "SKILL.md").read_text()
-    assert ":123 opacity row" in orch
+    assert "T.priorcals" in orch
     assert "(12:217-224)" in orch
 
 

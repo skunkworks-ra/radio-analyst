@@ -12,6 +12,7 @@ tools:
   "ms-create_*": false
   ms-inspect_ms_workflow_status: true
   ms-inspect_ms_field_list: true
+  ms-inspect_ms_elevation_vs_time: true
   ms-inspect_ms_verify_import: true
   ms-modify_ms_set_intents: true
   ms-modify_ms_apply_preflag: true
@@ -22,6 +23,7 @@ tools:
   ms-inspect_ms_correlator_config: true
   ms-modify_ms_setjy_polcal: true
   ms-inspect_ms_verify_model: true
+  ms-inspect_ms_verify_caltables: true
   ms-inspect_ms_refant: true
   ms-modify_ms_initial_bandpass: true
   ms-modify_ms_apply_initial_rflag: true
@@ -35,6 +37,7 @@ permission:
   "ms-create_*": deny
   ms-inspect_ms_workflow_status: allow
   ms-inspect_ms_field_list: allow
+  ms-inspect_ms_elevation_vs_time: allow
   ms-inspect_ms_verify_import: allow
   ms-modify_ms_set_intents: allow
   ms-modify_ms_apply_preflag: allow
@@ -45,6 +48,7 @@ permission:
   ms-inspect_ms_correlator_config: allow
   ms-modify_ms_setjy_polcal: allow
   ms-inspect_ms_verify_model: allow
+  ms-inspect_ms_verify_caltables: allow
   ms-inspect_ms_refant: allow
   ms-modify_ms_initial_bandpass: allow
   ms-modify_ms_apply_initial_rflag: allow

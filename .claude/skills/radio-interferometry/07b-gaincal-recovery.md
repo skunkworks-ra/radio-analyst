@@ -36,7 +36,7 @@ OR has no usable solutions (`n_antennas_lost == n_antennas` or `overall_flagged_
    ms_flag_summary(ms_path={VIS}, field={FLUX_FIELD})
    ```
    - If > 50% of the data is flagged → escalate to **Pre-flagging review**
-     (10-precal-workflow.md Steps 2 and 8)
+     (10-precal-workflow.md Steps 2 and 7)
    - If < 50% but still high (30–50%) → gaincal may have failed due to insufficient SNR
      → Try **Retry option A** below
 

@@ -129,8 +129,8 @@ Find them once from context; the stages do not search for them.
 |---|---|---|---|
 | 0 | import (when starting from `sdm_path`) | `radio-analyst:import-stage` | `sdm_path=<asdm_dir> workdir=<workdir>` (plus `ms_name:`, `spw:`, or `spw_mode: continuum\|all` if requested) |
 | 1 | inspect | `radio-analyst:inspect-stage` | `<ms_path>` |
-| 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` when `stokes=I`; no `pol_scope` line when `stokes=IQUV`, so precal decides |
-| 3 | calibrate | `radio-analyst:calibrate-stage` | `<ms_path> workdir=<workdir>` |
+| 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` when `stokes=I` (omit when `stokes=IQUV` so precal decides), plus explicit user `spw:` if requested (orchestrated runs always split `calibrators.ms`) |
+| 3 | calibrate | `radio-analyst:calibrate-stage` | `<ms_path> workdir=<workdir>` (plus explicit user `spw:` if requested) |
 | 3b | polcal (`stokes=IQUV` only) | `radio-analyst:polcal-stage` | `<ms_path> workdir=<workdir>`, `angle_cal: <the precal handoff's angle_cal>` (plus any user `spw:` / `constraints:`) |
 | 3c | postcal (pre-imaging, when section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>` |
 | 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
@@ -184,9 +184,9 @@ SKILL EXCERPT FILE: <path>
 
 ## Checks after each stage
 
-Each row cites the radio-interferometry skill text it comes from (file:line).
+Each row cites the radio-interferometry skill text it comes from.
 Run the tool yourself with the arguments named; do not take the value from the
-handoff. `{cal}` is `{workdir}/calibrators.ms`; `{ms}` is the MS you were given.
+handoff. `{cal}` is `{workdir}/calibrators.ms` when `ms_workflow_status.calibrators_ms_present == true`, else `{ms}` (in-place `do_split=False`); `{ms}` is the MS you were given.
 Where the skill says "Hard stop" or "stop", the row stops and asks the user.
 
 ### 0. import (only when starting from `sdm_path=<asdm_dir>`)
@@ -204,18 +204,19 @@ Stage 0, then use its handoff `ms_path` as `{ms}` and `online_flags` downstream.
 From the same `ms_field_list({ms})` read `bp_field`'s
 `observing_frequency.centre_ghz` yourself; that is `bp_field_centre_ghz` below.
 
-### 2. precal (10-precal-workflow.md:311-321, decision gate; :123 opacity row)
+### 2. precal (10-precal-workflow.md Precal algorithm and Thresholds)
 
-All four rows are "Hard stop" in the skill (10:317-320). Precal also cannot be
-re-run on the same MS without undoing its flags, so a failed precal check stops.
+All five rows follow `T.priorcals`, `T.model`, and `T.done` in `10-precal-workflow.md`.
+Precal also cannot be re-run on the same MS without undoing its flags, so a
+failed precal check stops.
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| `gain_curves.gc` valid (10:317) | `ms_verify_priorcals({cal}, workdir)` `tables[].valid` | true | stop |
-| `opacities.opac` valid when `bp_field_centre_ghz` >= 18 (10:318, :123) | same | true | stop |
-| Initial bandpass caltables present (10:319) | `ms_verify_caltables({cal}, init_gain_table={workdir}/init_gain.g, bp_table={workdir}/BP0.b)` `caltables_valid` | true | stop |
-| Bandpass model not the 1 Jy default (10:320) | `ms_verify_model({cal}, field=bp_field)` `per_field[].status` and `note`; with `pol_scope: on`, `field=<bp_field>,<angle_cal>` and `polcal_fields=<angle_cal>` | not default, or default with `ms_workflow_status({ms}, workdir)` `initial_rflag_mode == 'skipped_no_model'` (10 Step 8; that `bp_field` is not a flux standard is the precal stage's check from `ms_setjy` `skipped_fields`, not re-verified here); the angle cal's cross-hands present | stop |
-| Pre-calibration complete (commands/calibrate.md step 1) | `ms_workflow_status({ms}, workdir)` `next_recommended_step` | `delay_bandpass_gain` | stop |
+| `gain_curves.gc` valid (`T.priorcals`) | `ms_verify_priorcals({cal}, workdir)` `tables[].valid` | true | stop |
+| `opacities.opac` valid when `bp_field_centre_ghz >= 18` (`T.priorcals`) | same | true | stop |
+| Initial bandpass caltables present (`P9`) | `ms_verify_caltables({cal}, init_gain_table={workdir}/init_gain.g, bp_table={workdir}/BP0.b)` `caltables_valid` | true | stop |
+| Bandpass model not the 1 Jy default (`T.model`) | `ms_verify_model({cal}, field=bp_field)` `per_field[].status` and `note`; with `pol_scope: on` and `angle_cal != none`, `field=<bp_field>,<angle_cal>` and `polcal_fields=<angle_cal>` | not default, or default with `ms_workflow_status({ms}, workdir)` `initial_rflag_mode == 'skipped_no_model'` (`P10`; that `bp_field` is not a flux standard is the precal stage's check from `ms_setjy` `skipped_fields`, not re-verified here); when `angle_cal != none`, the angle cal's cross-hands present | stop |
+| Pre-calibration complete (`T.done`) | `ms_workflow_status({ms}, workdir)` `missing_precal_steps`, `next_recommended_step` | `[]` and `delay_bandpass_gain` | stop |
 
 When `stokes=IQUV`: `Read({orch}/checks-polcal-iquv.md)` and apply its Stage 2 `pol_scope:` check before proceeding.
 

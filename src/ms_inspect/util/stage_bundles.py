@@ -51,15 +51,16 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
     "precal": (
         "10-precal-workflow.md",
         (
-            "## Mandatory completion checklist",
+            "## Precal algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
             "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",
             "## Step 4 ",
             "## Step 5 ",
             "## Step 6 ",
-            "## Step 8 ",
-            "## Decision gate",
+            "## Step 7 ",
         ),
     ),
     "calibrate": (

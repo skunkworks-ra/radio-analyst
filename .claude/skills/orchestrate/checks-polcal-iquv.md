@@ -3,11 +3,11 @@
 Read this file only when `stokes=IQUV` (before checking Stage 2 `pol_scope`,
 Stage 3b `polcal`, Stage 5 `pol_tables`, and Stage 6 `image, IQUV continuum`).
 
-## Stage 2 (`precal`): Polarisation scope (`commands/precal.md` step 6)
+## Stage 2 (`precal`): Polarisation scope (`10-precal-workflow.md` `T.pol_scope`)
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| Polarisation scope (`stokes=IQUV` only; `commands/precal.md` step 6) | handoff `pol_scope:` and `angle_cal:` lines | `pol_scope: on` with an `angle_cal` | line missing: stop. `off`: stop and ask the user whether a Stokes I only reduction is acceptable, with the reason from the line. On yes, continue with `stokes=I`; record the user's answer in `reason` |
+| Polarisation scope (`stokes=IQUV` only; `10-precal-workflow.md` `T.pol_scope`) | handoff `pol_scope:` and `angle_cal:` lines | `pol_scope: on` with `angle_cal: <field>` (`Df+Xf`) or `angle_cal: none` (`Df`-only; record uncalibrated absolute EVPA in `reason` and final `caveats`) | line missing: stop. `off`: stop and ask the user whether a Stokes I only reduction is acceptable, with the reason from the line. On yes, continue with `stokes=I`; record the user's answer in `reason` |
 
 ## Stage 3b: `polcal` (`09-polcal-execution.md`, "Decision summary")
 
