@@ -132,9 +132,9 @@ Find them once from context; the stages do not search for them.
 | 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` when `stokes=I` (omit when `stokes=IQUV` so precal decides), plus explicit user `spw:` if requested (orchestrated runs always split `calibrators.ms`) |
 | 3 | calibrate | `radio-analyst:calibrate-stage` | `<ms_path> workdir=<workdir>` (plus explicit user `spw:` if requested) |
 | 3b | polcal (`stokes=IQUV` only) | `radio-analyst:polcal-stage` | `<ms_path> workdir=<workdir>`, `angle_cal: <the precal handoff's angle_cal>` (plus any user `spw:` / `constraints:`) |
-| 3c | postcal (pre-imaging, when section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>` |
+| 3c | postcal (pre-imaging, when section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw or "">`, `force_rflag: true` |
 | 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
-| 4b | postcal (post-imaging fallback, if 3c did not run and section 4 B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>` |
+| 4b | postcal (post-imaging fallback, if 3c did not run and section 4 B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw or "">`, `force_rflag: true` |
 | 5 | selfcal (when section 4 says so) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`); with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, and polangle.X if solved, full paths>` |
 | 6 | image, IQUV continuum (`stokes=IQUV` only, last, after selfcal) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the last target image>_iquv`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 
@@ -144,8 +144,9 @@ prompt states explicit constraints (`field`, `spw`, `cell`, `imsize`,
 selection), pass each constraint verbatim as a `name: value` line (and any
 free-form requirements as `constraints: <text>`) to the relevant stage agent.
 Never silently drop or override user parameters across stage handoffs. Whenever `postcal-stage` reports `surviving_spws:` in `STAGE HANDOFF: postcal`
-(always valid CASA SPW syntax such as `2,3,4,5` or `0~15`, or `""` empty string
-when all SPWs are clean -- NEVER pass the literal word `all`, which
+(whole-SPW ID/range CASA syntax such as `2,3,4,5` or `0~15`, no `:` or `*`; `""`
+ONLY when input `spw:` was `""` and every SPW survived; `"none"` ONLY on a
+0-SPW hard stop -- NEVER pass the literal word `all`, which
 `parse_spw_selection` and CASA `MSSelection` reject), forward
 `spw: <surviving_spws>` (respecting any narrower user `spw:`) to ALL FOUR
 downstream consumers: (1) post-check `ms_spw_amp_severity`, (2) Stage 4
@@ -274,8 +275,8 @@ causes `stopcode=6` divergence, and inflates residual RMS even when calibration
 is spotless; on clean data this check is a fast read-only no-op.
 
 Run both read-only tools on the target fields (continuum SPWs):
-1. `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<continuum_spws or ''>, workdir=workdir)`
-2. `ms_vis_amp_time_stats({ms}, field=<targets>, datacolumn='CORRECTED_DATA', top_k=5)`
+1. `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<continuum_spws or user spw or ''>, workdir=workdir)`
+2. `ms_vis_amp_time_stats({ms}, field=<targets>, spw=<continuum_spws or user spw or ''>, datacolumn='CORRECTED_DATA', top_k=5)`
 
 Trigger `radio-analyst:postcal-stage` (passing `spw: <continuum_spws>` whenever
 spectral-line SPWs are present; bounded `<= 2` `rflag` rounds on continuum SPWs
@@ -296,26 +297,30 @@ sky-temperature gradient), not a hard trigger gate.
 
 If NONE of these hold (clean continuum target spectrum, e.g.
 `chan_diff_std_over_mad ~ 1.0`), skip `postcal-stage` and proceed directly to
-Stage 4 `image`. If `postcal-stage` runs here:
-- Read `surviving_spws:` from `STAGE HANDOFF: postcal` (must be valid CASA SPW
-  syntax, e.g. `2,3,4,5`, `0~15`, or `""` empty string when every SPW is clean
-  -- NEVER pass the word `all` as `spw=`; if `postcal` identified persistently
-  RFI-saturated or atmospheric-absorption-dominated continuum SPWs from
-  `per_spw`, it emits the clean surviving continuum SPW list rather than
-  spinning 3+ `rflag` rounds; spectral-line / maser SPWs are never auto-dropped).
-- Verify it against the Section 4b checks (`rc 0`, `<= 2` `rflag` rounds,
-  before/after `ms_flag_summary`, AND after-flagging
+Stage 4 `image`. If `postcal-stage` runs here (`13-postcal-rfi-flagging.md`
+`R1`--`R6`, passing `spw: <continuum_spws or user spw or "">` and
+`force_rflag: true`):
+- Read `surviving_spws:` from `STAGE HANDOFF: postcal` (whole-SPW ID/range CASA
+  syntax, e.g. `2,3,4,5` or `0~15`, `""` ONLY when input `spw:` was `""` and
+  every SPW survived, or `"none"` on a 0-SPW hard stop -- NEVER `'all'`;
+  spectral-line / maser SPWs are never auto-dropped).
+- Verify it against the Section 4b checks (if `status: stopped` or
+  `surviving_spws: none`, record `decision="stop_ask_user"` without calling
+  `ms_spw_amp_severity(spw="none")`; otherwise verify `rc 0`, `<= 2` `rflag`
+  rounds, before/after `ms_flag_summary`, after-flagging
   `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>,
-  spw=<surviving_spws>, workdir=workdir)` proving `chan_diff_std_over_mad < 1.5`,
-  `max_spw_chan_diff_std_over_mad < 1.8`, and `chan_diff_gt10sigma_frac < 0.001`).
+  spw=<surviving_spws>, workdir=workdir)` against `13-postcal-rfi-flagging.md`
+  `T.spectrum`, and re-run `ms_vis_amp_time_stats({ms}, field=<targets>,
+  spw=<surviving_spws>, datacolumn='CORRECTED_DATA', top_k=5)` recording the
+  before/after `top_outliers` delta as a diagnostic note).
 - Call `ms_record_stage_decision(stage="postcal", ...)` with the before/after
-  spectrum numbers and `surviving_spws`, and forward `spw: <surviving_spws>` to
-  Stage 4 `image` (+ `ms_radiometer_estimate`), Stage 5 `selfcal`, and Stage 6
-  `image_iquv`.
-- Postcal runs at most once per reduction (`<= 2` `rflag` rounds total; never
-  spin on persistently RFI-saturated or atmospheric-absorption-dominated SPWs);
-  if it already cleaned and triaged the surviving continuum SPWs in 3c, do not
-  repeat it in Section 4 Step D.
+  spectrum/time numbers and `surviving_spws`, and forward
+  `spw: <surviving_spws>` to Stage 4 `image` (+ `ms_radiometer_estimate`),
+  Stage 5 `selfcal`, and Stage 6 `image_iquv`.
+- Postcal runs at most once per reduction across 3c + 4b combined (`<= 2`
+  `rflag` rounds total across attempt + any single-round retry with
+  `max_rounds: 1`); if it already ran in 3c, do not repeat it in Section 4
+  Step D.
 
 ### 4. image (11-imaging.md Imaging algorithm and Thresholds)
 
@@ -368,13 +373,13 @@ image via `image-stage` with `passes: 1`) -> B -> C -> D -> Cleaning/PNG/Selfcal
 in strict order (which also governs when Stage 5 `selfcal` runs), or emit
 `decision: "stop_ask_user"` with the diagnostic numbers.
 
-### 4b. postcal (bounded `<= 2` `rflag` rounds on continuum SPWs + per-SPW triage, no clip)
+### 4b. postcal (`13-postcal-rfi-flagging.md` Postcal algorithm & Thresholds)
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| rflag ran on continuum SPWs of targets (`<= 2` rounds) | handoff `scripts` (`.rc` 0), `surviving_spws:` line, and `ms_workflow_status` | rc 0, `<= 2` `rflag` rounds on continuum SPWs only (spectral-line / maser SPWs exempt), valid CASA SPW syntax in `surviving_spws:` (e.g. `2,3,4,5`, `0~15`, or `""` -- never `all`) | retry (if non-zero `.rc` or missing/invalid `surviving_spws:`; never spin 3+ `rflag` rounds on persistently RFI-saturated or atmospheric-absorption-dominated SPWs) |
-| Flagged fraction before and after, per target field | the stage's `ms_flag_summary` numbers, from the handoff | report it | none |
-| Surviving continuum SPWs clean after rflag | `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws>, workdir=workdir)` | `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (treat bandwidth-normalized `spw_noise_density_ratio` / `spw_rms_ratio` strictly as a secondary smoothness diagnostic, not a hard gate) | if `< 2` `rflag` rounds ran so far, retry once (`timedevscale=4.0, freqdevscale=4.0`) on continuum SPWs and re-triage `surviving_spws` from `per_spw`; otherwise stop and ask (never run destructive whole-SPW flagging in `postcal` and never auto-drop spectral-line / maser SPWs) |
+| rflag ran on continuum SPWs of targets (`<= 2` rounds, `T.rflag` / `T.done`) | handoff `status`, `scripts` (`.rc` 0), `surviving_spws:` line, and `ms_workflow_status({ms}, workdir)` (`"rflag" in stages_completed` and `{ms}` in `products_recorded.rflag` when `rflag` ran) | rc 0, `<= 2` cumulative `rflag` rounds on continuum SPWs only (spectral-line / maser SPWs exempt), whole-SPW CASA syntax in `surviving_spws:` (`2,3,4,5`, `0~15`, or `""` only when input `spw` was `""` and all SPWs survived -- never `all`) | `status == "stopped"` with `surviving_spws == "none"` or after `2` rounds -> `stop` (`decision="stop_ask_user"`, do NOT call `ms_spw_amp_severity(spw="none")`); non-zero `.rc` or missing/malformed `surviving_spws:` -> retry (never spin `> 2` cumulative `rflag` rounds) |
+| Flagged fraction before and after, per target field & SPW (`T.flag_warn`) | the stage's `ms_flag_summary` numbers, from the handoff | report it (note any `T.flag_warn` alert) | none |
+| Surviving continuum SPWs clean after rflag (`T.spectrum`) | `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws>, workdir=workdir)` (skip if stopped with `surviving_spws == "none"`) | `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`spw_noise_density_ratio` / `spw_rms_ratio` secondary smoothness diagnostic only) | if `< 2` cumulative `rflag` rounds ran so far, retry once (`timedevscale=4.0, freqdevscale=4.0, max_rounds: 1, force_rflag: true`) on continuum SPWs and re-triage `surviving_spws` from `per_spw`; otherwise stop and ask (never destructively flag whole SPWs and never auto-drop spectral-line / maser SPWs) |
 
 ### 5. selfcal (12-selfcal.md:193-246)
 

@@ -116,9 +116,11 @@ STAGE_SPECS: dict[str, StageAgentSpec] = {
             "target's CORRECTED data and returns a STAGE HANDOFF block."
         ),
         extra_handoff_lines=(
-            "surviving_spws: <valid CASA SPW syntax for surviving continuum SPWs: "
-            'comma-separated SPW IDs, e.g. 0~15, or "" when all SPWs are clean; '
-            "never auto-drop spectral-line/maser SPWs and NEVER write the word all>",
+            "surviving_spws: <whole-SPW ID/range CASA syntax for surviving continuum "
+            'SPWs (e.g. 2,3,4,5 or 0~15, no : or *); "" ONLY when input spw was "" '
+            'and every SPW survived; "none" ONLY on hard stop when no clean surviving '
+            "continuum SPWs remain; never auto-drop spectral-line/maser SPWs and NEVER "
+            "write the word all>",
         ),
     ),
 }

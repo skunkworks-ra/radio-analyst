@@ -41,35 +41,42 @@ A. **Noise on the calibrator.** A point-source calibrator images to the noise
    the `radio-analyst:image-stage` subagent via the Agent/task tool (never call
    `ms_tclean` yourself -- the orchestrator does not execute scripts) with
    arguments `<ms_path> workdir=<workdir>`, `field: <cal>`, `stokes: I`,
+   `spw: <surviving_spws or continuum_spws or user spw or "">`,
    `passes: 1`, `imagename: <cal>_noise` (its own name, so the target
    images are not overwritten), plus its `SKILL EXCERPT FILE:` line
    (`{ri}/bundles/image.md`). Compare its `residual_rms_jy` against
-   `ms_radiometer_estimate({ms}, field=<cal>, stokes='I',
+   `ms_radiometer_estimate({ms}, field=<cal>, spw=<surviving_spws or
+   continuum_spws or user spw or ''>, stokes='I',
    weighting='briggs', robust=0.5)` `thermal_rms_jy` (11 Step 9): within 2x
    rules out errors in the calibrator's own solutions. Over 2x: the calibration
    is suspect; stop and ask.
 B. **Target amplitude against frequency.** `ms_spw_amp_severity({ms},
-   datacolumn='CORRECTED_DATA', field=<targets>)`. Its per-channel
-   `robust_sigma` is the 13 Step 3 measure (13:101-106, :143-148). The floor is
-   the median `robust_sigma` of the SpWs with the lowest `severity`. Note, per
-   SpW, the channels and half-SpWs over 13 Step 3's cut values; those values
-   are starting values (13:109-112), not a rule, so note the
-   numbers and say so; note any residual RFI on that reading, then run C.
+   datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws or
+   continuum_spws or ''>, workdir=workdir)`. Evaluate `13-postcal-rfi-flagging.md`
+   `T.spectrum` (`chan_diff_std_over_mad`, `max_spw_chan_diff_std_over_mad`,
+   `chan_diff_gt10sigma_frac`) and `per_spw[]` (plus `spw_noise_density_ratio` /
+   `spw_rms_ratio` as secondary smoothness diagnostics). Note any residual RFI
+   on that reading, then run C.
 C. **Target amplitude against time.** `ms_vis_amp_time_stats({ms},
-   field=<targets>, datacolumn='CORRECTED_DATA', top_k=5)`. Read `median_amp`,
-   `median_npts`, and the `top_outliers` entries (`utc`, `amp_mean`,
-   `ratio_to_median`, and `npts` against `median_npts` -- a mostly flagged
-   integration's mean rests on few points). If B found residual RFI or
-   integrations stand apart here, go to D.
+   field=<targets>, spw=<surviving_spws or continuum_spws or ''>,
+   datacolumn='CORRECTED_DATA', top_k=5)`. Read `median_amp`, `median_npts`,
+   and the `top_outliers` entries (`utc`, `amp_mean`, `ratio_to_median`, and
+   `npts` against `median_npts` -- a mostly flagged integration's mean rests on
+   few points). If B found residual RFI or integrations stand apart here
+   (`npts >= 0.25 * median_npts` and `ratio_to_median >= 2.0`), go to D.
 D. **Flag, then check again.** If Stage 3c did not already run `postcal-stage`,
-   run stage 4b (postcal: rflag only on the target's CORRECTED data, no clip)
-   with `field: <target fields>`. Then run B and C again and note both. Then
-   re-run the image stage with `imagename: <target>_rflag`, so the earlier images
-   stay for comparison. Postcal flags once per reduction (one successful run
-   across 3c + 4b combined; a retry after a non-zero `.rc` counts against the
-   cap of 5 like any stage); if 3c already ran or if B or C still finds outliers
-   after postcal, stop and ask. From here on, "the image" in the steps below is
-   the `_rflag` set. No skill rule gives a cutoff: say so in `reason`.
+   run stage 4b (`postcal-stage`: bounded `<= 2` `rflag` rounds on continuum
+   target `CORRECTED_DATA`, no clip) with `field: <target fields>`,
+   `spw: <continuum_spws or user spw or "">`, `force_rflag: true`. Read
+   `surviving_spws:` from its handoff (if `status: stopped` or
+   `surviving_spws: none`, stop and ask). Then run B and C again on
+   `spw=<surviving_spws>` and note both. Then re-run the image stage with
+   `imagename: <target>_rflag` and `spw: <surviving_spws>`, so the earlier
+   images stay for comparison. Postcal runs at most once per reduction across
+   3c + 4b combined (`<= 2` cumulative `rflag` rounds; a retry after a non-zero
+   `.rc` counts against the cap of 5 like any stage); if 3c already ran or if
+   B or C still finds outliers on `spw=<surviving_spws>` after postcal, stop
+   and ask. From here on, "the image" in the steps below is the `_rflag` set.
 
 With A to C clear, the calibrator's solutions and the target data are ruled
 out. Gain transfer to the target is not: if A passed, B and C found no RFI, and
@@ -87,7 +94,9 @@ the imaging. Work down this order, one step per attempt:
    selfcal against a bowled model.
 3. **Selfcal, if the model is good.** Apply 12 Step 0 (12:36-62): `dynamic_range`
    from `ms_image_stats` (< 30: selfcal unlikely to help, stop and ask; 30 and
-   up: proceed), and `ms_residual_stats` on each target pointing (any SpW with
+   up: proceed), and `ms_residual_stats` on each target pointing (check only
+   `per_spw[]` entries whose `spw_id` is in `<surviving_spws or continuum_spws
+   or user spw>`, never unflagged dropped/line SPWs; any in-scope SpW with
    `p95_amp / median_amp` > 10: RFI-dominated, stop and ask). If the PNG shows a
    clean, bowl-free model and both pass, call `ms_verify_model({ms},
    field=<target field names>)`. The image stage writes MODEL_DATA only on a
