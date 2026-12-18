@@ -167,24 +167,27 @@ P6.  Polarization scope:
           full_stokes == False -> pol_scope = off ("not full_stokes"),
           {ANGLE_CAL} = none. Go to P7.
      P6c. Set {ANGLE_CAL} (then continue to P6d):
-          pol_angle_calibrator.available == True AND
-          pol_angle_calibrator.pol_angle_deg != null (not UNAVAILABLE in
-          field_flags) -> {ANGLE_CAL} = pol_angle_calibrator.field_name;
-          else {ANGLE_CAL} = none.
-     P6d. Check D-term viability on calibrators (name in {CAL_FIELDS},
-          T.pol_scope limits; first match sets pol_scope = on):
-          1. Zero-pol leakage cal: leakage_calibrator.available == True
-             AND effective_role_at_band == 'leakage_zero_pol'
-             AND n_calibrator_scans >= 1 -> pol_scope = on.
-          2. Known-pol cal: candidate with effective_role_at_band in
-             ('angle_known_pol', 'known_pol') AND n_scans >= 2
-             (if is_identified_angle_cal, requires {ANGLE_CAL} != none)
-             -> pol_scope = on.
-          3. Unknown-pol Df+QU cal: candidate with n_scans >= 3 AND
-             pa_spread_deg >= 10.0 -> pol_scope = on (note marginal
-             coverage if pa_spread_deg < 30.0).
-          4. None matched -> pol_scope = off (quote failing tool values),
-             {ANGLE_CAL} = none.
+          polarization_basis == 'circular' AND pol_angle_calibrator.available
+          == True AND pol_angle_calibrator.pol_angle_deg != null (not
+          UNAVAILABLE in field_flags) -> {ANGLE_CAL} =
+          pol_angle_calibrator.field_name; else {ANGLE_CAL} = none (on linear
+          feeds, CASA Xf is circular-basis only; linear EVPA requires
+          Xfparang+QU / PosAng).
+     P6d. Check D-term and Kcross viability on calibrators (name in
+          {CAL_FIELDS}, T.pol_scope limits; requires at least one calibrator
+          with effective_role_at_band != 'leakage_zero_pol' so KCROSS has a
+          polarized source; first D-term match sets pol_scope = on):
+          1. Zero-pol leakage cal (circular or linear): candidate with
+             effective_role_at_band == 'leakage_zero_pol' AND n_scans >= 1 ->
+             pol_scope = on.
+          2. Polarized / unknown-pol Df+QU cal (circular feeds only --
+             polarization_basis == 'circular'; CASA Df+QU is circular-basis
+             only): candidate with n_scans >= 3 AND pa_spread_deg >= 10.0 ->
+             pol_scope = on (note marginal coverage if pa_spread_deg < 30.0).
+          3. None matched (or no non-zero-pol calibrator for KCROSS) ->
+             pol_scope = off (quote failing tool values; on linear feeds
+             without a zero-pol leakage cal note Xfparang+QU / PosAng is
+             required), {ANGLE_CAL} = none.
 
 P7.  Flux and polarization models (Step 4):
      - pol_scope == off OR {ANGLE_CAL} == none ->
@@ -282,7 +285,7 @@ Side rules:
 | `T.import` | `ms_verify_import`: `ready_for_preflag == True` (`ms_valid`, `flag_file_exists`, `flag_file_n_commands > 0`) |
 | `T.dead_ant` | Per-calibrator `ms_antenna_amp_stats({CAL_MS}, field=<cal>, spw={USER_SPW_WHOLE}, datacolumn='DATA')`: dead when on `<best_cal>` (highest-`array_median_amp` cal with `n_unflagged_samples > 0`) `ratio_to_array_median <= 0.05` and `near_zero_fraction >= 0.95`, and no other cal with `n_unflagged_samples > 0` has `ratio_to_array_median >= 0.50` and `amp_median > 2 * amp_median(<best_cal>)` (`1..3` flag across all fields on `{VIS}` and `{CAL_MS}`, one call if equal; `> 3` hard stop) |
 | `T.priorcals` | `tables[]`: `gain_curves.gc` `valid == True` (all bands); `opacities.opac` `valid == True` when `{BP_CENTRE_GHZ} >= 18` (optional below 18 GHz); `requantizer.rq` pass when valid (skipped if no `SYSPOWER`); `antpos.ap` optional |
-| `T.pol_scope` | `full_stokes == True`; zero-pol leakage `>= 1` scan; known-pol `>= 2` scans; unknown-pol `Df+QU` `>= 3` scans and `pa_spread_deg >= 10.0` (marginal caveat `< 30.0`) |
+| `T.pol_scope` | `full_stokes == True`; `>= 1` calibrator in `{CAL_FIELDS}` with `effective_role_at_band != 'leakage_zero_pol'` (for `KCROSS`); plus D-term calibrator in `{CAL_FIELDS}`: `leakage_zero_pol` `>= 1` scan (`Df`, circular or linear), OR (`polarization_basis == 'circular'` AND any calibrator `>= 3` scans and `pa_spread_deg >= 10.0`, `Df+QU`, marginal caveat `< 30.0`); `Xf` (`{ANGLE_CAL} != none`) requires `polarization_basis == 'circular'` |
 | `T.refant` | `n_antennas >= 3` (else escalate); exclude `flag_score` near 0 and `{UV_EXCLUDED_ANTS}`; note `flag_score >> geo_score` (peripheral) or `INFERRED` |
 | `T.model` | `{BP_FIELD}`: `pinned at MODEL=1 Jy default` allowed only if in `ms_setjy.skipped_fields` (`skip_no_model=True`); `{ANGLE_CAL}` (`pol_scope == on`): cross-hands non-zero |
 | `T.rflag` | `{BP_MIN_EL} < 30` -> `timedevscale=7.0, freqdevscale=7.0`; else `5.0, 5.0`; `timecutoff=4.0, freqcutoff=4.0` |

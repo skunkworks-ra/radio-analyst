@@ -9,21 +9,20 @@ Stage 3b `polcal`, Stage 5 `pol_tables`, and Stage 6 `image, IQUV continuum`).
 |---|---|---|---|
 | Polarisation scope (`stokes=IQUV` only; `10-precal-workflow.md` `T.pol_scope`) | handoff `pol_scope:` and `angle_cal:` lines | `pol_scope: on` with `angle_cal: <field>` (`Df+Xf`) or `angle_cal: none` (`Df`-only; record uncalibrated absolute EVPA in `reason` and final `caveats`) | line missing: stop. `off`: stop and ask the user whether a Stokes I only reduction is acceptable, with the reason from the line. On yes, continue with `stokes=I`; record the user's answer in `reason` |
 
-## Stage 3b: `polcal` (`09-polcal-execution.md`, "Decision summary")
+## Stage 3b: `polcal` (`09-polcal-execution.md` Polcal algorithm and Thresholds)
 
-`stokes=IQUV` only. Rows cite the skill heading, not a line.
+`stokes=IQUV` only. Rows cite `T.*` rows in `09-polcal-execution.md`. If `polcal-stage` hit a terminal hard stop (`T.pa_coverage` degenerate `< 10 deg` / `< 3` scans, `T.model` redo calibration, `T.dterms` `amp_median > 0.10`, or no polarized calibrator for `KCROSS`), stop and ask the user (`stop_ask_user`) rather than retrying.
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| Pol solves and the pol apply on the target recorded (`commands/polcal.md` steps 4-7) | `ms_workflow_status({ms}, workdir, stokes='IQUV')` `next_recommended_step` | `postcal_target_rfi` or `first_image` | retry |
-| Kcross cross-SPW coherence & jump (09 "Decision summary") | `ms_calsol_stats({workdir}/kcross.K)` signed per-SPW `delay_median_ns` and `delay_abs_max_ns` | Cross-SPW coherence `MAD_spw_ns * 1e-9 * spw_bw_hz << 0.1` cycles (equivalently `MAD_spw_ns * spw_bw_ghz << 0.1`; static cable offsets calibrate out cleanly on any array/band); no SPW with `\|delay_ns - median_delay_ns\| * 1e-9 * spw_bw_hz > 0.25` cycles (`90 deg`; equivalently `* spw_bw_ghz > 0.25`) AND `\|delay_ns - median_delay_ns\| > 5 * MAD_spw_ns` | single-SPW outlier: retry `polcal-stage` to flag that SPW in `kcross.K` via `ms_flag_caltable(mode='manual')` or exclude that SPW; array-wide incoherence: pass and put it in the caveats ("Flag in summary") |
-| D-term median amplitude (09 "Decision summary") | `ms_calsol_stats({workdir}/dterms.D)` `amp_median` | < 0.05 | 0.05 to 0.10: pass, and put it in the caveats. Over 0.10: stop and ask; 09 names no action there, so this stop is our rule: say so |
-| D-term outlier antennas (09 "Decision summary") | same, `outliers.amp_outliers_n_antennas` and `amp_outliers_by_antenna` | report it | none |
-| PA coverage of the leakage cal (09 "PA coverage for a `Df+QU` solve") | `ms_pol_cal_conditions({cal})` `leakage_calibrator.pa_spread_deg` | report it | none |
-| Xf solved | same `ms_workflow_status` call, `polcal_solves_completed` | report whether it holds `Xf` | none |
+| Pol solves and target pol apply recorded (`T.done`) | `ms_workflow_status({ms}, workdir, stokes='IQUV')` `next_recommended_step`, `pol_applied_target` | `next_recommended_step in ('postcal_target_rfi', 'first_image', 'selfcal_or_done')` and `pol_applied_target == true` | terminal hard stop in handoff -> stop; execution/omission fail -> retry |
+| Kcross validity & cross-SPW check (`T.kcross`) | `ms_calsol_stats({workdir}/kcross.K)` `delay_abs_max_ns`, `overall_flagged_frac`, signed per-SPW `delay_median_ns` | `delay_abs_max_ns != null`, `overall_flagged_frac < 0.30`; for `n_spw >= 2`: per-baseband `mad_m * bw_ghz < 0.10` and no SPW with `|m_i - med_m| * bw_ghz > 0.25` AND `|m_i - med_m| > 5 * mad_m` | single-SPW outlier: retry `polcal-stage` to flag that SPW in `kcross.K` via `ms_flag_caltable(mode='manual', execute=True)`; array-wide incoherence: pass with caveat; missing/over-flagged: stop |
+| D-term amplitude & outliers (`T.dterms`) | `ms_calsol_stats({workdir}/dterms.D)` scalar `amp_median`, per-antenna `amp_mean`, `overall_flagged_frac`, `n_antennas_lost`, `outliers.amp_outliers_n_antennas` | `amp_median < 0.05`, all non-null `amp_mean[i] <= 0.20`, `overall_flagged_frac < 0.30`, `n_antennas_lost <= 3` beyond dead antennas from `calibrate` | `amp_median` `0.05..0.10`: pass with caveat; any `amp_mean[i] > 0.20`: retry to flag antenna manually; `amp_median > 0.10`, `overall_flagged_frac >= 0.30`, or `n_antennas_lost > 3` beyond dead antennas: stop (`T.dterms`) |
+| Leakage poltype & PA coverage (`T.pa_coverage`) | `dterms.D` `polcal` entry in `{workdir}/stage_log.jsonl` (`measurement.poltype`, `params.field`) vs `ms_pol_cal_conditions({cal}).leakage_cal_candidates` | (`poltype == 'Df'` AND `effective_role_at_band == 'leakage_zero_pol'` AND `n_scans >= 1`) OR (`poltype == 'Df+QU'` on circular basis AND `n_scans >= 3` AND `pa_spread_deg >= 10.0`; record `T.pa_coverage` caveat if `pa_spread_deg < 60.0`) | valid `L2c` candidate exists in `{CAL_FIELDS}` -> retry `polcal-stage`; else stop |
+| Xf solved (`T.xf`) | `ms_workflow_status` `polcal_solves_completed` + `ms_calsol_stats({workdir}/polangle.X)` when solved | holds `'Xf'` with `overall_flagged_frac < 0.30` whenever circular basis AND `angle_cal != 'none'` AND `pol_angle_calibrator.category == 'A'` AND `pol_angle_calibrator.pol_angle_deg != null` (report `phase_rms_deg`; never gate `phase_mean_deg`); otherwise report uncalibrated absolute EVPA | missing `'Xf'` when required -> retry; over-flagged -> stop |
 
 Note as `not_checked` for `caveats`, with the reason that no tool measures them:
-the Xf PA residual and the `Df+QU` recovered Q/U (09 "Decision summary").
+the sky EVPA residual after `Xf` and the `Df+QU` recovered Q/U (`09-polcal-execution.md` `## Why`).
 
 ## Stage 5 (`selfcal`): Pol tables in selfcal apply (`12-selfcal.md` Step 2)
 
@@ -32,7 +31,7 @@ must carry the polarisation tables again.
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| Pol tables in selfcal's apply (12 Step 2) | the last `applycal` line for `{ms}` in `{workdir}/stage_log.jsonl` (Read it), `measurement.pol_types` | holds `Kcross` and `Df` | retry, with the `pol_tables:` line |
+| Pol tables in selfcal's apply (12 Step 2) | the last `applycal` line for `{ms}` in `{workdir}/stage_log.jsonl` (Read it), `measurement.pol_types` vs `ms_workflow_status` `polcal_solves_completed` | holds `Kcross` and `Df`, plus `Xf` whenever `'Xf'` is in `polcal_solves_completed` | retry, with the `pol_tables:` line |
 
 ## Stage 6: `image, IQUV continuum` (`11-imaging.md` Imaging algorithm)
 

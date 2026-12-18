@@ -617,8 +617,10 @@ class PolcalInput(BaseModel):
     field: str = Field(
         ...,
         description=(
-            "Calibrator field from ms_pol_cal_conditions: leakage_calibrator for Df/Df+QU, "
-            "pol_angle_calibrator for Xf (often different fields; never guess from memory)."
+            "Calibrator field from ms_pol_cal_conditions: a verified candidate from "
+            "leakage_cal_candidates for Df/Df+QU (leakage_zero_pol for 'Df', or "
+            "circular-basis >=3 scans and >=10 deg PA spread for 'Df+QU'), or "
+            "pol_angle_calibrator for Xf (never guess from memory)."
         ),
         min_length=1,
     )
@@ -627,8 +629,10 @@ class PolcalInput(BaseModel):
     poltype: str = Field(
         ...,
         description=(
-            "'Df' or 'Df+QU' (use recommended_df_poltype from ms_pol_cal_conditions), "
-            "or 'Xf' (position angle on pol_angle_calibrator)."
+            "'Df' (strictly for effective_role_at_band=='leakage_zero_pol' before Xf), "
+            "'Df+QU' (circular basis, >=3 scans and >=10 deg PA spread for any polarized "
+            "or unknown-pol candidate from leakage_cal_candidates before Xf), or 'Xf' "
+            "(circular-basis position angle on pol_angle_calibrator)."
         ),
     )
     solint: str = Field(default="inf", description="Solution interval (default 'inf').")
@@ -1559,8 +1563,9 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
     name="ms_polcal",
     description=(
         "Polarization solve. Call ms_pol_cal_conditions first for field and poltype "
-        "(leakage_calibrator + recommended_df_poltype for 'Df'/'Df+QU'; "
-        "pol_angle_calibrator for 'Xf'). Xf requires ms_setjy_polcal first."
+        "('Df' strictly on leakage_zero_pol, 'Df+QU' on circular-basis polarized/unknown-pol "
+        "candidates with >=3 scans and >=10 deg PA spread, 'Xf' on pol_angle_calibrator). "
+        "Xf requires ms_setjy_polcal first."
     ),
     annotations={
         "title": "Polarisation Calibration",

@@ -44,9 +44,10 @@ def _pol_intents_for_field(name: str) -> tuple[list[str], str | None]:
         angle (3C84, OQ208, J0713+4349, J2355+4950, 3C147) -> POL_LEAKAGE.
 
     A source whose role carries both, which is every Category A standard, gets
-    POL_ANGLE only. It can still serve as a Df source through its known model,
-    but labelling it the leakage calibrator would hide a dedicated zero-pol cal
-    observed in the same track behind whichever field happens to come first.
+    POL_ANGLE only. Labelling it the leakage calibrator would hide a dedicated
+    zero-pol cal observed in the same track behind whichever field happens to
+    come first (and before Xf, solving D-terms on a polarized source requires
+    Df+QU with PA coverage rather than Df).
 
     Nominating a field that is *not* in the pol catalogue (the phase cal, say)
     as the leakage calibrator is a calibration-strategy decision and belongs to

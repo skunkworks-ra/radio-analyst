@@ -63,10 +63,10 @@ class TestDfPoltypeFromSourceKnowledge:
         assert poltype == "Df"
         assert "leakage_zero_pol" in basis
 
-    def test_known_pol_source_gives_df(self):
+    def test_polarized_catalogue_source_gives_df_qu_before_xf(self):
         for role in ("angle_known_pol", "known_pol"):
             poltype, basis = _df_poltype_from_source_knowledge(role)
-            assert poltype == "Df"
+            assert poltype == "Df+QU"
             assert role in basis
 
     def test_unknown_pol_source_gives_df_qu(self):

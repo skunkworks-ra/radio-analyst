@@ -42,11 +42,12 @@ from ms_inspect.util.pol_calibrators import (
 
 TOOL_NAME = "ms_pol_cal_conditions"
 
-# PA-spread reference levels for the Df+QU (unknown-pol) leakage path only.
+# PA-spread reference levels for the Df+QU leakage path only (any polarized or
+# unknown-pol calibrator solved before Xf, circular basis).
 # Reported as constants, never applied as a gate: PA coverage determines how
 # well constrained a Df+QU solve is, on a continuum, and the consequence of
 # thin coverage is a wider uncertainty on the D-terms, not a failure.
-# Irrelevant to Xf and to known-pol / zero-pol Df, which need no PA coverage.
+# Irrelevant to Xf and to zero-pol Df ('leakage_zero_pol'), which need no PA coverage.
 PA_SPREAD_NRAO_RECOMMENDED_DEG = 60.0
 PA_SPREAD_PRACTICAL_FLOOR_DEG = 30.0
 PA_SPREAD_PROVENANCE = (
@@ -229,10 +230,13 @@ def _df_poltype_from_source_knowledge(role_at_band: str) -> tuple[str | None, st
             "are known to be ~0 and need not be solved for"
         )
     if role_at_band in ("angle_known_pol", "known_pol"):
-        return "Df", (
-            "leakage source has a catalogued polarisation at the observed band "
-            f"(effective_role_at_band='{role_at_band}'), so Q and U come from the "
-            "model rather than the solve"
+        return "Df+QU", (
+            "leakage source is polarized at the observed band "
+            f"(effective_role_at_band='{role_at_band}'); before Xf removes the "
+            "instrumental R-L phase offset X_0, solving D-terms on a polarized "
+            "source requires poltype='Df+QU' (circular basis, with PA coverage) "
+            "so apparent (Q', U') is solved jointly with the D-terms rather than "
+            "leaking into D"
         )
     if role_at_band == "unknown":
         return "Df+QU", (
@@ -298,12 +302,27 @@ def run(ms_path: str) -> dict:
         entry = lookup_pol(fname)
         if entry is None:
             continue
-        if "angle" in entry.role and (
-            angle_cal_entry is None or entry.category < angle_cal_entry.category
-        ):
-            angle_cal_entry = entry
-            angle_cal_name = fname
-            angle_cal_field_id = fid
+        if "angle" in entry.role:
+            entry_props = (
+                pol_properties_at_freq(entry, band_ghz) if not math.isnan(band_ghz) else None
+            )
+            entry_has_angle = entry_props is not None and entry_props.pol_angle_deg is not None
+            if angle_cal_entry is None:
+                take_angle = True
+            else:
+                cur_props = (
+                    pol_properties_at_freq(angle_cal_entry, band_ghz)
+                    if not math.isnan(band_ghz)
+                    else None
+                )
+                cur_has_angle = cur_props is not None and cur_props.pol_angle_deg is not None
+                take_angle = (entry_has_angle and not cur_has_angle) or (
+                    entry_has_angle == cur_has_angle and entry.category < angle_cal_entry.category
+                )
+            if take_angle:
+                angle_cal_entry = entry
+                angle_cal_name = fname
+                angle_cal_field_id = fid
         # A *dedicated* leakage calibrator only: role carries "leakage" and not
         # "angle". Every Category A angle standard also lists "leakage", so
         # accepting the first role match promotes 3C286 the moment it precedes
@@ -316,11 +335,11 @@ def run(ms_path: str) -> dict:
 
     # Do NOT auto-promote the angle cal to leakage cal even if its catalogue
     # role includes "leakage". 3C286 and 3C138 are bookend-observed (1-2 scans)
-    # so their PA spread is almost always thin. The reported leakage calibrator
-    # is the separately identified source; every field's PA spread is enumerated
-    # in leakage_cal_candidates regardless, for the skill to choose from.
-    # The angle cal remains a legitimate Df source through its known model —
-    # that is the skill's call from 09-polcal-execution.md, not a default here.
+    # so their PA spread is almost always thin, and solving Df before Xf on a
+    # polarized source leaks the uncalibrated R-L phase offset into D-terms.
+    # The reported leakage calibrator is the separately identified source;
+    # every field's PA spread is enumerated in leakage_cal_candidates
+    # regardless, for the skill to choose from.
 
     # --- Fallback: use scan intents to identify pol cals not in the catalogue ---
     # msmd.intentsforfield() returns the complete intent set for a field, populated
@@ -487,8 +506,10 @@ def run(ms_path: str) -> dict:
                 "Delta computed via astropy sky-frame PA; "
                 "CASA feed-frame differs by -90 deg for ALT-AZ mounts "
                 "but delta is identical in both conventions. "
-                "PA spread bears on the Df+QU (unknown-pol) path only; for a "
-                "zero-pol or known-pol source Q and U come from the model."
+                "PA spread bears on the Df+QU leakage path only (any polarized "
+                "or unknown-pol calibrator solved before Xf, circular basis); "
+                "for a zero-pol source ('leakage_zero_pol', Q=U=0) Df needs no "
+                "PA spread."
             ),
             "n_calibrator_scans": n_cal_scans,
         },
@@ -498,7 +519,7 @@ def run(ms_path: str) -> dict:
         "pa_spread_reference_levels": {
             "nrao_recommended_deg": PA_SPREAD_NRAO_RECOMMENDED_DEG,
             "practical_floor_deg": PA_SPREAD_PRACTICAL_FLOOR_DEG,
-            "applies_to": "Df+QU (unknown-pol) leakage solve only",
+            "applies_to": "Df+QU leakage solve (polarized or unknown-pol before Xf)",
             "provenance": PA_SPREAD_PROVENANCE,
         },
         "pol_cal_data_epoch": POL_DATA_EPOCH,

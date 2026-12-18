@@ -82,16 +82,14 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
     "polcal": (
         "09-polcal-execution.md",
         (
-            "## Purpose",
-            "## Reading the conditions",
-            "## Tool API reference",
+            "## Polcal algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
+            "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",
             "## Step 4 ",
             "## Step 5 ",
-            "## Calibration table naming convention",
-            "## Placeholder reference",
-            "## Decision summary",
         ),
     ),
     "image": (
@@ -139,15 +137,6 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
 }
-
-_POLCAL_MODEL_NOTE = """\
-## Step 1 -- Verify the polarisation calibrator model
-
-Precal sets the polarisation angle calibrator model (`ms_setjy_polcal`,
-`usescratch=True`) up front before the initial bandpass. Confirm it here with
-`ms_verify_model(ms_path=calibrators.ms, field=<all cals>, polcal_fields=<angle cal>)`
-before solving cross-hand delay; run `ms_setjy_polcal` in polcal only when
-precal ran without polarisation in scope (and then redo calibration)."""
 
 _IMPORT_BODY = """\
 ## Stage 0 -- Raw ASDM/SDM ingestion & continuum SPW selection
@@ -324,19 +313,6 @@ def build_stage_bundles(repo_root: Path | None = None) -> dict[str, str]:
             src_file, prefixes = _SECTION_SPECS[name]
             src_text = (ri_dir / src_file).read_text(encoding="utf-8")
             body = slice_sections(src_text, prefixes)
-            if name == "polcal":
-                marker = "## Step 2 "
-                norm_body = _normalize_typography(body)
-                idx = norm_body.find(marker)
-                if idx == -1:
-                    raise ValueError("polcal bundle missing '## Step 2 ' insertion point")
-                body = (
-                    norm_body[:idx].rstrip()
-                    + "\n\n---\n\n"
-                    + _POLCAL_MODEL_NOTE
-                    + "\n\n---\n\n"
-                    + norm_body[idx:]
-                )
         full = f"{header}\n\n{common_block}\n\n---\n\n{body}\n"
         bundles[name] = _normalize_typography(full)
     return bundles
@@ -371,6 +347,7 @@ def command_granted_mcp_tools(command_path: Path) -> set[str]:
 # Deferred sibling skill files that a stage bundle directs its stage agent to Read on demand.
 _DEFERRED_STAGE_FILES: dict[str, tuple[str, ...]] = {
     "calibrate": ("07b-gaincal-recovery.md", "08-pband-specifics.md"),
+    "polcal": ("09b-polcal-reference.md",),
 }
 
 

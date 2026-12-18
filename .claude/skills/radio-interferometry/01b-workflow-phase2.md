@@ -63,11 +63,12 @@ cross-validation against `casatools.measures` is complete.
 Use `pa_sky_deg` range for coverage assessment only.
 
 **What the coverage is for (ALT-AZ arrays — VLA, MeerKAT, uGMRT):**
-PA coverage matters for one path only: a `Df+QU` leakage solve on a source of
-*unknown* polarisation (usually the phase calibrator). A zero-pol or known-pol
-leakage calibrator (`Df`), and the position-angle solve (`Xf`), need none.
+PA coverage matters for one path only: a `Df+QU` leakage solve before `Xf` on a
+polarized or unknown-pol calibrator (such as the phase calibrator). A zero-pol
+leakage calibrator (`Df`, `leakage_zero_pol`), and the position-angle solve
+(`Xf`), need none.
 So at inspection, record `pa_sky_range_deg` per calibrator and do not grade it.
-`09-polcal-execution.md` "PA coverage for a Df+QU solve" says what each range
+`09-polcal-execution.md` `T.pa_coverage` (under "Thresholds") says what each range
 allows you to claim: ≥ 60° well conditioned, 30–60° usable, 10–30° marginal,
 < 10° degenerate.
 - Equatorial mount detected: PA is constant. D-term coverage criterion

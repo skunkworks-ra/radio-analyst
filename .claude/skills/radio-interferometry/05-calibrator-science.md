@@ -91,8 +91,11 @@ They are used for:
 1. **Absolute polarisation angle calibration:** `polcal(poltype='Xf')`
    Requires knowing the intrinsic EVPA of the source (tabulated).
    3C286 intrinsic EVPA: ~33° at L-band (defined relative to IAU convention).
-2. **D-term calibration:** with its known model, `poltype='Df'`, which needs no
-   PA coverage (`09-polcal-execution.md`).
+2. **D-term calibration:** because `dterms.D` is solved before `Xf` removes the
+   instrumental R-L phase offset, only a zero-pol calibrator (`leakage_zero_pol`)
+   uses `poltype='Df'` without PA coverage; any polarized calibrator (including
+   3C286/3C138) solved before `Xf` requires circular-basis `poltype='Df+QU'` with
+   `>= 3` scans and `pa_spread_deg >= 10 deg` (`09-polcal-execution.md`).
 
 ### 3C48 at S-band (2–4 GHz)
 3C48 has low but usable linear polarisation at S-band and above, and is commonly
@@ -242,8 +245,9 @@ In a standard VLA L-band/S-band/C-band reduction:
 5. `fluxscale` → transfer flux scale from flux cal to phase cal
 6. `ms_setjy_polcal` → set full pol model (Stokes I + polindex + polangle) on angle cal
 7. `gaincal(gaintype='KCROSS')` → cross-hand delay from angle cal
-8. `polcal(poltype='Df')` on a known- or zero-pol leakage cal (no PA coverage
-   needed), or `poltype='Df+QU'` on an unknown-pol source (PA coverage needed)
+8. `polcal(poltype='Df')` on a zero-pol leakage cal (`leakage_zero_pol`, no PA
+   coverage needed), or circular-basis `poltype='Df+QU'` on a polarized or
+   unknown-pol source (`>= 3` scans, `pa_spread_deg >= 10 deg`)
 9. `polcal(poltype='Xf')` → absolute PA from 3C286 or 3C138 (or 3C48 at S-band)
 10. `applycal(parang=True)` → apply all tables with parallactic angle correction
 

@@ -85,17 +85,18 @@ as the source moves. This rotation allows:
 2. **Cross-hand phase calibration:** rotation of the parallactic angle
    modulates the cross-hand visibilities.
 
-Without PA coverage, D-terms are degenerate with the source polarisation *when
-that polarisation is unknown*. A leakage calibrator of known or zero
-polarisation (`poltype='Df'`) breaks the degeneracy by its model, and needs no
-coverage. So does the position-angle solve (`Xf`).
+Without PA coverage, D-terms are degenerate with the source polarisation
+(and with the uncalibrated instrumental R-L phase offset before `Xf`) on any
+polarized or unknown-pol calibrator. A zero-pol leakage calibrator
+(`leakage_zero_pol`, `poltype='Df'`) has `Q = U = 0`, so it needs no PA coverage.
+So does the position-angle solve (`Xf`).
 
 ### Coverage (sky-frame PA range), for a `Df+QU` solve only
 
-Coverage is a continuum, not a pass mark. `09-polcal-execution.md` "PA coverage
-for a Df+QU solve" gives what each range supports and what to say about the
+Coverage is a continuum, not a pass mark. `09-polcal-execution.md` `T.pa_coverage`
+(under "Thresholds") gives what each range supports and what to say about the
 result: ≥ 60° well conditioned (≥ 120° robust), 30–60° usable, 10–30° marginal,
-< 10° degenerate. Below 60°, prefer a known- or zero-pol source from
+< 10° degenerate. Below 60°, prefer a zero-pol (`leakage_zero_pol`) source from
 `leakage_cal_candidates` if the observation has one.
 
 ### Equatorial mounts (WSRT, some older arrays)
