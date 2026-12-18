@@ -400,3 +400,49 @@ def test_pure_output_tasks_refuse_missing_output_path(work, tmp_path, task):
     params = {"imagename": str(src)} if task == "immoments" else {"vis": str(src)}
     with pytest.raises(ComputationError, match="requires an explicit output parameter"):
         run(task, params, str(work))
+
+
+def test_flagmanager_restore_allowed_on_active_stage_log_ms_outside_workdir(work, tmp_path):
+    """flagmanager(mode='restore') may act on an external MS already in stage_log.jsonl,
+    while unrecorded external MSs remain rejected."""
+    import json
+    from pathlib import Path
+
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+    from ms_modify.casa_task import run
+
+    active_ms = _ms(tmp_path / "active.ms")
+    unrecorded_ms = _ms(tmp_path / "archive.ms")
+
+    with pytest.raises(ComputationError, match="not strictly inside workdir"):
+        run(
+            "flagmanager",
+            {"vis": str(unrecorded_ms), "mode": "restore", "versionname": "applycal_1"},
+            str(work),
+        )
+
+    (work / STAGE_LOG_NAME).write_text(
+        json.dumps(
+            {
+                "stage": "applycal",
+                "product": str(active_ms),
+                "exists": True,
+                "measurement": {"field": "3C286", "corrected_data": True, "applymode": "calflag"},
+            }
+        )
+        + "\n"
+    )
+    res = run(
+        "flagmanager",
+        {
+            "vis": str(active_ms),
+            "mode": "restore",
+            "versionname": "applycal_1",
+            "merge": "replace",
+        },
+        str(work),
+    )
+    assert res["status"] == "ok"
+    script_text = Path(res["data"]["script_path"]["value"]).read_text()
+    assert "'mode': 'restore'" in script_text
+    assert "'versionname': 'applycal_1'" in script_text

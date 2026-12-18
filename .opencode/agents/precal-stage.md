@@ -16,6 +16,8 @@ tools:
   ms-inspect_ms_verify_import: true
   ms-modify_ms_set_intents: true
   ms-modify_ms_apply_preflag: true
+  ms-inspect_ms_antenna_amp_stats: true
+  ms-modify_ms_flag_data: true
   ms-modify_ms_generate_priorcals: true
   ms-inspect_ms_verify_priorcals: true
   ms-modify_ms_setjy: true
@@ -41,6 +43,8 @@ permission:
   ms-inspect_ms_verify_import: allow
   ms-modify_ms_set_intents: allow
   ms-modify_ms_apply_preflag: allow
+  ms-inspect_ms_antenna_amp_stats: allow
+  ms-modify_ms_flag_data: allow
   ms-modify_ms_generate_priorcals: allow
   ms-inspect_ms_verify_priorcals: allow
   ms-modify_ms_setjy: allow

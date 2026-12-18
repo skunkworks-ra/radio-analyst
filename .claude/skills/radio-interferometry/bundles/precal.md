@@ -129,13 +129,30 @@ P3.  Intents:
      - "set_intents" in stages_completed (retry) -> skip ms_set_intents;
        refresh {CAL_FIELDS} from ms_field_list(ms_path).
 
-P4.  Preflag and split (Step 2):
-     ms_apply_preflag(ms_path, workdir,
-     cal_fields={CAL_FIELDS} (or "" if do_split=False),
-     online_flag_file={ONLINE_FLAG_FILE},
-     spw={USER_SPW_WHOLE} (or "" if do_split=False),
-     do_split={DO_SPLIT}, execute=False) -> run.
-     Set {CAL_MS} = {WORKDIR}/calibrators.ms if do_split=True, else {VIS}.
+P4.  Preflag, split, and dead-antenna check (Step 2):
+     P4a. ms_apply_preflag(ms_path, workdir,
+          cal_fields={CAL_FIELDS} (or "" if do_split=False),
+          online_flag_file={ONLINE_FLAG_FILE},
+          spw={USER_SPW_WHOLE} (or "" if do_split=False),
+          do_split={DO_SPLIT}, execute=False) -> run.
+          Set {CAL_MS} = {WORKDIR}/calibrators.ms if do_split=True, else {VIS}.
+     P4b. Call ms_antenna_amp_stats({CAL_MS}, field=<cal>,
+          spw={USER_SPW_WHOLE}, datacolumn='DATA') once per distinct
+          calibrator <cal> in {CAL_FIELDS} (do NOT pool calibrators of
+          different flux densities).
+          Collect dead = antennas matching T.dead_ant:
+          1. On <best_cal> (the highest-array_median_amp calibrator where
+             the antenna has n_unflagged_samples > 0), ratio_to_array_median
+             != null AND ratio_to_array_median <= 0.05 AND near_zero_fraction
+             != null AND near_zero_fraction >= 0.95; AND
+          2. No other calibrator where the antenna has n_unflagged_samples > 0
+             shows it healthy (ratio_to_array_median >= 0.50 AND
+             amp_median > 2 * amp_median(<best_cal>)).
+          - len(dead) > 3 -> hard stop and report (do not flag).
+          - 1 <= len(dead) <= 3 -> for each antenna in dead, call
+            ms_flag_data(ms_path=<each>, workdir={WORKDIR}, antenna=<name>,
+            reason="<name> dead unflagged antenna (T.dead_ant in precal P4b)",
+            execute=True) on {VIS} and {CAL_MS} (one call if {CAL_MS} == {VIS}).
 
 P5.  Priorcals (Step 3):
      ms_generate_priorcals({CAL_MS}, workdir, execute=False) -> run;
@@ -263,6 +280,7 @@ Side rules:
 | Name | Limit |
 |---|---|
 | `T.import` | `ms_verify_import`: `ready_for_preflag == True` (`ms_valid`, `flag_file_exists`, `flag_file_n_commands > 0`) |
+| `T.dead_ant` | Per-calibrator `ms_antenna_amp_stats({CAL_MS}, field=<cal>, spw={USER_SPW_WHOLE}, datacolumn='DATA')`: dead when on `<best_cal>` (highest-`array_median_amp` cal with `n_unflagged_samples > 0`) `ratio_to_array_median <= 0.05` and `near_zero_fraction >= 0.95`, and no other cal with `n_unflagged_samples > 0` has `ratio_to_array_median >= 0.50` and `amp_median > 2 * amp_median(<best_cal>)` (`1..3` flag across all fields on `{VIS}` and `{CAL_MS}`, one call if equal; `> 3` hard stop) |
 | `T.priorcals` | `tables[]`: `gain_curves.gc` `valid == True` (all bands); `opacities.opac` `valid == True` when `{BP_CENTRE_GHZ} >= 18` (optional below 18 GHz); `requantizer.rq` pass when valid (skipped if no `SYSPOWER`); `antpos.ap` optional |
 | `T.pol_scope` | `full_stokes == True`; zero-pol leakage `>= 1` scan; known-pol `>= 2` scans; unknown-pol `Df+QU` `>= 3` scans and `pa_spread_deg >= 10.0` (marginal caveat `< 30.0`) |
 | `T.refant` | `n_antennas >= 3` (else escalate); exclude `flag_score` near 0 and `{UV_EXCLUDED_ANTS}`; note `flag_score >> geo_score` (peripheral) or `INFERRED` |
@@ -304,7 +322,7 @@ Never edit `.flagonline.txt`. Pass `online_flag_file` straight to
 
 ---
 
-## Step 2 -- Preflag and calibrator split (P4)
+## Step 2 -- Preflag, calibrator split, and dead-antenna flagging (P4)
 
 ```
 ms_apply_preflag(
@@ -316,10 +334,26 @@ ms_apply_preflag(
     quack_interval_s = 5.0,
     do_split         = {DO_SPLIT},
     execute          = False,
+)  # -> run
+# One call per distinct calibrator <cal> in {CAL_FIELDS} (never pool fields):
+ms_antenna_amp_stats(
+    ms_path    = {CAL_MS},
+    field      = <cal>,
+    spw        = {USER_SPW_WHOLE},
+    datacolumn = 'DATA',
+)
+# If 1..3 antennas match T.dead_ant, flag each on {VIS} and {CAL_MS} (all fields; one call if {CAL_MS} == {VIS}):
+ms_flag_data(
+    ms_path = <{VIS} and {CAL_MS}>,
+    workdir = {WORKDIR},
+    antenna = <dead antenna name>,
+    reason  = '<name> dead unflagged antenna (T.dead_ant in precal P4b)',
+    execute = True,
 )
 ```
 Applies online, quack, shadow, zero-clip, `tfcrop`, and polarization extension
-in one `flagdata(mode='list')` pass (`preflag_cmds.txt` is the audit record).
+in one `flagdata(mode='list')` pass (`preflag_cmds.txt` is the audit record),
+then flags unflagged dead noise-floor antennas that `clipzeros=True` misses.
 With `do_split=True` and non-empty `{USER_SPW_WHOLE}`, `mstransform(reindex=False)`
 preserves original SPW IDs (channel slices `:` are rejected).
 

@@ -496,6 +496,8 @@ def load_effective_records(wd: Path) -> list[dict]:
     group_prods_canon: list[tuple[str, ...]] = []
     group_input_cts: list[set[str]] = []
     last_recreate_idx: dict[str, int] = {}
+    first_preflag_src_idx: dict[str, int] = {}
+    last_preflag_src_idx: dict[str, int] = {}
     for idx, grp in enumerate(groups):
         prods_c = tuple(
             p_c
@@ -508,12 +510,25 @@ def load_effective_records(wd: Path) -> list[dict]:
         group_input_cts.append(_group_input_caltables(grp, prods_c, wd))
         for new_ms in _group_recreated_ms(grp, prods_c, wd):
             last_recreate_idx[new_ms] = idx
+        if str(grp[0].get("stage", "")) == "preflag":
+            pf_params = grp[-1].get("params") if isinstance(grp[-1].get("params"), dict) else {}
+            pf_src = _canon_path(str(pf_params.get("ms_path", "")), wd) or (
+                prods_c[0] if prods_c else ""
+            )
+            if pf_src:
+                first_preflag_src_idx.setdefault(pf_src, idx)
+                last_preflag_src_idx[pf_src] = idx
 
     # Forward invalidity pre-pass: any step whose input MS is recreated from scratch
-    # later (import_asdm / preflag retry), or whose input table/caltable was produced
-    # by such a wiped step and not yet re-created, cannot run before the recreation.
+    # later (import_asdm / preflag retry), or whose flags on src_ms were rolled back
+    # by a later preflag retry restoring 'before_preflag', cannot run before the retry.
     wiped_indices: set[int] = set()
-    if last_recreate_idx:
+    preflag_retried_srcs = {
+        m
+        for m, last_i in last_preflag_src_idx.items()
+        if first_preflag_src_idx.get(m, last_i) < last_i
+    }
+    if last_recreate_idx or preflag_retried_srcs:
         invalid_paths: set[str] = set()
 
         def _path_is_invalid(p_c: str) -> bool:
@@ -522,6 +537,16 @@ def load_effective_records(wd: Path) -> list[dict]:
             if p_c in invalid_paths:
                 return True
             return any(str(anc) in invalid_paths for anc in Path(p_c).parents)
+
+        def _rolled_back_by_preflag_retry(p_c: str, stage_name: str, step_idx: int) -> bool:
+            if stage_name in ("set_intents", "intents", "priorcals", "setjy", "setjy_polcal"):
+                return False
+            candidates = [p_c] + [str(anc) for anc in Path(p_c).parents if anc.name.endswith(".ms")]
+            return any(
+                c in preflag_retried_srcs
+                and first_preflag_src_idx[c] < step_idx < last_preflag_src_idx[c]
+                for c in candidates
+            )
 
         for idx, grp in enumerate(groups):
             stg = str(grp[0].get("stage", ""))
@@ -542,12 +567,14 @@ def load_effective_records(wd: Path) -> list[dict]:
                 continue
 
             if stg == "preflag":
-                src_ms = _canon_path(str(params.get("ms_path", "")), wd)
-                if not src_ms and len(prods_c) >= 2:
-                    src_ms = prods_c[0]
+                src_ms = _canon_path(str(params.get("ms_path", "")), wd) or (
+                    prods_c[0] if prods_c else ""
+                )
                 recreated = _group_recreated_ms(grp, prods_c, wd)
-                if _path_is_invalid(src_ms) or any(
-                    last_recreate_idx.get(m, -1) > idx for m in recreated
+                if (
+                    _path_is_invalid(src_ms)
+                    or (src_ms and last_preflag_src_idx.get(src_ms, -1) > idx)
+                    or any(last_recreate_idx.get(m, -1) > idx for m in recreated)
                 ):
                     wiped_indices.add(idx)
                     invalid_paths.update(recreated)
@@ -591,6 +618,7 @@ def load_effective_records(wd: Path) -> list[dict]:
 
             input_recreated_later = any(
                 last_recreate_idx.get(p, -1) > idx
+                or _rolled_back_by_preflag_retry(p, stg, idx)
                 or any(
                     anc.name.endswith(".ms") and last_recreate_idx.get(str(anc), -1) > idx
                     for anc in Path(p).parents
@@ -618,6 +646,7 @@ def load_effective_records(wd: Path) -> list[dict]:
     kept_auto_flag_caltables: set[str] = set()
     kept_setjy_at: dict[tuple[str, str, str], int] = {}
     kept_applycal_at: dict[tuple[str, str], tuple[int, set[str], tuple[str, ...]]] = {}
+    rolled_back_apply_by_ms: dict[str, int] = {}
     kept_corrected_consumers_by_ms: dict[str, list[int]] = {}
     kept_model_consumers_by_ms: dict[str, list[int]] = {}
     kept_ms_activity_by_ms: dict[str, list[int]] = {}
@@ -650,6 +679,21 @@ def load_effective_records(wd: Path) -> list[dict]:
             and not any(p.endswith(".ms") for p in prods_c)
             and not meas.get("modifies_in_place")
         )
+
+        # (a2) ms_casa_task:flagmanager(mode='restore'): rollback step for a failed applycal.
+        #      Drop the restore itself from replay and invalidate earlier unconsumed applycals
+        #      on the same MS so replay runs only the clean post-recovery applycal chain.
+        inner_params = params.get("params") if isinstance(params.get("params"), dict) else {}
+        if (
+            stg == "ms_casa_task:flagmanager"
+            and str(meas.get("mode") or params.get("mode") or inner_params.get("mode") or "")
+            .strip()
+            .lower()
+            == "restore"
+        ):
+            for m_c in ms_targets:
+                rolled_back_apply_by_ms.setdefault(m_c, idx)
+            continue
 
         # (b) set_intents / intents: deduplicate by canonical MS path so replay never
         #     triggers IntentsAlreadyPopulatedError on a second call.
@@ -770,6 +814,21 @@ def load_effective_records(wd: Path) -> list[dict]:
         #     and no newly solved caltables applied in the later applycal (e.g. Stokes IQUV 7c -> polcal -> 5b).
         elif stg == "applycal":
             ms_c = prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd)
+            ap_mode = (
+                str(meas.get("applymode") or params.get("applymode") or "calflag").strip().lower()
+            )
+            if ap_mode == "calonly" and (
+                not ms_c
+                or not _has_idx_between(
+                    kept_corrected_consumers_by_ms.get(ms_c, []), idx, len(groups)
+                )
+            ):
+                continue
+            rb_idx = rolled_back_apply_by_ms.get(ms_c, -1) if ms_c else -1
+            if rb_idx > idx and not _has_idx_between(
+                kept_corrected_consumers_by_ms.get(ms_c, []), idx, rb_idx
+            ):
+                continue
             raw_gts = params.get("gaintable")
             gts = (
                 raw_gts

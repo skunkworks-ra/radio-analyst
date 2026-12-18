@@ -206,7 +206,7 @@ The following table maps each polcal step to the exact MCP tool and key paramete
 | Cross-hand delay | `ms_gaincal` | `gaintype='KCROSS'`, `combine='scan'` (omit `smodel` when `angle_cal` has physical polarized `MODEL_DATA` from `ms_setjy_polcal`) | Must run before D-terms; per-SPW by default, `'scan,spw'` is a deliberate multiband choice; pass `smodel` only on an unmodeled source away from the feed null (Step 2) |
 | D-term leakage | `ms_polcal` | `poltype='Df'` or `'Df+QU'`, `solint='inf'`, `combine='scan'` | `Df` for known-pol/zero-pol sources (no PA needed); `Df+QU` only for unknown-pol sources (PA coverage as a continuum, above) |
 | Position angle | `ms_polcal` | `poltype='Xf'`, `solint='inf'`, `combine='scan'` | Run whenever a Cat A pol standard is present (`pol_angle_calibrator.category == 'A'`); independent of PA coverage; requires D-terms in gaintable |
-| Apply all tables | `ms_applycal` | One call per field type, as 07 Step 7: priorcals → K → B → `gain.fluxscaled` → Kcross → D → X | Table order is required by RIME; `parang=True` mandatory; see Step 5 |
+| Apply all tables | `ms_applycal` | One call per field type, as 07 Step 7: priorcals -> K -> B -> `{FINAL_GAIN_TABLE}` -> Kcross -> D -> X | Table order is required by RIME; `parang=True` mandatory; see Step 5 |
 
 ---
 
@@ -294,8 +294,8 @@ Do not assume multiband; decide per dataset.
   **AND** `|delay_ns - median_delay_ns| > 5 * MAD_spw_ns` (median and MAD taken within each baseband: SPWs whose `ms_spectral_window_list` names share a baseband token, e.g. `A0C0` vs `B0D1` in `EVLA_C#A0C0#0`; basebands carry different delays, so a median pooled across them flags the minority baseband; when the names carry no baseband token, pool all SPWs) -- this indicates
   narrowband RFI hijacked the FFT delay peak on that SPW (even at low visibility
   flag fraction). Flag the bad SPW's solutions immediately via
-  `ms_flag_caltable(caltable_path='{WORKDIR}/kcross.K', mode='manual',
-  spw='<bad_spw>', reason='cross-SPW kcross phase-turn outlier (>0.25 cycles and >5*MAD)')`
+  `ms_flag_caltable(caltable_path='{WORKDIR}/kcross.K', workdir={WORKDIR}, mode='manual',
+  spw='<bad_spw>', reason='cross-SPW kcross phase-turn outlier (>0.25 cycles and >5*MAD)', execute=True)`
   (or exclude that SPW from downstream solves and imaging) BEFORE running Step 3.
 
 ---
@@ -357,9 +357,9 @@ polcal(
 A small number of antennas with D-terms slightly above 10% is acceptable if the
 rest of the array is clean. An array-wide D-term above 10% is a systematic problem.
 
-**Before applying `dterms.D`, flag its solutions** with `ms_flag_caltable`
-(rflag, sigma=5.0) to remove RFI-contaminated outlier leakage solutions -- see
-"Caltable solution flagging" in 07-calibration-execution.md.
+**Before applying `dterms.D`, flag its solutions** with
+`ms_flag_caltable(caltable_path='{WORKDIR}/dterms.D', workdir={WORKDIR}, sigma=5.0, execute=True)`
+to remove RFI-contaminated outlier leakage solutions (see `T.calflag` in 07-calibration-execution.md).
 
 ---
 
@@ -405,10 +405,12 @@ polcal(
 parallactic angle correction is not applied and the D-term corrections are wrong.
 
 Apply per field type, exactly as 07 Step 7 does, with the three polarisation
-tables appended. The gain table is **`gain.fluxscaled`**, not `gain.G`: `gain.G`
-carries the phase calibrator's pre-fluxscale amplitudes, so applying it leaves
-the target off the flux scale. The solves in Steps 2-4 may use `gain.G` as a
-prior; the final apply may not.
+tables appended. The gain table is **`gain.fluxscaled`**, not `gain.G` (except
+on a single-calibrator MS where `fluxscale` was skipped and `gain.G` is the
+only final gain table): on multi-calibrator MSs `gain.G` carries the phase
+calibrator's pre-fluxscale amplitudes, so applying it leaves the target off the
+flux scale. The solves in Steps 2--4 may use `gain.G` as a prior; the final
+apply uses `gain.fluxscaled` whenever present.
 
 **Which MS receives calibrator `applycal` (5a):** always `{FULL_MS}`, the
 same MS as the target call (5b), as in 07 Step 7. A split `calibrators.ms` is
@@ -421,13 +423,13 @@ POLINTERP = ['nearest', 'nearest', 'nearest']   # one solution each (solint='inf
 
 # 5a -- EVERY calibrator (flux, phase, distinct pol-angle, distinct leakage):
 # one call per calibrator field, ALWAYS using its OWN gainfield=<calibrator field>
-# (NEVER transfer a phase cal's gain onto a distinct polarization-angle or leakage calibrator, and never leave gainfield='' on gain.fluxscaled!)
+# (NEVER transfer a phase cal's gain onto a distinct polarization-angle or leakage calibrator, and never leave gainfield='' on {FINAL_GAIN_TABLE}!)
 ms_applycal(
     ms_path    = {FULL_MS},   # always the full MS; equals {VIS} only when do_split=False
     field      = <calibrator field>,
-    gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled] + POLTABLES,
-    gainfield  = [''] * len(PRIORCALS) + ['', '', <calibrator field>] + POLFIELD,
-    interp     = [''] * len(PRIORCALS) + ['nearest,nearestflag', 'nearest', 'nearest'] + POLINTERP,
+    gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}] + POLTABLES,
+    gainfield  = [''] * len({PRIORCALS}) + ['', '', <calibrator field>] + POLFIELD,
+    interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'nearest'] + POLINTERP,
     parang     = True,     # CRITICAL -- must be True for polarimetric data
     calwt      = False,
     applymode  = 'calflag',
@@ -435,13 +437,13 @@ ms_applycal(
     execute    = False,
 )
 
-# 5b -- science target: the phase calibrator's gain rows, interpolated in time
+# 5b -- science target: the phase calibrator's gain rows (or {FLUX_FIELD} on single-cal MS), interpolated in time
 ms_applycal(
     ms_path    = {FULL_MS},
     field      = {TARGET_FIELD},
-    gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled] + POLTABLES,
-    gainfield  = [''] * len(PRIORCALS) + ['', '', {PHASE_FIELD}] + POLFIELD,
-    interp     = [''] * len(PRIORCALS) + ['nearest,nearestflag', 'nearest', 'linear'] + POLINTERP,
+    gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}] + POLTABLES,
+    gainfield  = [''] * len({PRIORCALS}) + ['', '', <nearest phase cal, or {FLUX_FIELD} on single-cal MS>] + POLFIELD,
+    interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'linear'] + POLINTERP,
     parang     = True,
     calwt      = False,
     applymode  = 'calflag',
@@ -481,7 +483,8 @@ These are written alongside `delay.K`, `bandpass.B`, `gain.G` in `{WORKDIR}`.
 | `{LEAKAGE_CAL_FIELD}` | `ms_pol_cal_conditions` → `leakage_calibrator.source`, or a field you chose from `leakage_cal_candidates` (often the same as the angle cal) |
 | `{REFANT}` | `ms_refant` -- same reference antenna used throughout |
 | `{PRIORCALS}` | from `ms_verify_priorcals.priorcals_list` |
-| `{ALL_FIELDS}` | `ms_field_list` → all field names, comma-separated |
+| `{FINAL_GAIN_TABLE}` | `'{WORKDIR}/gain.fluxscaled'` when present, else `'{WORKDIR}/gain.G'` (single-calibrator MS) |
+| `{ALL_FIELDS}` | `ms_field_list` -> all field names, comma-separated |
 
 ---
 

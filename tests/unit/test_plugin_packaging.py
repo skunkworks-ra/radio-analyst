@@ -342,7 +342,7 @@ def test_section3_command_and_skill_argument_and_grant_fixes():
     assert "applycal_field=bp_field" in precal
 
     calibrate = (REPO_ROOT / ".claude" / "commands" / "calibrate.md").read_text()
-    assert "ms_verify_priorcals(calibrators.ms, workdir)" in calibrate
+    assert "ms_verify_priorcals({CAL_MS}, workdir)" in calibrate
     assert "ms_verify_priorcals(workdir)" not in calibrate
 
     cal_skill = (

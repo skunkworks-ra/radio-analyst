@@ -407,6 +407,27 @@ with open({result_path!r}, "w") as _fh:
 """
 
 
+def _active_stage_log_ms_paths(workdir_path: Path) -> set[Path]:
+    """Resolved MS paths already operated on by this reduction in stage_log.jsonl."""
+    from contextlib import suppress
+
+    from ms_inspect.util.stage_log import read_stage_log
+
+    paths: set[Path] = set()
+    for entry in read_stage_log(workdir_path):
+        prod = entry.get("product")
+        if isinstance(prod, str) and prod.strip().endswith(".ms"):
+            with suppress(Exception):
+                paths.add(Path(prod).expanduser().resolve())
+        ep = entry.get("params")
+        if isinstance(ep, dict):
+            mp = ep.get("ms_path")
+            if isinstance(mp, str) and mp.strip().endswith(".ms"):
+                with suppress(Exception):
+                    paths.add(Path(mp).expanduser().resolve())
+    return paths
+
+
 def run(task: str, params: dict[str, Any], workdir: str, execute: bool = False) -> dict:
     """
     Run casatasks.<task>(**params), or write the script that does.
@@ -475,9 +496,16 @@ def run(task: str, params: dict[str, Any], workdir: str, execute: bool = False) 
                 f"workdir {workdir_path}.",
                 ms_path=data_in,
             )
+        is_flagmanager_restore = (
+            task == "flagmanager" and str(params.get("mode") or "list").strip().lower() == "restore"
+        )
+        allowed_external_ms = (
+            _active_stage_log_ms_paths(workdir_path) if is_flagmanager_restore else set()
+        )
         for ts in target_strs:
             tp = Path(ts).expanduser().resolve()
-            if tp == workdir_path or not tp.is_relative_to(workdir_path):
+            inside_wd = tp != workdir_path and tp.is_relative_to(workdir_path)
+            if not inside_wd and not (is_flagmanager_restore and tp in allowed_external_ms):
                 raise ComputationError(
                     f"{task} modifies {tp} in place, which is not strictly inside workdir "
                     f"{workdir_path}. Split or copy the input into workdir first.",
@@ -515,7 +543,11 @@ def run(task: str, params: dict[str, Any], workdir: str, execute: bool = False) 
     from ms_modify.pathguard import next_flag_version, next_script_path
 
     product = next(iter(outputs.values()), "") or data_in or str(workdir_path)
-    measurement = {"modifies_in_place": in_place} if in_place else {}
+    measurement: dict[str, Any] = {"modifies_in_place": in_place} if in_place else {}
+    if task == "flagmanager" and should_record:
+        measurement["mode"] = str(run_params.get("mode") or "list").strip().lower()
+        if isinstance(run_params.get("versionname"), str) and run_params["versionname"].strip():
+            measurement["versionname"] = run_params["versionname"].strip()
     script = next_script_path(workdir_path, f"casa_task_{task}.py")
     result_path = str(script) + ".result.json"
     write_script(

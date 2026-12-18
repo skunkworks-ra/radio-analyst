@@ -924,3 +924,274 @@ def test_initial_rflag_mode_reports_the_recorded_skip(fake_ms, monkeypatch):
     data = _run(ms, workdir)["data"]
     assert data["initial_rflag_mode"] == "skipped_no_model"
     assert "initial_rflag" not in data["missing_precal_steps"]
+
+
+def test_single_calibrator_ms_advances_without_fluxscale_after_ap_gain(fake_ms, monkeypatch):
+    """A single-calibrator MS has no transfer calibrator for fluxscale. It stays at
+    delay_bandpass_gain through G0/K/B, then advances cleanly after gaincal(G, ap)."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(
+        workdir,
+        "gaincal",
+        product="/w/initial_phase.G0",
+        measurement={"gaintype": "G", "calmode": "p"},
+    )
+    _log(workdir, "gaincal", product="/w/delay.K", measurement={"gaintype": "K", "calmode": "p"})
+    _log(workdir, "bandpass", product="/w/bandpass.B")
+
+    before_g = _run(ms, workdir)["data"]
+    assert before_g["fluxscale_required"]["value"] is False
+    assert before_g["next_recommended_step"] == "delay_bandpass_gain"
+
+    _log(workdir, "gaincal", product="/w/gain.G", measurement={"gaintype": "G", "calmode": "ap"})
+    after_g = _run(ms, workdir)["data"]
+    assert after_g["fluxscale_required"]["value"] is False
+    assert after_g["next_recommended_step"] == "applycal_target"
+
+    _apply(workdir, ms, "T")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "polcal"
+
+
+def test_multi_calibrator_ms_still_requires_fluxscale(fake_ms, monkeypatch):
+    """With 2+ calibrators, gaincal(G, ap) + bandpass without fluxscale stays at delay_bandpass_gain."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (["3C286", "J0319+4130", "3C391"], {2}, None, None),
+    )
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(workdir, "gaincal", product="/w/gain.G", measurement={"gaintype": "G", "calmode": "ap"})
+    _log(workdir, "bandpass", product="/w/bandpass.B")
+
+    before_fs = _run(ms, workdir)["data"]
+    assert before_fs["fluxscale_required"]["value"] is True
+    assert before_fs["next_recommended_step"] == "delay_bandpass_gain"
+
+    _log(workdir, "fluxscale", product="/w/gain.fluxscaled")
+    after_fs = _run(ms, workdir)["data"]
+    assert after_fs["next_recommended_step"] == "applycal_target"
+
+
+def test_calonly_apply_and_flagmanager_restore_do_not_mark_target_complete(fake_ms, monkeypatch):
+    """Interim applymode='calonly' must not advance past applycal_target, and
+    flagmanager(mode='restore') must reset prior target applycal coverage."""
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "corrected_data": True,
+            "parang": True,
+            "applymode": "calonly",
+            "pol_types": [],
+        },
+    )
+    res_calonly = _run(ms, workdir)["data"]
+    assert res_calonly["target_applied_all_fields"]["value"] is False
+    assert res_calonly["next_recommended_step"] == "applycal_target"
+
+    _apply(workdir, ms, "T")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+
+    _log(
+        workdir,
+        "ms_casa_task:flagmanager",
+        product=str(ms),
+        measurement={
+            "modifies_in_place": [str(ms)],
+            "mode": "restore",
+            "versionname": "applycal_1",
+        },
+    )
+    res_restored = _run(ms, workdir)["data"]
+    assert res_restored["target_applied_all_fields"]["value"] is False
+    assert res_restored["next_recommended_step"] == "applycal_target"
+
+
+def test_single_calibrator_duplicate_field_ids_and_failed_retry_invalidation(fake_ms, monkeypatch):
+    """Duplicate FIELD_IDs sharing one calibrator name count as 1 calibrator, and
+    a failed retry (exists=False) invalidates an earlier gain.G success."""
+    import json
+
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (["3C286", "3C286", "T"], {2}, None, None),
+    )
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(workdir, "bandpass", product="/w/bandpass.B")
+    _log(workdir, "gaincal", product="/w/gain.G", measurement={"gaintype": "G", "calmode": "ap"})
+
+    r1 = _run(ms, workdir)["data"]
+    assert r1["fluxscale_required"]["value"] is False
+    assert r1["next_recommended_step"] == "applycal_target"
+
+    # A later failed retry on /w/gain.G invalidates the earlier success.
+    with open(workdir / STAGE_LOG_NAME, "a") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "stage": "gaincal",
+                    "product": "/w/gain.G",
+                    "exists": False,
+                    "measurement": {"gaintype": "G", "calmode": "ap"},
+                }
+            )
+            + "\n"
+        )
+    r2 = _run(ms, workdir)["data"]
+    assert r2["next_recommended_step"] == "delay_bandpass_gain"
+
+
+def test_reduction_log_drops_flagmanager_restore_and_rolled_back_applycal(tmp_path):
+    """Replay must drop flagmanager(mode='restore') and the pre-restore applycal it rolled back."""
+    import json
+
+    from ms_create.reduction_log import load_effective_records
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+    wd = tmp_path / "work"
+    wd.mkdir()
+    ms = tmp_path / "obs.ms"
+    ms.mkdir()
+    gt = wd / "gain.fluxscaled"
+    gt.mkdir()
+
+    entries = [
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "field": "T", "gaintable": [str(gt)]},
+            "measurement": {"field": "T", "applymode": "calflag"},
+        },
+        {
+            "stage": "ms_casa_task:flagmanager",
+            "product": str(ms),
+            "exists": True,
+            "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+            "measurement": {"modifies_in_place": [str(ms)], "mode": "restore"},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "field": "T", "gaintable": [str(gt)]},
+            "measurement": {"field": "T", "applymode": "calflag"},
+        },
+    ]
+    (wd / STAGE_LOG_NAME).write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    kept = load_effective_records(wd)
+    assert [r["tool"] for r in kept] == ["ms_applycal"]
+
+
+def test_reduction_log_wipes_attempt1_p4b_flag_data_on_preflag_retry(tmp_path):
+    """A preflag retry restores before_preflag on {VIS}; Attempt 1's P4b flag_data({VIS})
+    and flag_data({CAL_MS}) must both be wiped, while set_intents before Attempt 1 stays."""
+    import json
+
+    from ms_create.reduction_log import load_effective_records
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+    wd = tmp_path / "work"
+    wd.mkdir()
+    ms = tmp_path / "obs.ms"
+    ms.mkdir()
+    cal = wd / "calibrators.ms"
+    cal.mkdir()
+
+    entries = [
+        {
+            "stage": "set_intents",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms)},
+        },
+        {
+            "stage": "preflag",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "do_split": True},
+        },
+        {
+            "stage": "preflag",
+            "product": str(cal),
+            "exists": True,
+            "params": {"ms_path": str(ms), "do_split": True},
+        },
+        {
+            "stage": "flag_data",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "antenna": "ea13"},
+        },
+        {
+            "stage": "flag_data",
+            "product": str(cal),
+            "exists": True,
+            "params": {"ms_path": str(cal), "antenna": "ea13"},
+        },
+        {
+            "stage": "preflag",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "do_split": True},
+        },
+        {
+            "stage": "preflag",
+            "product": str(cal),
+            "exists": True,
+            "params": {"ms_path": str(ms), "do_split": True},
+        },
+        {
+            "stage": "flag_data",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "antenna": "ea13"},
+        },
+        {
+            "stage": "flag_data",
+            "product": str(cal),
+            "exists": True,
+            "params": {"ms_path": str(cal), "antenna": "ea13"},
+        },
+    ]
+    (wd / STAGE_LOG_NAME).write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    kept = load_effective_records(wd)
+    assert [r["tool"] for r in kept] == [
+        "ms_set_intents",
+        "ms_apply_preflag",
+        "ms_flag_data",
+        "ms_flag_data",
+    ]

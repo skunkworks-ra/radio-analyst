@@ -164,9 +164,9 @@ ms_gaincal(
     gaintype  = 'G',
     calmode   = 'p',
     minsnr    = 3.0,
-    gaintable = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled],
-    gainfield = [''] * len(PRIORCALS) + ['', '', {PHASE_FIELD}],
-    interp    = [''] * len(PRIORCALS) + ['nearest,nearestflag', 'nearest', 'linear'],
+    gaintable = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}],
+    gainfield = [''] * len({PRIORCALS}) + ['', '', <nearest phase cal, or {FLUX_FIELD} on single-cal MS>],
+    interp    = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'linear'],
     workdir   = {WORKDIR},
     execute   = False,
 )
@@ -180,10 +180,11 @@ solutions show tens to hundreds of degrees, and the flux scale is lost. If the
 polarisation tables were applied (09 Step 5), append `kcross.K`, `dterms.D` and
 `polangle.X` with `gainfield=''` and `interp='nearest'`.
 
-`gainfield` takes `gain.fluxscaled` from `{PHASE_FIELD}` only, exactly as the
-apply in Step 2 does. Without it the solve draws rows from every field,
-interpolated in time, and a target scan next to a flux-calibrator scan picks up
-that field's solutions.
+`gainfield` takes `gain.fluxscaled` (or `gain.G` on a single-calibrator MS where
+`fluxscale` was skipped) from `{PHASE_FIELD}` (or `{FLUX_FIELD}` on a single-cal
+MS) only, exactly as the apply in Step 2 does. Without it the solve draws rows
+from every field, interpolated in time, and a target scan next to a flux-calibrator
+scan picks up that field's solutions.
 
 Parameter choices:
 
@@ -235,9 +236,9 @@ ms_applycal(
     field      = {TARGET_FIELD},
     # When 09 Step 5 applied the polarisation tables, insert kcross.K,
     # dterms.D (and polangle.X) before pcal1.g, gainfield '' and interp 'nearest'.
-    gaintable  = {PRIORCALS} + [delay.K, bandpass.B, gain.fluxscaled, f"{WORKDIR}/pcal1.g"],
-    gainfield  = [''] * len(PRIORCALS) + ['', '', {PHASE_FIELD}, ''],
-    interp     = [''] * len(PRIORCALS) + ['nearest,nearestflag', 'nearest', 'linear', 'nearest'],
+    gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}, f"{WORKDIR}/pcal1.g"],
+    gainfield  = [''] * len({PRIORCALS}) + ['', '', <nearest phase cal, or {FLUX_FIELD} on single-cal MS>, ''],
+    interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'linear', 'nearest'],
     calwt      = False,
     applymode  = 'calflag',
     workdir    = {WORKDIR},

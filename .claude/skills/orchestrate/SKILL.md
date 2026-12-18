@@ -220,34 +220,38 @@ failed precal check stops.
 
 When `stokes=IQUV`: `Read({orch}/checks-polcal-iquv.md)` and apply its Stage 2 `pol_scope:` check before proceeding.
 
-### 3. calibrate (07-calibration-execution.md:647-664, decision gate; 11-imaging.md:55-69, coherence gate)
+### 3. calibrate (`07-calibration-execution.md` `T.gate` / `T.ant_intersection`; `11-imaging.md` `Step 0.5` / `T.coherence`)
 
-Read the phase calibrator fields from `ms_field_list({cal})`, the target fields
+Read the phase calibrator fields (or primary flux calibrator when single-calibrator MS has no separate phase cal) from `ms_field_list({cal})`, the target fields
 from `ms_field_list({ms})`, and the channel range from
 `ms_spectral_window_list({cal})` `suggested.center_channels_string` (the same
-in-band range the solves used, 11:58-59). That string is per SpW, e.g.
+in-band range the solves used, `11-imaging.md` `Step 0.5`). That string is per SpW, e.g.
 `0:5~58,1:5~58`; `ms_corrected_stats` takes one `chan_start`/`chan_end`. When
 every SpW has the same range, pass it. When they differ, mark the three
-coherence rows `not_checked` with the string as the reason.
+coherence rows `not_checked` with the string as the reason. Let `{final_gain}` be
+`{workdir}/gain.fluxscaled` when `fluxscale_required == true`, else `{workdir}/gain.G`.
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| BP flagged fraction (07:653) | `ms_calsol_stats({workdir}/bandpass.B)` `overall_flagged_frac` | < 0.20 | stop: the fix is more RFI excision in precal (07:660), which this orchestrator does not run |
-| Gain flagged fraction (07:654) | `ms_calsol_stats({workdir}/gain.G)` `overall_flagged_frac` | < 0.15 | stop, as above |
-| Antennas lost (07:655) | `ms_calsol_stats` `n_antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, `gain.G` | <= 3 each | stop (07:663) |
-| fluxscale done, `gain.fluxscaled` written (07:658) | `ms_workflow_status({ms}, workdir)` `final_solves_completed` | contains `"fluxscale"` | retry |
-| CORRECTED on the target (commands/image.md step 1) | same, `corrected_populated_target` (and `products_recorded.applycal` includes `{ms}`) | true | retry |
-| Phase cal coherence (11:67) | `ms_corrected_stats({ms}, field=<phase cals>, chan_start, chan_end)` `phase_rms_deg` (calibrator applycal writes the full MS, 07 Step 7) | < 30 | retry, re-solve |
-| Phase cal gains (11:68) | same, `amp_robust_std` vs `amp_median` | < ~20% | retry |
-| Target not decorrelated (11:69) | `ms_corrected_stats({ms}, field=<targets>, chan_start, chan_end)` `amp_median`, `amp_robust_std` | `amp_median` > 0, std not >> median | retry |
+| BP flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/bandpass.B)` `overall_flagged_frac` | < 0.20 | stop: the fix is more RFI excision in precal, which this orchestrator does not run |
+| Gain flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/gain.G)` `overall_flagged_frac` (and `{final_gain}` if distinct) | < 0.15 | stop, as above |
+| Antennas lost (`T.gate`) | `ms_calsol_stats` `n_antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, `gain.G` (and `{final_gain}` if distinct) | <= 3 each | stop (`T.gate`) |
+| Antenna-set intersection (`T.ant_intersection`) | `len(common) / n_antennas_in_main_table` across `delay.K`, `bandpass.B`, `{final_gain}` (`surviving = {ant_names[i] for f is not None and f < 1.0}`) | >= 0.50 | stop (`T.ant_intersection`) |
+| Final solves complete (`T.done`) | `ms_workflow_status({ms}, workdir)` `fluxscale_required`, `final_solves_completed`, `next_recommended_step` | `next_recommended_step != "delay_bandpass_gain"` (`"fluxscale"` in `final_solves_completed` when `fluxscale_required == true`) | retry |
+| CORRECTED on the target (`T.done`) | same, `corrected_populated_target` (and `products_recorded.applycal` includes `{ms}`) | true | retry |
+| Phase cal coherence (`11-imaging.md` `T.coherence`) | `ms_corrected_stats({ms}, field=<phase cals or flux cal on single-cal MS>, chan_start, chan_end)` `phase_rms_deg` (calibrator applycal writes the full MS, `07` Step 7) | < 30 | retry, re-solve |
+| Phase cal gains (`11-imaging.md` `T.coherence`) | same, `amp_robust_std` vs `amp_median` | < ~20% | retry |
+| Target not decorrelated (`11-imaging.md` `T.coherence`) | `ms_corrected_stats({ms}, field=<targets>, chan_start, chan_end)` `amp_median`, `amp_robust_std` | `amp_median` > 0, std not >> median | retry |
 
-Record the target's `phase_rms_deg` per pointing beside that row. 11:69 gives no
+Record the target's `phase_rms_deg` per pointing beside that row. `11-imaging.md` `Step 0.5` gives no
 phase criterion for the target (a resolved source has structure phase), so it
 is a number to report, not a pass/fail.
 
-Note as `not_checked` for final `caveats`: 07:656 (lost antennas flagged on both
-MSs: no read-only tool measures it) and 07:657 (fluxscale flux vs
-`flux_estimate`: note the stage's reported value from the handoff).
+Note as `not_checked` for final `caveats`: `C5` / `T.dead_ant` (lost antennas flagged on both
+MSs: no read-only tool measures it), `T.fluxscale` (fluxscale flux vs
+`flux_estimate`: note the stage's reported value from the handoff), and
+`T.flag_jump` (before/after `applycal` flag deltas: note the stage's reported
+values from the handoff).
 
 ### 3b. polcal (`stokes=IQUV` only)
 

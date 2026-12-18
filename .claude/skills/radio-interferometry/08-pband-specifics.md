@@ -140,6 +140,6 @@ and `minsnr=3.0` for gain calibration.
 Prefer a mid-array antenna with:
 - No known RFI sensitivity issues
 - Stable gain solutions in the initial phase solve
-- Low flag fraction from `ms_antenna_flag_fraction`
+- Low flag fraction from `ms_flag_summary` (`per_antenna`)
 
 Use the `ms_refant` recommendation unless it has a flag fraction > 20%.

@@ -152,7 +152,7 @@ Read each file with the Read tool only when you reach that stage:
 - `05-calibrator-science.md`
 - `06-failure-modes.md`
 - `07-calibration-execution.md`
-- `07b-gaincal-recovery.md` (only when a 07 Step 4b check fails)
+- `07b-gaincal-recovery.md` (only when a 07 `C8a` or `C13r` check fails)
 - `08-pband-specifics.md`
 - `09-polcal-execution.md`
 - `09b-polcal-reference.md` (polarisation reference tables, on demand from 09)

@@ -26,6 +26,7 @@ tools:
   ms-inspect_ms_phase_cal_lookup: true
   ms-modify_ms_flag_caltable: true
   ms-modify_ms_flag_data: true
+  ms-modify_ms_casa_task: true
 permission:
   edit: deny
   webfetch: deny
@@ -49,6 +50,7 @@ permission:
   ms-inspect_ms_phase_cal_lookup: allow
   ms-modify_ms_flag_caltable: allow
   ms-modify_ms_flag_data: allow
+  ms-modify_ms_casa_task: allow
 ---
 
 You run one stage of a reduction for the orchestrator. Nothing else.

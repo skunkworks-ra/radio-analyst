@@ -383,7 +383,13 @@ def test_applycal_measures_the_column_it_exists_to_populate(ms_and_workdir, tmp_
         )
     )
     assert _measurements(script) == [
-        {"field": "0", "corrected_data": "_corrected", "parang": True, "pol_types": "_pol"}
+        {
+            "field": "0",
+            "corrected_data": "_corrected",
+            "parang": True,
+            "applymode": "calflag",
+            "pol_types": "_pol",
+        }
     ]
     assert _module_level_index(script, "applycal") < _module_level_index(script, "_record_stage")
 
@@ -504,6 +510,7 @@ def test_applycal_emitted_code_runs_records_and_raises(tmp_path):
         "field": "0",
         "corrected_data": False,
         "parang": True,
+        "applymode": "calonly",
         "pol_types": [],  # '/x' cannot be opened, so it is not a pol table
     }
 
@@ -572,7 +579,7 @@ def test_gaincal_records_its_gaintype(ms_and_workdir):
         )
     )
     assert _recorded(script) == [("gaincal", caltable)]
-    assert _measurements(script) == [{"gaintype": "KCROSS"}]
+    assert _measurements(script) == [{"gaintype": "KCROSS", "calmode": "ap"}]
 
 
 def test_pol_types_snippet_matches_the_reader_prefixes():

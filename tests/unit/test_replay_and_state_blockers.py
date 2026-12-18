@@ -956,7 +956,7 @@ class TestFlagBackupsScriptCollisionsAndApplycal:
             / ".claude/skills/radio-interferometry/07-calibration-execution.md"
         ).read_text()
         sec_7b = skill_doc.split("### 7b")[1].split("### 7c")[0]
-        sec_7c = skill_doc.split("### 7c")[1].split("## Post-applycal")[0]
+        sec_7c = skill_doc.split("### 7c")[1].split("## Next stage")[0]
         assert "flagbackup = False" in sec_7b
         assert "flagbackup = True" in sec_7c
 

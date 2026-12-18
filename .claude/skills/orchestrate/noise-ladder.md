@@ -33,16 +33,18 @@ stands in for an earlier one:
 
 A. **Noise on the calibrator.** A point-source calibrator images to the noise
    when its own calibration is good. It is calibrated with its own gains
-   (`gainfield=<self>`, 07 Step 7b), so this tests the solutions on the
+   (`gainfield=<self>`, 07 Step 7a/7b), so this tests the solutions on the
    calibrator, not their transfer to the target (time interpolation between
-   scans, angular separation, ionosphere). Invoke
+   scans, angular separation, ionosphere). Use `<cal>` = the phase calibrator
+   (or the primary flux calibrator on a single-calibrator MS with no separate
+   phase cal). Invoke
    the `radio-analyst:image-stage` subagent via the Agent/task tool (never call
    `ms_tclean` yourself -- the orchestrator does not execute scripts) with
-   arguments `<ms_path> workdir=<workdir>`, `field: <phase cal>`, `stokes: I`,
-   `passes: 1`, `imagename: <phase cal>_noise` (its own name, so the target
+   arguments `<ms_path> workdir=<workdir>`, `field: <cal>`, `stokes: I`,
+   `passes: 1`, `imagename: <cal>_noise` (its own name, so the target
    images are not overwritten), plus its `SKILL EXCERPT FILE:` line
    (`{ri}/bundles/image.md`). Compare its `residual_rms_jy` against
-   `ms_radiometer_estimate({ms}, field=<phase cal>, stokes='I',
+   `ms_radiometer_estimate({ms}, field=<cal>, stokes='I',
    weighting='briggs', robust=0.5)` `thermal_rms_jy` (11 Step 9): within 2x
    rules out errors in the calibrator's own solutions. Over 2x: the calibration
    is suspect; stop and ask.

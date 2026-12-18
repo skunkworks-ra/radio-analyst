@@ -66,13 +66,9 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
     "calibrate": (
         "07-calibration-execution.md",
         (
-            "## Execution protocol",
+            "## Calibrate algorithm",
+            "## Thresholds",
             "## Placeholder reference",
-            "## Field selection",
-            "## solint guidance",
-            "## Calibration table naming",
-            "## Caltable solution flagging",
-            "## Drilling into",
             "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",
@@ -80,11 +76,7 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
             "## Step 4b ",
             "## Step 5 ",
             "## Step 6 ",
-            "## Decision gate",
-            "## Antenna-set consistency",
             "## Step 7 ",
-            "## Post-applycal assessment",
-            "## parang parameter",
         ),
     ),
     "polcal": (
@@ -376,9 +368,16 @@ def command_granted_mcp_tools(command_path: Path) -> set[str]:
     return granted
 
 
+# Deferred sibling skill files that a stage bundle directs its stage agent to Read on demand.
+_DEFERRED_STAGE_FILES: dict[str, tuple[str, ...]] = {
+    "calibrate": ("07b-gaincal-recovery.md", "08-pband-specifics.md"),
+}
+
+
 def verify_bundle_tool_grants(bundles: dict[str, str], repo_root: Path | None = None) -> list[str]:
-    """Return any violations where a bundle names a registered MCP tool not granted to its stage."""
+    """Return any violations where a bundle (or its deferred files) names an ungranted MCP tool."""
     root = repo_root or default_repo_root()
+    skill_dir = root / ".claude" / "skills" / "radio-interferometry"
     all_tools = registered_mcp_tools(root)
     problems: list[str] = []
     for name, content in bundles.items():
@@ -391,6 +390,21 @@ def verify_bundle_tool_grants(bundles: dict[str, str], repo_root: Path | None = 
             problems.append(
                 f"bundles/{name}.md mentions ungranted MCP tools for {cmd_name}: {ungranted}"
             )
+        for rel in _DEFERRED_STAGE_FILES.get(name, ()):
+            dep = skill_dir / rel
+            if not dep.is_file():
+                continue
+            dep_mentioned = {
+                tok
+                for tok in _MS_TOKEN_RE.findall(dep.read_text(encoding="utf-8"))
+                if tok in all_tools
+            }
+            dep_ungranted = sorted(dep_mentioned - granted)
+            if dep_ungranted:
+                problems.append(
+                    f"{rel} (deferred from {name}) mentions ungranted MCP tools for {cmd_name}: "
+                    f"{dep_ungranted}"
+                )
     return problems
 
 
