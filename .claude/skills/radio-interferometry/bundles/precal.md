@@ -45,7 +45,7 @@ and report the unresolved gate with its exact measured numbers.
 
 Every `"status": "ok"` tool response returns:
 - `data`: bare JSON values directly at each key (for example `data["n_antennas"] == 27`, never `.value` wrappers).
-- `completeness_summary`: worst-case flag across all fields (`COMPLETE`, `INFERRED`, `SUSPECT`, or `UNAVAILABLE`).
+- `completeness_summary`: worst-case flag across all fields (`COMPLETE`, `INFERRED`, `PARTIAL`, `SUSPECT`, or `UNAVAILABLE`).
 - `field_flags`: sparse map of non-`COMPLETE` or annotated dotted paths (`{"path": {"flag": "...", "note": "..."}}`); `COMPLETE` fields with no note are omitted.
 - `warnings`: human-readable operational advisories.
 

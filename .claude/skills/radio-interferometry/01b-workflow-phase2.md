@@ -1,121 +1,112 @@
-# 01b — Phase 2 Workflow: Instrument Sanity Steps
+# 01b -- Phase 2 Inspection Workflow (Instrument Sanity)
 
-Run these after Phase 1 is clean. See `01-workflow.md` for Phase 1 steps and
-the Step 2.1 stop conditions.
+## Purpose
 
-### Step 2.1 — `ms_antenna_list` (continued)
+Answer **"Is this dataset trustworthy enough to calibrate?"** after Phase 1
+orientation (`01-workflow.md` `I1`--`I6`) is clean. Execute `I7`--`I12` in order;
+pass `workdir=workdir` (when available) so offloaded detail sidecars are written
+to disk instead of dropped. Tool responses return bare values under `data` and
+non-`COMPLETE` flags under `field_flags` (never `.value` / `.flag` wrappers).
 
-**What to note:**
+---
 
-- Any antenna with position `(0, 0, 0)` → placeholder position.
-  Baselines involving this antenna are geometrically wrong.
-- Cross-check `n_antennas` against expected array complement:
-  - VLA: 27 antennas (sometimes fewer for maintenance)
-  - MeerKAT: 64 antennas (MeerKAT+: 80)
-  - uGMRT: 30 antennas (6 arms × 5 antennas)
-  Fewer antennas than expected → note the shortfall; will affect
-  UV coverage and sensitivity.
+## Phase 2 algorithm
 
-### Step 2.2 — `ms_baseline_lengths`
+```
+I7.  Antenna table integrity (Step 2.1):
+     - Call ms_antenna_list(ms_path, workdir=workdir) (antennas[] is offloaded
+       to detail_path).
+     - Check T.ant:
+       * status == 'error' (error_type == 'INSUFFICIENT_METADATA': orphaned
+         antenna IDs, or purely numeric antenna names with unusable ECEF
+         positions) -> STOP (cannot proceed).
+       * Purely numeric antenna names with valid ECEF positions (status == 'ok'
+         with warning) -> warn and proceed.
+     - Check warnings, field_flags['antennas[...].x_m'] (SUSPECT), or
+       detail_path for any antenna at position (0, 0, 0) (geometrically invalid
+       baselines), and compare n_antennas against expected array complement
+       (VLA 27, MeerKAT 64 / MeerKAT+ 80, uGMRT 30).
 
-**You are asking:** What angular resolution and largest angular scale can
-this observation achieve?
+I8.  Baseline geometry, resolution, and LAS (Step 2.2):
+     - Call ms_baseline_lengths(ms_path, workdir=workdir) (per_spw_derived[]
+       holding per-SPW resolution_arcsec and las_arcsec is offloaded to
+       detail_path; resolution_arcsec_range is inline).
+     - Record resolution_arcsec_range (approx lambda/B_max), per-SPW las_arcsec
+       from detail_path (lambda/B_min; extended emission larger than LAS
+       resolves out), and classify array configuration from max_baseline_m
+       (T.config; state inferred VLA config in report).
 
-**What to note:**
-- `resolution_arcsec`: this is θ ≈ λ/B_max. It is an approximation —
-  actual synthesised beam depends on weighting (natural/uniform/robust)
-  and actual UV coverage.
-- `las_arcsec`: largest recoverable angular scale (λ/B_min). Sources
-  larger than this will have flux resolved out. This is critical for:
-  - Extended emission (HI disks, SNRs, diffuse radio sources)
-  - MeerKAT imaging where the short baseline complement is often
-    the scientific bottleneck
-- Array configuration classification for VLA (B_max in km):
-  - D: ≤ 1 km  | C: ≤ 3.4 km  | B: ≤ 11.1 km  | A: ≤ 36.4 km
-  State the inferred configuration in your report.
+I9.  Elevation vs time (Step 2.3):
+     - Call ms_elevation_vs_time(ms_path, workdir=workdir) (fields_summary[]
+       is inline; per-scan fields[].scans[] with el_start_deg, el_mid_deg,
+       el_end_deg, el_min_deg is offloaded to detail_path).
+     - Classify fields/scans against T.el (< 10 deg unusable; 10--20 deg
+       recommend flagging via flagcmd or manual flagging BEFORE calibration;
+       20--30 deg acceptable; > 30 deg normal).
+     - From detail_path fields[].scans[], note rising vs setting target scans
+       and whether the target transits.
 
-### Step 2.3 — `ms_elevation_vs_time`
+I10. Parallactic angle coverage (Step 2.4):
+     - Call ms_parallactic_angle_vs_time(ms_path).
+     - Check T.pa: fields[].validation_status == 'PENDING' -> NEVER use
+       pa_feed_start_deg / pa_feed_end_deg / pa_feed_range_deg for D-term
+       solves; use fields[].pa_sky_range_deg for coverage assessment only.
+     - Record fields[].pa_sky_range_deg for every field (do NOT grade it here;
+       09-polcal-execution.md T.pa_coverage governs Df+QU on polarized /
+       unknown-pol calibrators, while zero-pol Df and Xf need no PA spread).
+     - If fields[].mount_type is equatorial -> note constant PA (alt-az D-term
+       spread criterion does not apply).
 
-**You are asking:** Was the source ever dangerously low on the horizon?
+I11. Antenna shadowing (Step 2.5):
+     - Call ms_shadowing_report(ms_path).
+     - Check T.shadow:
+       * 'method' in field_flags (flag == 'UNAVAILABLE' or 'INFERRED') ->
+         report 'shadowing not measured by flagdata' (NOT 'no shadowing'; see
+         06-failure-modes.md).
+       * 'method' absent from field_flags (COMPLETE) -> real measurement; flag
+         any shadowing on flux/bandpass calibrator scans as high priority and
+         note compact-array low-elevation shadowed_antennas (cross-match
+         flag_cmd_shadow_entries[].time with ms_elevation_vs_time for scans).
+       * field_flags['tolerance_m']['flag'] == 'SUSPECT' -> non-default
+         tolerance did not take effect; interpret fractions as tolerance=0.
 
-**Thresholds:**
-- < 10°: data almost certainly unusable (atmospheric emission, gain errors)
-- 10°–20°: use with caution; flag for inspection
-- 20°–30°: acceptable but increased atmospheric contribution
-- > 30°: normal operating range
+I12. Pre-existing antenna flag fractions (Step 2.6):
+     - Call ms_antenna_flag_fraction(ms_path).
+     - Classify every antenna's per_antenna[].flag_fraction against T.ant_flag
+       (> 0.80 effectively dead, > 0.30 significant loss, < 0.05 benign).
+     - Cross-check flag_cmd_summary (n_total, n_unapplied, by_reason) and
+       per_antenna[].flag_cmd (n_attributed, by_reason): high unapplied online
+       commands with low data flag fraction is expected BEFORE preflag (import
+       uses applyflags=False) and a defect AFTER preflag (inspect
+       preflag_cmds.txt; never apply online flags off the tools).
+     - Note if heavily flagged antennas are core antennas (compressing short
+       baselines and reducing effective LAS).
+     - Proceed to go/no-go summary (04-diagnostic-reasoning.md) or Stage 2
+       precal (10-precal-workflow.md).
+```
 
-**What to note:**
-- Low-elevation scans should be flagged before calibration, not after.
-  Note any scan below 20° and recommend flagcmd or manual flagging.
-- Elevation at start vs end of target scans → rising vs setting source.
-  For long tracks, a source that transits during the observation gives
-  the best UV coverage.
+---
 
-### Step 2.4 — `ms_parallactic_angle_vs_time`
+## Thresholds
 
-**You are asking:** Is the parallactic angle coverage sufficient for
-instrumental polarisation calibration (D-term solutions)?
+| Name | Limit / Reference |
+|---|---|
+| `T.ant` | `status == 'ok'` (not `INSUFFICIENT_METADATA`: zero orphaned IDs, and no numeric-only names with unusable ECEF positions); warn-and-proceed if numeric names have valid ECEF positions; flag any `(0, 0, 0)` position |
+| `T.config` | VLA `B_max`: D `<= 1 km`, C `<= 3.4 km`, B `<= 11.1 km`, A `<= 36.4 km`. Expected complements: VLA `27`, MeerKAT `64` (`80` MeerKAT+), uGMRT `30` |
+| `T.el` | `< 10 deg` unusable; `10--20 deg` recommend `flagcmd` / manual flagging before calibration; `20--30 deg` acceptable; `> 30 deg` normal |
+| `T.pa` | `fields[].validation_status == 'PENDING'` -> `fields[].pa_sky_range_deg` only (never `pa_feed_*_deg`). For `Df+QU` reference (`09-polcal-execution.md` `T.pa_coverage`): `>= 60 deg` well conditioned, `30--60 deg` usable, `10--30 deg` marginal, `< 10 deg` degenerate |
+| `T.shadow` | Trust `shadowing_detected` only when `'method'` is absent from `field_flags` (`COMPLETE`); `'method'` in `field_flags` (`UNAVAILABLE` or `INFERRED`) = unmeasured; `tolerance_m` `SUSPECT` = tolerance `0` answer |
+| `T.ant_flag` | `per_antenna[].flag_fraction`: `> 0.80` effectively dead (exclude from calibration); `> 0.30` significant data loss (investigate); `< 0.05` benign |
 
-**IMPORTANT — VALIDATION PENDING:**
-All output from this tool carries `validation_status: "PENDING"`.
-Do NOT use `pa_feed_deg` values for actual D-term solutions until
-cross-validation against `casatools.measures` is complete.
-Use `pa_sky_deg` range for coverage assessment only.
+---
 
-**What the coverage is for (ALT-AZ arrays — VLA, MeerKAT, uGMRT):**
-PA coverage matters for one path only: a `Df+QU` leakage solve before `Xf` on a
-polarized or unknown-pol calibrator (such as the phase calibrator). A zero-pol
-leakage calibrator (`Df`, `leakage_zero_pol`), and the position-angle solve
-(`Xf`), need none.
-So at inspection, record `pa_sky_range_deg` per calibrator and do not grade it.
-`09-polcal-execution.md` `T.pa_coverage` (under "Thresholds") says what each range
-allows you to claim: ≥ 60° well conditioned, 30–60° usable, 10–30° marginal,
-< 10° degenerate.
-- Equatorial mount detected: PA is constant. D-term coverage criterion
-  does not apply — use a different polarisation calibration strategy.
+## Phase 2 tool sequence (Steps 2.1--2.6)
 
-**What to note:**
-- Report `pa_sky_range_deg` per field, not just per calibrator.
-  Science target PA coverage is not relevant for calibration, but
-  calibrator PA coverage is.
-
-### Step 2.5 — `ms_shadowing_report`
-
-**You are asking:** Were any antennas physically blocked during the observation?
-
-**What to note:**
-- Any shadowing on the flux or bandpass calibrator scans is serious —
-  it corrupts the amplitude scale that everything else is referenced to.
-  Recommend excising the shadowed antennas from those scans explicitly.
-- Shadowing at low elevation is expected for compact array configurations
-  (VLA D-config, MeerKAT inner core). Note which antennas and which scans.
-- `shadowing_detected: null` with `method.flag == "UNAVAILABLE"` means nobody
-  looked. It is not a finding of no shadowing. Only `method.flag == "COMPLETE"`
-  makes the fractions a real measurement; `shadowing_detected: false` alongside
-  it is a genuine, and common, result. See `06-failure-modes.md`.
-- `tolerance_m` flagged `SUSPECT` means a non-default tolerance was passed but
-  is not known to have taken effect. Read the fractions as the tolerance-0
-  answer.
-
-### Step 2.6 — `ms_antenna_flag_fraction`
-
-**You are asking:** Are any antennas pre-flagged at an anomalously high rate?
-
-**Thresholds:**
-- `flag_fraction > 0.80`: antenna is effectively dead for this observation.
-  Exclude it from calibration solutions to avoid corrupting the solution.
-- `flag_fraction > 0.30`: significant data loss. Investigate before calibrating.
-  May indicate a receiver failure, RFI environment, or known maintenance period.
-- `flag_fraction < 0.05`: normal for most arrays in benign RFI environments.
-
-**What to note:**
-- Cross-check `n_flag_commands_online` (from FLAG_CMD). High online flag
-  counts on an antenna that shows low flag fraction in the data means the
-  online flags are not applied yet. Before preflag that is expected: import
-  uses `applyflags=False`, and `ms_apply_preflag` applies them. After preflag
-  it means preflag missed them; check its `preflag_cmds.txt`. Never apply them
-  off the tools.
-- Highly-flagged antennas contribute short or intermediate baselines
-  preferentially (they tend to be core antennas taken offline for maintenance).
-  This can artificially compress the effective minimum baseline and inflate
-  the apparent LAS.
+| Step | Tool call | Key fields to inspect |
+|---|---|---|
+| Step 2.1 (`I7`) | `ms_antenna_list(ms_path, workdir=workdir)` | `status`/`error_type`, `n_antennas`, `warnings`, `field_flags['antennas[...].x_m']`, `detail_path` (`antennas[]`) |
+| Step 2.2 (`I8`) | `ms_baseline_lengths(ms_path, workdir=workdir)` | `max_baseline_m`, `min_baseline_m`, `resolution_arcsec_range`, `detail_path` (`per_spw_derived[].{resolution_arcsec, las_arcsec}`) |
+| Step 2.3 (`I9`) | `ms_elevation_vs_time(ms_path, workdir=workdir)` | `fields_summary[].{el_min_deg, el_max_deg, n_scans_below_threshold}`, `warnings`, `detail_path` (`fields[].scans[].{el_start_deg, el_mid_deg, el_end_deg, el_min_deg}`) |
+| Step 2.4 (`I10`) | `ms_parallactic_angle_vs_time(ms_path)` | `fields[].{pa_sky_range_deg, mount_type, validation_status}` |
+| Step 2.5 (`I11`) | `ms_shadowing_report(ms_path)` | `shadowing_detected`, `shadow_flag_fraction`, `shadowed_antennas`, `flag_cmd_shadow_entries`, `field_flags['method']`, `field_flags['tolerance_m']` |
+| Step 2.6 (`I12`) | `ms_antenna_flag_fraction(ms_path)` | `per_antenna[].{flag_fraction, flag_cmd}`, `flag_cmd_summary.{n_total, n_unapplied, by_reason}` |
