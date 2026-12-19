@@ -54,12 +54,17 @@ override measured tool values from memory. If two constraints appear to conflict
 on a sub-step, pick the closest dedicated MCP tool, execute it, inspect the
 output, and proceed rather than looping in reasoning.
 
-**Retry cap: 5 attempts per stage** (and **`<= 3` orchestrator retries for
-`image` and `image_iquv`**; `postcal` is bounded at `<= 2` `rflag` rounds total
-with no destructive whole-SPW flagging; inside each `image-stage` invocation,
-failed-convergence recovery retries are capped at `<= 2`, separate from normal
-Phase A/B/C progression). On the final failed attempt at the cap, stop and ask
-the user, summarizing every attempt's deciding check.
+**Retry cap: 5 attempts per stage** (for `image` and `image_iquv`, capped at
+`<= 3` orchestrator input-fix retries; noise-ladder Check A calibrator
+diagnostic and Check D post-postcal `_rflag` re-image are separate from
+input-fix retries, but all `stage="image"` calls share `ms_record_stage_decision`'s
+hard `try <= 5` ceiling: `1` initial + input-fix retries + Check A + Check D
+`<= 5`, so if already at `try == 5` emit `decision="stop_ask_user"`; `postcal`
+is bounded at `<= 2` cumulative `rflag` rounds total with no destructive
+whole-SPW flagging; inside each `image-stage` invocation, failed-convergence
+recovery retries are capped at `<= 2`, separate from normal Phase A/B/C
+progression). On the final failed attempt at the cap, stop and ask the user,
+summarizing every attempt's deciding check.
 
 ## The record: call `ms_record_stage_decision` after every stage attempt
 
@@ -71,8 +76,9 @@ the user, summarizing every attempt's deciding check.
 2. **After `decision="stop_ask_user"`, NO downstream `Agent`/`task` call may
    EVER be invoked.** Do not rationalize continuing to another `postcal`,
    `image`, `selfcal`, or `image_iquv` call after stopping. Only call
-   `ms_report(..., image_path="")` if a final report is required, then end your
-   turn immediately with plain text summarizing the stop.
+   `ms_report(..., image_path=<last accepted .image.pbcor, or "" when no target image was accepted>)`
+   if a final report is required, then end your turn immediately with plain
+   text summarizing the stop.
 
 After checking each stage attempt (whether proceeding, retrying, or stopping),
 call the `ms_record_stage_decision` tool (`ms-create_ms_record_stage_decision`
@@ -91,7 +97,8 @@ Because `ms_record_stage_decision` is a tool call, control always returns to you
 after it completes -- immediately invoke the next `Agent` / `task(...)` stage
 call (or diagnostic / `ms_report` tool call). Only end a turn with plain text
 (no tool call) when `decision` is `"stop_ask_user"` (after optional
-`ms_report(..., image_path="")`) or after the final `ms_report` has completed.
+`ms_report(..., image_path=<last accepted .image.pbcor, or "" when no target image was accepted>)`)
+or after the final `ms_report` has completed.
 
 Example tool call:
 
@@ -134,9 +141,9 @@ Find them once from context; the stages do not search for them.
 | 3b | polcal (`stokes=IQUV` only) | `radio-analyst:polcal-stage` | `<ms_path> workdir=<workdir>`, `angle_cal: <the precal handoff's angle_cal>` (plus any user `spw:` / `constraints:`) |
 | 3c | postcal (pre-imaging, when section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw or "">`, `force_rflag: true` |
 | 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
-| 4b | postcal (post-imaging fallback, if 3c did not run and section 4 B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw or "">`, `force_rflag: true` |
+| 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw or "">`, `force_rflag: true` |
 | 5 | selfcal (when section 4 says so) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`); with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, and polangle.X if solved, full paths>` |
-| 6 | image, IQUV continuum (`stokes=IQUV` only, last, after selfcal) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the last target image>_iquv`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
+| 6 | image, IQUV continuum (`stokes=IQUV` only, last, after non-diverged selfcal -- or after Stage 4 if selfcal was skipped) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the accepted Stokes I target image>_iquv` (`<prefix>_sc1_iquv` whenever Stage 5 ran without diverging, else `<Stage 4 delivered prefix>_iquv`), `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 
 **User constraint & `surviving_spws` forwarding (mandatory):** Whenever the user
 prompt states explicit constraints (`field`, `spw`, `cell`, `imsize`,
@@ -146,8 +153,9 @@ free-form requirements as `constraints: <text>`) to the relevant stage agent.
 Never silently drop or override user parameters across stage handoffs. Whenever `postcal-stage` reports `surviving_spws:` in `STAGE HANDOFF: postcal`
 (whole-SPW ID/range CASA syntax such as `2,3,4,5` or `0~15`, no `:` or `*`; `""`
 ONLY when input `spw:` was `""` and every SPW survived; `"none"` ONLY on a
-0-SPW hard stop -- NEVER pass the literal word `all`, which
-`parse_spw_selection` and CASA `MSSelection` reject), forward
+hard stop when no clean surviving continuum SPWs remain -- NEVER pass the
+literal word `all`, which `parse_spw_selection` and CASA `MSSelection` reject),
+forward
 `spw: <surviving_spws>` (respecting any narrower user `spw:`) to ALL FOUR
 downstream consumers: (1) post-check `ms_spw_amp_severity`, (2) Stage 4
 `image-stage` + `ms_radiometer_estimate`, (3) Stage 5 `selfcal-stage`, and (4)
@@ -302,8 +310,9 @@ Stage 4 `image`. If `postcal-stage` runs here (`13-postcal-rfi-flagging.md`
 `force_rflag: true`):
 - Read `surviving_spws:` from `STAGE HANDOFF: postcal` (whole-SPW ID/range CASA
   syntax, e.g. `2,3,4,5` or `0~15`, `""` ONLY when input `spw:` was `""` and
-  every SPW survived, or `"none"` on a 0-SPW hard stop -- NEVER `'all'`;
-  spectral-line / maser SPWs are never auto-dropped).
+  every SPW survived, or `"none"` on a hard stop when no clean surviving
+  continuum SPWs remain -- NEVER `'all'`; spectral-line / maser SPWs are never
+  auto-dropped).
 - Verify it against the Section 4b checks (if `status: stopped` or
   `surviving_spws: none`, record `decision="stop_ask_user"` without calling
   `ms_spw_amp_severity(spw="none")`; otherwise verify `rc 0`, `<= 2` `rflag`
@@ -317,19 +326,22 @@ Stage 4 `image`. If `postcal-stage` runs here (`13-postcal-rfi-flagging.md`
   spectrum/time numbers and `surviving_spws`, and forward
   `spw: <surviving_spws>` to Stage 4 `image` (+ `ms_radiometer_estimate`),
   Stage 5 `selfcal`, and Stage 6 `image_iquv`.
-- Postcal runs at most once per reduction across 3c + 4b combined (`<= 2`
-  `rflag` rounds total across attempt + any single-round retry with
-  `max_rounds: 1`); if it already ran in 3c, do not repeat it in Section 4
-  Step D.
+- Postcal occupies at most one slot per reduction (either Stage 3c or Stage 4b,
+  never both; `<= 2` cumulative `rflag` rounds total across attempt + any
+  single-round retry with `max_rounds: 1`); if it already ran in 3c, do not
+  repeat it in Section 4 Step D.
 
 ### 4. image (11-imaging.md Imaging algorithm and Thresholds)
 
 The image stage runs the 11-imaging.md Imaging algorithm and delivers its last
 kept masked pass with every failing `T.gates` row listed (A14). The Phase A seed
 is never delivered. Compute the radiometer prediction with
-`ms_radiometer_estimate({ms}, field=<targets>, spw=<surviving_spws or user spw or ''>, stokes='I', weighting='briggs', robust=0.5)`
+`ms_radiometer_estimate({ms}, field=<targets>, spw=<surviving_spws or continuum_spws or user spw or ''>, stokes='I', weighting='briggs', robust=0.5)`
 (`thermal_rms_jy`, `fractional_span`, `min_freq_hz`, `max_freq_hz`). Orchestrator
-retry cap for `image` is `<= 3`, and every rerun names its change.
+input-fix retry cap for `image` is `<= 3` (separate from noise-ladder Check A
+calibrator diagnostic and Check D `_rflag` re-image, all sharing the hard
+`try <= 5` `ms_record_stage_decision` ceiling for `stage="image"`), and every
+rerun names its change.
 
 1. **Hygiene.** Read the `tclean` entry in `{workdir}/stage_log.jsonl` whose
    `product` is `<target prefix>.image` (`.image.tt0` for mtmfs), not simply the
@@ -346,7 +358,7 @@ retry cap for `image` is `<= 3`, and every rerun names its change.
 3. **Input fixes (rerun `image-stage`):**
    - `edge_pb_max >= 0.02` or `fov < extent + 4.0 * pb_fwhm(nu_low, D_min)` ->
      `phasecenter = mosaic_groups[].bbox_center_j2000` (`psfphasecenter =
-     central_field_id` if `central_field_offset_arcmin > 0.5 * pb_fwhm`) and
+     central_field_id` if `central_field_offset_arcmin > 0.5 * (pb_fwhm_arcsec / 60.0)`) and
      `imsize` padded by `2.0 * pb_fwhm(nu_low, D_min)` per side. Still failing
      -> grow `imsize` by `+1.0 * pb_fwhm` per side (even `2^a * 3^b * 5^c`,
      within RAM). `phasecenter` / `psfphasecenter`: integer field ID or `J2000`
@@ -368,9 +380,10 @@ target image, or `Read(<prefix>.png)` shows stripes, rings, or negative bowls:
 
 **MANDATORY:** `Read({orch}/noise-ladder.md)` immediately before deciding. Never
 rationalize away `thermal_rms_jy` or call `ms_report` while any condition above
-holds; execute Check 0 (deconvolution convergence) -> Check A (calibrator noise
-image via `image-stage` with `passes: 1`) -> B -> C -> D -> Cleaning/PNG/Selfcal
-in strict order (which also governs when Stage 5 `selfcal` runs), or emit
+holds; execute Check 0 (record what the image stage found) -> Check A
+(calibrator noise image via `image-stage` with `passes: 1`) -> B -> C -> D (if
+B or C finds outliers) -> Steps 1--3 (Cleaning/PNG/Selfcal) in strict order
+(which also governs when Stage 5 `selfcal` runs), or emit
 `decision: "stop_ask_user"` with the diagnostic numbers.
 
 ### 4b. postcal (`13-postcal-rfi-flagging.md` Postcal algorithm & Thresholds)
@@ -386,7 +399,7 @@ in strict order (which also governs when Stage 5 `selfcal` runs), or emit
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
 | Selfcal image measures | `ms_image_stats(<prefix>_sc1.image.pbcor, psf_path, pb_level)` | status ok | retry |
-| `dynamic_range` change vs the image before (12:217-224) | `ms_image_stats`, both images | report it | < 10%: did not help, end; 10% or more: end and recommend more rounds to the user (12:235-246, one pass only); decreased: diverged, end and point at the `pcal1.g` solutions |
+| `dynamic_range` change vs the image before (12:217-224) | `ms_image_stats`, both images | report it | `< 10%` (and `>= 0%`): did not help, proceed to Stage 6 when `stokes=IQUV`, else end; `>= 10%`: recommend more rounds to the user (12:235-246, one pass only), proceed to Stage 6 when `stokes=IQUV`, else end; decreased (`< 0%`): diverged -- emit `decision="stop_ask_user"` pointing at `pcal1.g` when `stokes=IQUV` (do NOT run Stage 6 on diverged `pcal1.g`-overwritten `CORRECTED_DATA`), or end passing Stage 4's accepted `.image.pbcor` to `ms_report` when `stokes=I` |
 
 With `stokes=IQUV`, also apply Stage 5's `pol_tables` check in `{orch}/checks-polcal-iquv.md`.
 
@@ -394,7 +407,13 @@ Read `<prefix>_sc1.png` and record `png_reviewed` as in section 4.
 
 ### 6. image, IQUV continuum (`stokes=IQUV` only)
 
-Only when `stokes=IQUV`: apply section 4 to the IQUV image, then `Read({orch}/checks-polcal-iquv.md)` and apply its Stage 6 Stokes checks and PNG review.
+Only when `stokes=IQUV`: apply section 4 steps 1--3 and 5 to the delivered IQUV
+image (the two Stokes-I-only `T.gates` rows `model_neg_to_pos_flux_ratio` and
+`negative_to_peak_ratio` return `UNAVAILABLE` on `IQUV` and do not apply; if a
+remaining non-input `T.gates` row fails on Stage 6 after Stage 4/5 already ran,
+emit `decision="stop_ask_user"` rather than re-entering Stage 4's Stokes-I
+`noise-ladder.md` / Stage 5 `selfcal`), then `Read({orch}/checks-polcal-iquv.md)`
+and apply its Stage 6 Stokes checks and PNG review.
 
 ## Retries and debug mode
 
@@ -440,7 +459,7 @@ Before calling `ms_report`, verify ALL THREE invariants:
    accepted).
 
 After the last stage (or a stop), build the report with
-`ms_report(workdir, summary, decisions, caveats, image_path=<last .image.pbcor>)`.
+`ms_report(workdir, summary, decisions, caveats, image_path=<last accepted .image.pbcor, or "" on stop_ask_user when no target image was accepted>)`.
 It embeds every PNG in the workdir and derives replay steps from `stage_log.jsonl`.
 Summary: each stage, its attempts and the deciding check of each. Decisions:
 each retry, debug use and selfcal decision with the numbers it rests on.

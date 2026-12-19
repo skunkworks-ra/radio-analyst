@@ -35,16 +35,23 @@ must carry the polarisation tables again.
 
 ## Stage 6: `image, IQUV continuum` (`11-imaging.md` Imaging algorithm)
 
-`stokes=IQUV` only, after selfcal. The image stage runs the same algorithm with
-`stokes='IQUV'`: `hogbom` seed, `multiscale` masked passes, mask from Stokes I.
-Section 4 applies to the delivered image. Wideband
-(`fractional_span > 0.2`): the report says a frequency cube would avoid
-bandwidth depolarization and allow RM synthesis.
+`stokes=IQUV` only, after non-diverged selfcal (or after Stage 4 if selfcal was
+skipped; `imagename` is `<prefix>_sc1_iquv` whenever Stage 5 ran without
+diverging, else `<Stage 4 delivered prefix>_iquv`). The image stage runs the
+same continuum algorithm with `stokes='IQUV'`: `hogbom` seed, `multiscale`
+masked passes, mask from Stokes I. Section 4 steps 1--3 and 5 apply to the
+delivered image `<delivered>` (the two Stokes-I-only `T.gates` rows
+`model_neg_to_pos_flux_ratio` and `negative_to_peak_ratio` return `UNAVAILABLE`
+on `IQUV` and do not apply; if a remaining non-input `T.gates` row fails on
+Stage 6 after Stage 4/5 already ran, emit `decision="stop_ask_user"` instead of
+re-entering Stage 4's Stokes-I `noise-ladder.md` / Stage 5 `selfcal`).
+Wideband (`fractional_span > 0.2`): the report says a frequency cube would
+avoid bandwidth depolarization and allow RM synthesis.
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| Per-Stokes measures | `ms_image_stats(<prefix>_iquv.image.pbcor, psf_path, pb_level)` | status ok, `planes` present | rerun with a named change (section 4) |
-| Stokes V near the noise | same, `planes`: V `peak_jy` / `rms_jy` | report it | V over 5 times its rms: stop and ask. 11 gives no number, so 5 is our rule: say so |
+| Per-Stokes measures | `ms_image_stats(<delivered>.image.pbcor, psf_path, pb_level)` (where `<delivered>` is Stage 6's delivered prefix, e.g. `<prefix>_iquv_multiscale` or `_rN`) | status ok, `planes` present | rerun with a named change (section 4) |
+| Stokes V near the noise | same, `planes`: V `abs(peak_jy) / rms_jy` (i.e. V `dynamic_range`, since `peak_jy` is signed on Stokes V) | `<= 5` (report it) | `abs(peak_jy) > 5 * rms_jy` (`V dynamic_range > 5`): stop and ask (`11-imaging.md` leakage check) |
 | Q and U present | same, Q and U `peak_jy` | report it | none |
 
-Read `<prefix>_iquv.png` and record `png_reviewed` as in section 4.
+Read `<delivered>.png` and record `png_reviewed` as in section 4.

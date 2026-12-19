@@ -31,13 +31,20 @@ A8.  Phase B round N (N is the number of the round being run; 1 first):
      ms_make_mask -> ms_tclean (Step 2 pass table) -> ms_image_stats.
 A9.  Model flux ratio over T.positivity: N = 1 -> stop and report (no
      earlier masked round). N > 1 -> keep round N-1, go to A12.
-A10. Every counted gate (T.gates) passes -> go to A13.
+A10. Every counted gate (T.gates) passes -> if {STOKES} == 'I' and
+     dynamic_range >= 30, go to A12 (populate MODEL_DATA); else go to A13.
 A11. T.continue holds -> N = N + 1, go to A8. Otherwise go to A12.
-A12. T.phaseC met -> run Phase C once (Step 2 pass table). Keep the
-     Phase B round instead when either: Phase C model flux ratio is over
-     T.positivity; or Phase C model flux ratio is higher than the Phase B
-     round's and its residual_out_mask_rms_jy is not lower.
-     T.phaseC met or not, go to A13.
+A12. If T.phaseC met -> run Phase C once (Step 2 pass table: T.nsigma Phase C,
+     Phase C threshold, savemodel='modelcolumn' on Stokes I when
+     dynamic_range >= 30 else 'none'). Keep the Phase B round instead when
+     either: Phase C model flux ratio is over T.positivity; or Phase C model
+     flux ratio is higher than the Phase B round's and its
+     residual_out_mask_rms_jy is not lower.
+     Else if {STOKES} == 'I' and dynamic_range >= 30 -> run
+     <name>_<deconvolver> once using the kept Phase B round's mask, nsigma,
+     and threshold='0mJy' with savemodel='modelcolumn' so MODEL_DATA is
+     populated and <name>_<deconvolver> is delivered.
+     Go to A13.
 A13. T.outerpb met and no peel done yet -> outer-beam procedure
      (Step 2). Peeled data improve -> go to A6 on the peeled data.
      Otherwise go to A14.
@@ -70,7 +77,7 @@ Side rules:
 | `T.phaseC` | `residual_in_mask_peak_snr >= 3.5` OR `residual_in_to_out_rms_ratio >= 1.5` OR `residual_in_model_rms_ratio >= 1.5` |
 | `T.outerpb` | `residual_outer_pb_peak_snr >= 20` AND science-beam RMS (`residual_out_mask_rms_jy`, else `residual_rms_jy`) `> 1.3 * thermal_rms_jy` |
 | `T.retry` | `<= 2` recoveries per failed call or failed convergence, per image-stage run. Orchestrator: `<= 3` image-stage retries |
-| `T.gates` (counted) | `converged == True`; `edge_pb_max < 0.02` AND `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)`; `pixels_per_beam_minor >= 2.5`; `model_neg_to_pos_flux_ratio < 0.25`; `residual_out_mask_peak_snr < 5.0`; `residual_in_mask_peak_snr < 3.5`; `residual_in_to_out_rms_ratio < 1.5`; `residual_in_model_rms_ratio < 1.5`; `residual_out_mask_rms_jy` (else `residual_rms_jy`) `<= 2 * thermal_rms_jy`; `negative_to_peak_ratio <= 0.05` |
+| `T.gates` (counted) | `converged == True`; `edge_pb_max < 0.02` AND `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)`; `pixels_per_beam_minor >= 2.5`; `model_neg_to_pos_flux_ratio < 0.25` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`); `residual_out_mask_peak_snr < 5.0`; `residual_in_mask_peak_snr < 3.5`; `residual_in_to_out_rms_ratio < 1.5`; `residual_in_model_rms_ratio < 1.5`; `residual_out_mask_rms_jy` (else `residual_rms_jy`) `<= 2 * thermal_rms_jy`; `negative_to_peak_ratio <= 0.05` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`) |
 | `T.report` (not counted) | `mask_growth_fraction`, `mask_fraction_in_pb`, `residual_dynamic_range`, `dynamic_range` and `detection`, `beam_major_arcsec`, `peak_jy`, `residual_outer_pb_peak_*`, `model_neg_to_pos_peak_ratio`, `model_neg_pixel_fraction`, `model_outer_pb_flux_frac` |
 | `T.peel` | peel cutout `model_neg_to_pos_flux_ratio < 0.30` before `uvsub`; at most one peel per run |
 
@@ -151,8 +158,9 @@ residual spike of incoherent data looks like a source.
    it failed.
 2. Spectrum, on continuum SPWs only (never spectral-line or maser SPWs, never
    rest-frequency line windows): `ms_spw_amp_severity(ms_path,
-   datacolumn='CORRECTED_DATA', field='{TARGET_FIELD}', spw='{SURVIVING_SPWS}',
-   workdir={WORKDIR})`, checked against `T.spectrum`.
+   datacolumn=('DATA' if {DATACOLUMN} == 'data' else 'CORRECTED_DATA'),
+   field='{TARGET_FIELD}', spw='{SURVIVING_SPWS}', workdir={WORKDIR})`,
+   checked against `T.spectrum`.
 3. Pass -> Step 1. Fail -> stop and report "run postcal" (A3). RFI triage
    and `{SURVIVING_SPWS}` come from 13-postcal-rfi-flagging.md.
 
@@ -236,25 +244,32 @@ brightest outer-beam peak, so only that source is handled.
 2. Cross-match `(residual_outer_pb_peak_ra_deg, residual_outer_pb_peak_dec_deg)`
    against `ms_field_list`. It is the phase cal or another observed pointing
    -> add that pointing to `field`, go to A6.
-3. Otherwise peel it:
+3. Otherwise peel it (every `execute=False` call runs via `run-step.sh`):
    1. `ms_casa_task(task='split', params={'vis': ms_path, 'outputvis':
       '<workdir>/target_peeled.ms', 'field': <target>, 'datacolumn':
-      'corrected'})`, then `ms_casa_task(task='clearcal', params={'vis':
-      '<workdir>/target_peeled.ms', 'addmodel': False})`.
-   2. One `ms_tclean(ms_path='<workdir>/target_peeled.ms', field=<target>,
-      gridder='standard', phasecenter=<residual_outer_pb_peak_j2000>,
-      specmode='mfs', deconvolver='mtmfs', nterms=2, imsize=[128, 128],
-      cell=<CELL>, pblimit=-0.01, pbmask=0.0, usemask='user', mask=<tight mask
-      around the source only>, niter=500, threshold=<above the cutout sidelobe
-      floor>, savemodel='modelcolumn')`.
+      {DATACOLUMN}}, workdir={WORKDIR}, execute=False)`, then
+      `ms_casa_task(task='clearcal', params={'vis':
+      '<workdir>/target_peeled.ms', 'addmodel': False}, workdir={WORKDIR},
+      execute=False)`.
+   2. One `ms_tclean(ms_path='<workdir>/target_peeled.ms',
+      imagename='<workdir>/peel_cutout', field=<target>,
+      spw={SURVIVING_SPWS}, gridder='standard',
+      phasecenter=<residual_outer_pb_peak_j2000>, specmode='mfs',
+      deconvolver='mtmfs', nterms=2, imsize=[128, 128], cell=<CELL>,
+      pblimit=-0.01, pbmask=0.0, usemask='user', mask=<tight mask around the
+      source only>, niter=500, threshold=<above the cutout sidelobe floor>,
+      savemodel='modelcolumn', workdir={WORKDIR}, execute=False)`.
    3. Check the cutout model against `T.peel`. Fail -> do not subtract; report.
-   4. `ms_casa_task(task='uvsub', params={'vis': '<workdir>/target_peeled.ms'})`,
-      then `ms_casa_task(task='delmod', params={'vis':
-      '<workdir>/target_peeled.ms', 'otf': True, 'scr': True})`.
-   5. Dirty image (`niter=0`) of `target_peeled.ms`; compare the source peak
-      and the science-beam (`PB >= 0.1`) dirty RMS with the unpeeled data.
-   6. RMS lower -> `{VIS}` = `target_peeled.ms`, go to A6. Else keep the
-      unpeeled image and report the before and after numbers.
+   4. `ms_casa_task(task='uvsub', params={'vis': '<workdir>/target_peeled.ms'},
+      workdir={WORKDIR}, execute=False)`, then `ms_casa_task(task='delmod',
+      params={'vis': '<workdir>/target_peeled.ms', 'otf': True, 'scr': True},
+      workdir={WORKDIR}, execute=False)`.
+   5. Dirty image (`niter=0`, `spw={SURVIVING_SPWS}`, `datacolumn='corrected'`)
+      of `target_peeled.ms`; compare the source peak and the science-beam
+      (`PB >= 0.1`) dirty RMS with the unpeeled data.
+   6. RMS lower -> `{VIS}` = `'<workdir>/target_peeled.ms'`,
+      `{DATACOLUMN}` = `'corrected'`, go to A6. Else keep the unpeeled image
+      and report the before and after numbers.
    7. Large residual flux left at the source after step 5 (pointings see
       different beam gains) -> peel each pointing separately (`gridder='standard'`,
       same `phasecenter`, `mtmfs nterms=2`, `savemodel='modelcolumn'`), then one
@@ -297,7 +312,7 @@ first selected pointing -- often an outer-edge pointing -- which shifts the grid
 off-center, slices through the opposite edge's primary beam, and triggers
 toroidal FFT wrap-around (`stopcode=5`). Also check
 `mosaic_groups[].central_field_id`, `central_field_name`, and
-`central_field_offset_arcmin`: if `central_field_offset_arcmin > 0.5 * pb_fwhm`
+`central_field_offset_arcmin`: if `central_field_offset_arcmin > 0.5 * (pb_fwhm_arcsec / 60.0)`
 (a hollow or ring mosaic whose bounding-box midpoint sits in an unobserved gap
 where `PB ~ 0`), pass `psfphasecenter = central_field_id` (integer field ID) or
 a `J2000` direction string to `ms_tclean` so CASA `makePSF()` evaluates on an
@@ -459,7 +474,7 @@ time in chat):
 ms_radiometer_estimate(
     ms_path   = {VIS},
     field     = {TARGET_FIELD},
-    spw       = '',
+    spw       = {SURVIVING_SPWS},
     stokes    = {STOKES},
     weighting = 'briggs',
     robust    = 0.5,
@@ -525,7 +540,7 @@ ms_tclean(
     datacolumn   = {DATACOLUMN},         # 'corrected' (default) after applycal; 'data' on pre-calibrated split MSs
     spw          = {SURVIVING_SPWS},     # surviving clean continuum SPWs from postcal (or '')
     phasecenter  = {PHASECENTER},        # MANDATORY on multi-pointing mosaics: mosaic_groups[].bbox_center_j2000 (J2000 d/m/s or '.' for Dec, never ':' or FK5; or int field ID)
-    psfphasecenter = '',                 # optional: int central_field_id (or central_field_name, converted to int for CASA) or J2000 direction on hollow mosaics (central_field_offset_arcmin > 0.5 * pb_fwhm)
+    psfphasecenter = '',                 # optional: int central_field_id (or central_field_name, converted to int for CASA) or J2000 direction on hollow mosaics (central_field_offset_arcmin > 0.5 * (pb_fwhm_arcsec / 60.0))
     stokes       = {STOKES},
     specmode     = {specmode},
     deconvolver  = {deconvolver},
@@ -539,7 +554,7 @@ ms_tclean(
     niter        = 50000,
     threshold    = {threshold},
     nsigma       = {nsigma},             # T.nsigma for this pass
-    savemodel    = 'none',               # 'none' on Phase A & intermediate Phase B; 'modelcolumn' ONLY on final converged Stokes I pass when selfcal/uvsub will consume MODEL_DATA
+    savemodel    = 'none',               # 'none' on Phase A, all Phase B passes, and all IQUV passes; 'modelcolumn' ONLY on Stokes I A12 (<name>_<deconvolver>) when dynamic_range >= 30 or uvsub will consume MODEL_DATA
     pblimit      = -0.01,                # negative on mosaics keeps outer PB / first sidelobe unblanked (-0.1 single-pointing)
     pbmask       = 0.1,                  # explicit clean boundary when usemask='pb' (never omit with pblimit=-0.01)
     usemask      = 'pb',                 # or 'user' with mask=<path> (e.g. PyBDSF mask); never 'auto-multithresh'
@@ -548,10 +563,12 @@ ms_tclean(
 )
 ```
 
-`savemodel`: use **`savemodel='none'`** on Phase A and intermediate Phase B
-passes; set `savemodel='modelcolumn'` **ONLY** on the final converged Stokes I
-pass when `selfcal` (`dynamic_range >= 30`) or `uvsub` will actually consume
-`MODEL_DATA` (avoids expensive `MODEL_DATA` write/I/O overhead on large MSs).
+`savemodel`: use **`savemodel='none'`** on Phase A, all Phase B passes, and
+all IQUV passes; set `savemodel='modelcolumn'` **ONLY** on Stokes I A12
+(`<name>_<deconvolver>`, whether `T.phaseC` deep clean or `MODEL_DATA`
+population pass) when `selfcal` (`dynamic_range >= 30`) or `uvsub` will
+actually consume `MODEL_DATA` (avoids expensive `MODEL_DATA` write/I/O overhead
+on large MSs).
 
 **Hard pre-flight guards (`tclean.py`):** Before writing or executing a script,
 `ms_tclean` raises `ComputationError` on (a) a live `tclean_*.py.pid` in
@@ -759,6 +776,7 @@ ms_tclean(
     ms_path     = {VIS},
     imagename   = {WORKDIR}/{imagename}_iquv,
     field       = {TARGET_FIELD},
+    datacolumn  = {DATACOLUMN},      # 'corrected' after applycal; 'data' on pre-calibrated split MSs
     spw         = {SURVIVING_SPWS},  # surviving clean continuum SPWs from postcal (or '')
     phasecenter = {PHASECENTER},     # MANDATORY on multi-pointing mosaics: mosaic_groups[].bbox_center_j2000
     stokes      = 'IQUV',
@@ -805,7 +823,7 @@ Reason over it — the tool does not interpret:
 |---|---|---|
 | Stokes I `rms_jy` per plane | rises smoothly toward band edges / RFI-flagged chunks | a single spiking plane = residual RFI or a flagged-out chunk; flag and re-image or drop the plane |
 | Q, U `peak_jy` per plane | present and varying smoothly with frequency | Q/U at noise across all planes when the source is known-polarized = polcal (skill 09) didn't apply, or parang was off in applycal |
-| V `peak_jy` per plane | near noise (most sources have negligible circular pol) | significant V everywhere = leakage (D-term) error; revisit skill 09 |
+| V `peak_jy` per plane | near noise (most sources have negligible circular pol) | significant V everywhere (`abs(peak_jy) > 5 * rms_jy`, i.e. V `dynamic_range > 5`) = leakage (D-term) error; stop and report for polcal review (skill 09) |
 | fractional pol = sqrt(Q²+U²)/I | physically plausible (≲ a few–10% for most sources) | > ~20% smoothly across the band = I likely wrong (model/fluxscale); spiky = per-plane artefact |
 
 Compute fractional polarization and RM-related quantities yourself from the

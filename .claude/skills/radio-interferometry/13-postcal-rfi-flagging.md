@@ -368,6 +368,8 @@ ms_postcal_flag(
     clip_sigma = 7.0,
     floor_spw  = '<clean SpWs>',
     keep_spw   = '<all candidate SpWs>',
+    workdir    = {WORKDIR},
+    execute    = False,
 )
 ```
 

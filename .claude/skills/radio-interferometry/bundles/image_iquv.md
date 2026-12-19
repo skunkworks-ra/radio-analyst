@@ -199,7 +199,7 @@ first selected pointing -- often an outer-edge pointing -- which shifts the grid
 off-center, slices through the opposite edge's primary beam, and triggers
 toroidal FFT wrap-around (`stopcode=5`). Also check
 `mosaic_groups[].central_field_id`, `central_field_name`, and
-`central_field_offset_arcmin`: if `central_field_offset_arcmin > 0.5 * pb_fwhm`
+`central_field_offset_arcmin`: if `central_field_offset_arcmin > 0.5 * (pb_fwhm_arcsec / 60.0)`
 (a hollow or ring mosaic whose bounding-box midpoint sits in an unobserved gap
 where `PB ~ 0`), pass `psfphasecenter = central_field_id` (integer field ID) or
 a `J2000` direction string to `ms_tclean` so CASA `makePSF()` evaluates on an
@@ -361,7 +361,7 @@ time in chat):
 ms_radiometer_estimate(
     ms_path   = {VIS},
     field     = {TARGET_FIELD},
-    spw       = '',
+    spw       = {SURVIVING_SPWS},
     stokes    = {STOKES},
     weighting = 'briggs',
     robust    = 0.5,
@@ -472,6 +472,7 @@ ms_tclean(
     ms_path     = {VIS},
     imagename   = {WORKDIR}/{imagename}_iquv,
     field       = {TARGET_FIELD},
+    datacolumn  = {DATACOLUMN},      # 'corrected' after applycal; 'data' on pre-calibrated split MSs
     spw         = {SURVIVING_SPWS},  # surviving clean continuum SPWs from postcal (or '')
     phasecenter = {PHASECENTER},     # MANDATORY on multi-pointing mosaics: mosaic_groups[].bbox_center_j2000
     stokes      = 'IQUV',
@@ -518,7 +519,7 @@ Reason over it -- the tool does not interpret:
 |---|---|---|
 | Stokes I `rms_jy` per plane | rises smoothly toward band edges / RFI-flagged chunks | a single spiking plane = residual RFI or a flagged-out chunk; flag and re-image or drop the plane |
 | Q, U `peak_jy` per plane | present and varying smoothly with frequency | Q/U at noise across all planes when the source is known-polarized = polcal (skill 09) didn't apply, or parang was off in applycal |
-| V `peak_jy` per plane | near noise (most sources have negligible circular pol) | significant V everywhere = leakage (D-term) error; revisit skill 09 |
+| V `peak_jy` per plane | near noise (most sources have negligible circular pol) | significant V everywhere (`abs(peak_jy) > 5 * rms_jy`, i.e. V `dynamic_range > 5`) = leakage (D-term) error; stop and report for polcal review (skill 09) |
 | fractional pol = sqrt(Q²+U²)/I | physically plausible (≲ a few-10% for most sources) | > ~20% smoothly across the band = I likely wrong (model/fluxscale); spiky = per-plane artefact |
 
 Compute fractional polarization and RM-related quantities yourself from the
