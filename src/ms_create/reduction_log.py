@@ -649,6 +649,7 @@ def load_effective_records(wd: Path) -> list[dict]:
     rolled_back_apply_by_ms: dict[str, int] = {}
     kept_corrected_consumers_by_ms: dict[str, list[int]] = {}
     kept_model_consumers_by_ms: dict[str, list[int]] = {}
+    kept_model_write_by_ms: dict[str, int] = {}
     kept_ms_activity_by_ms: dict[str, list[int]] = {}
 
     def _ct_consumed_before_resolve(
@@ -705,7 +706,8 @@ def load_effective_records(wd: Path) -> list[dict]:
                     continue
                 already_si.add(ms_c)
 
-        # (c) tclean: deduplicate by canonical imagename (handles hogbom -> mtmfs suffix change).
+        # (c) tclean: deduplicate by canonical imagename (handles hogbom -> mtmfs suffix change)
+        #     and drop rejected/quarantined products whose original path was moved to wd/rejected/.
         elif stg == "tclean":
             img_raw = str(params.get("imagename") or "")
             img_c = _canon_path(img_raw, wd) if img_raw else ""
@@ -715,23 +717,45 @@ def load_effective_records(wd: Path) -> list[dict]:
                     img_c = p0[: -len(".image.tt0")]
                 elif p0.endswith(".image"):
                     img_c = p0[: -len(".image")]
+            ms_c = _canon_path(str(params.get("ms_path", "")), wd)
+            saves_model = str(params.get("savemodel", "none")).lower() != "none"
+            rej_dir = wd / "rejected"
+            if prods_c and rej_dir.is_dir():
+                p0 = prods_c[0]
+                p0_path = Path(p0)
+                if not p0_path.exists():
+                    is_quarantined = (rej_dir / p0_path.name).exists()
+                    if not is_quarantined and img_c and p0.startswith(img_c):
+                        suffix = p0[len(img_c) :]
+                        is_quarantined = any(rej_dir.glob(f"{Path(img_c).name}.attempt*{suffix}"))
+                    if is_quarantined:
+                        next_mw = (
+                            kept_model_write_by_ms.get(ms_c, len(groups)) if ms_c else len(groups)
+                        )
+                        if not (
+                            saves_model
+                            and ms_c
+                            and _has_idx_between(
+                                kept_model_consumers_by_ms.get(ms_c, []), idx, next_mw
+                            )
+                        ):
+                            continue
             if img_c:
                 later_img_idx = kept_tclean_at.get(img_c, -1)
-                if later_img_idx > idx:
-                    ms_c = _canon_path(str(params.get("ms_path", "")), wd)
-                    saves_model = str(params.get("savemodel", "none")).lower() != "none"
-                    if not (
-                        saves_model
-                        and ms_c
-                        and _has_idx_between(
-                            kept_model_consumers_by_ms.get(ms_c, []), idx, later_img_idx
-                        )
-                    ):
-                        continue
+                if later_img_idx > idx and not (
+                    saves_model
+                    and ms_c
+                    and _has_idx_between(
+                        kept_model_consumers_by_ms.get(ms_c, []), idx, later_img_idx
+                    )
+                ):
+                    continue
             elif prods_c and set(prods_c) <= kept_tclean_products:
                 continue
             if img_c:
                 kept_tclean_at[img_c] = idx
+            if saves_model and ms_c:
+                kept_model_write_by_ms[ms_c] = idx
             kept_tclean_products.update(prods_c)
 
         # (d) Product-producing solve/setup stages and caltable-producing ms_casa_task:*
@@ -807,6 +831,8 @@ def load_effective_records(wd: Path) -> list[dict]:
                 ):
                     continue
                 kept_setjy_at[mkey] = idx
+            if ms_c:
+                kept_model_write_by_ms[ms_c] = idx
 
         # (g) applycal: drop when (i) any input caltable was re-solved later with no kept
         #     CORRECTED_DATA consumer on this MS in between, or (ii) a later kept applycal

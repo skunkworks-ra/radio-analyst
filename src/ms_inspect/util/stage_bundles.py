@@ -139,8 +139,9 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
     "selfcal": (
         "12-selfcal.md",
         (
-            "## Prerequisites",
-            "## Step 0 ",
+            "## Selfcal algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
             "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",

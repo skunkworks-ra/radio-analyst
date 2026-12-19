@@ -369,7 +369,7 @@ def test_section3_command_and_skill_argument_and_grant_fixes():
 
     orch = (REPO_ROOT / ".claude" / "skills" / "orchestrate" / "SKILL.md").read_text()
     assert "T.priorcals" in orch
-    assert "(12:217-224)" in orch
+    assert "T.improve" in orch
 
 
 def test_all_tools_suppress_output_schema():

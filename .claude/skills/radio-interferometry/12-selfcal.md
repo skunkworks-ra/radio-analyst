@@ -1,248 +1,467 @@
-# 12 — Single-Pass Phase Self-Calibration
+# 12 -- Single-Pass Phase Self-Calibration
 
 ## Purpose
 
-Run one round of phase-only self-calibration after the first-pass image
-(Skill 11). Compare dynamic range and RMS before and after. Do not iterate
-automatically.
-
-**Who decides.** Whether to selfcal (Step 0) and whether to go further (Step 5)
-is a judgment call: in an interactive session, the user's; hands-off, the
-strongest model in the run. It is never a default the run takes because no one
-decided. Either way, report the decision and the numbers it rests on.
-
-Self-calibration amplitude+phase, multi-round loops, and convergence
-management are Phase 5 and are not in scope here.
+Run ONE round of phase-only self-calibration (`pcal1.g`) against the target's
+`MODEL_DATA` after first-pass Stokes I imaging (`11-imaging.md`), re-image with
+identical imaging parameters (`<prefix>_sc1`), and compare before vs after
+metrics (rolling back cleanly if selfcal fails to converge or degrades the
+image). Never iterate automatically (multi-round / amplitude+phase selfcal is
+out of scope). "Selfcal algorithm" decides every step. "Thresholds" holds every
+limit, once. The Step sections after them are recipes: how to call each tool.
 
 ---
 
-## Prerequisites
+## Selfcal algorithm
 
-Before starting, confirm all of the following:
+Threshold names (`T.x`) are rows of "Thresholds" below. Placeholders (`{X}`)
+are rows of "Placeholder reference" below.
 
-| Requirement | How to verify |
-|---|---|
-| `CORRECTED_DATA` populated | `ms_workflow_status` returns `selfcal_or_done` |
-| `MODEL_DATA` populated | `ms_verify_model(ms_path, field=<target field names>)` lists every target field, none is `UNAVAILABLE`, and no `note` says `pinned at MODEL=1 Jy default` (a faint model reading `outside plausible band` is fine) |
-| First-pass image exists on disk | `{WORKDIR}/{imagename}.image.pbcor` present |
-| First-pass `ms_image_stats` result available | Has `rms_jy`, `dynamic_range`, `peak_jy` values |
+```
+S1.  Verify prerequisites and extract prior state (Step 1):
+     - If imagename= argument is missing -> hard stop. Normalize {IMAGENAME}:
+       strip any trailing .image* / .pbcor* suffix, and prepend '{WORKDIR}/'
+       whenever imagename= is a bare or relative prefix not already inside
+       {WORKDIR}.
+     - Call ms_field_list({VIS}) -> map all field names <-> integer field_ids
+       and note all OBSERVE_TARGET fields on {VIS}.
+     - Read {WORKDIR}/stage_log.jsonl:
+       * Find the latest tclean entry whose product matches {IMAGENAME}.image
+         or {IMAGENAME}.image.tt0 -> extract its exact params dict
+         ({TCLEAN_PARAMS}), script_path ({TCLEAN_SCRIPT}), and set
+         {IS_MTMFS} = (deconvolver == 'mtmfs' and (nterms is None or
+         nterms > 1)). If absent or image missing on disk -> hard stop.
+       * Resolve {TARGET_FIELD} from {TCLEAN_PARAMS}.field via ms_field_list
+         to explicit comma-separated target field names (never numeric IDs,
+         never wildcards, never mosaic group_name) and their integer field_ids.
+       * Check T.prereq model provenance: {TCLEAN_PARAMS}.savemodel must be
+         'modelcolumn', AND no subsequent tclean entry on {VIS} covering
+         {TARGET_FIELD} may have savemodel == 'modelcolumn' (guards against a
+         rejected Phase C pass leaving stale MODEL_DATA behind a kept Phase B
+         image). If failed -> hard stop.
+       * Extract {BASE_GAINTABLE}, {BASE_GAINFIELD}, {BASE_INTERP},
+         {BASE_SPWMAP} (= params.spwmap or []), and {BASE_POL_TYPES}
+         (= measurement.pol_types) strictly from the latest completed
+         applymode='calflag' applycal entry on {VIS} covering {TARGET_FIELD}
+         whose gaintable excludes pcal1.g and unity.g (if any; do NOT exclude
+         pre-selfcal applycal entries merely because a later
+         flagmanager(mode='restore') ran). Also note any other OBSERVE_TARGET
+         fields on {VIS} that had a completed applymode='calflag' applycal
+         (excluding pcal1.g / unity.g) as {OTHER_APPLIED_TARGETS} with their
+         stacks for rollback.
+       * Detect pre-calibrated DATA-only split MS: {IS_PRECAL_SPLIT} = True
+         iff {TCLEAN_PARAMS}.datacolumn == 'data' AND stage_log.jsonl has no
+         prior pre-selfcal applycal (excluding pcal1.g / unity.g) / preflag /
+         calibrate entries on {VIS}.
+       * Find the gain.G gaincal entry (if present) -> note prior refant
+         ({PRIOR_REFANT}).
+     - Set {SPW} = explicit spw: argument if given, else {TCLEAN_PARAMS}.spw
+       (whole-SPW syntax or ''). Set {PB_LEVEL} = explicit pb_level / pbmask
+       (default 0.1).
+     - Resolve {POL_TABLES} and {PARANG}:
+       * If {IS_PRECAL_SPLIT}: set {BASE_GAINTABLE} = [], {BASE_GAINFIELD} =
+         [], {BASE_INTERP} = [], {BASE_SPWMAP} = [], {POL_TABLES} = [],
+         {PARANG} = False.
+       * Else: set {PARANG} = True. If pol_tables: arg is supplied, set
+         {POL_TABLES} to those paths in order [kcross.K, dterms.D, polangle.X
+         (if solved)]; else keep any pol tables already in {BASE_GAINTABLE}.
+         Strip any existing pol tables (kcross.K / dterms.D / polangle.X) and
+         their aligned gainfield / interp / spwmap entries from
+         {BASE_GAINTABLE}, then append {POL_TABLES} once with gainfield='',
+         interp='nearest', and aligned spwmap (preserving any multiband
+         kcross.K spwmap = [min_spw_id] * n_spw from stage_log.jsonl, [] for
+         per-SPW tables, or empty [] if all tables are per-SPW). Verify every
+         table in {BASE_GAINTABLE} exists on disk.
+     - Recover any crashed prior S4--S6 attempt on {VIS} BEFORE calling
+       ms_workflow_status (inspect the latest applycal or
+       ms_casa_task:flagmanager(mode='restore') entry on {VIS}):
+       * If that latest entry is an applycal containing pcal1.g -> run full S6
+         Rollback Steps 1--3 (quarantine stray {IMAGENAME}_sc1.*, restore
+         pre-S4 applycal_* flagbackup, AND re-apply {BASE_GAINTABLE} / unity.g
+         to restore CORRECTED_DATA and target coverage).
+       * Else if that latest entry is flagmanager(mode='restore') (mid-rollback
+         crash before Step 3) -> quarantine any stray {IMAGENAME}_sc1.* and run
+         S6 Rollback Step 3 (ms_applycal).
+     - Call ms_workflow_status({VIS}, {WORKDIR}, stokes='IQUV' if
+       ({POL_TABLES} or {BASE_POL_TYPES}) else 'I'):
+       * Set {CAL_MS} = '{WORKDIR}/calibrators.ms' if
+         calibrators_ms_present == True, else {VIS}.
+       * Check T.prereq: if {IS_PRECAL_SPLIT}, require 'tclean' in
+         stages_completed; else require corrected_populated_target == True AND
+         next_recommended_step == 'selfcal_or_done'. If failed -> hard stop.
+     - If not {IS_PRECAL_SPLIT}: call ms_verify_priorcals({CAL_MS}, {WORKDIR})
+       -> record {PRIORCALS} and verify it matches the prefix of
+       {BASE_GAINTABLE}.
+     - Call ms_verify_model({VIS}, field={TARGET_FIELD}) -> check T.prereq:
+       * Every target field must be listed in per_field[] with no note saying
+         'pinned at MODEL=1 Jy default' ('outside plausible band' alone is
+         fine for a faint target).
+       * Single pointing: status != 'UNAVAILABLE'. Multi-pointing mosaic
+         (>= 2 target fields): at least one target field has status !=
+         'UNAVAILABLE'. Set {SOLVE_TARGET_FIELD} to the comma-separated target
+         fields with status != 'UNAVAILABLE' (excludes source-free mosaic
+         pointings with MODEL_DATA == 0+0j so pcal1.g has no 100%-flagged scan
+         rows). If failed -> hard stop.
 
-If `MODEL_DATA` is not populated, re-run `ms_tclean` with `savemodel='modelcolumn'`
-before proceeding. Self-calibration solves phases against MODEL_DATA — an empty
-or missing column produces garbage solutions.
+S2.  Assess whether selfcal is warranted (Step 2):
+     - If first-pass ms_image_stats values were not supplied in args, call
+       ms_image_stats on {FIRST_PBCOR} (with {FIRST_PSF}, pb_level={PB_LEVEL})
+       -> record {DR_BEFORE}, {RES_DR_BEFORE}, {RMS_BEFORE}, {RES_RMS_BEFORE},
+       {PEAK_BEFORE}, {NEG_TO_PEAK_BEFORE}, {MODEL_NEG_POS_BEFORE}.
+     - Check T.warrant image gates:
+       * {DR_BEFORE} < 30 -> clean stop (calibration/sensitivity limit;
+         selfcal unlikely to help).
+       * {NEG_TO_PEAK_BEFORE} > 0.05 OR {MODEL_NEG_POS_BEFORE} >= 0.25 ->
+         clean stop (never selfcal against a bowled or over-negative model).
+     - If {TCLEAN_PARAMS}.datacolumn == 'corrected' (CORRECTED_DATA exists):
+       for each target field_id in {TARGET_FIELD}, call
+       ms_residual_stats(ms_path={VIS}, field_id=<id>, workdir={WORKDIR}).
+       Inspect ONLY per_spw[] entries whose spw_id is in {SPW} (all SPWs if
+       {SPW} == ''), skipping entries where median_amp is null or <= 0:
+       * Any in-scope SPW has p95_amp / median_amp > 10.0 (T.warrant) -> clean
+         stop (residuals RFI-dominated; run postcal before selfcal).
+       Else ({IS_PRECAL_SPLIT}, no CORRECTED_DATA): mark ms_residual_stats
+       not_checked in the summary.
+     - Call ms_spectral_window_list({VIS}) -> set {GAINCAL_SPW} = {SPW} if
+       non-empty, else suggested.science_spw_string if present, else
+       comma-separated spw_id values from spectral_windows[] with non-null
+       correlations.
+     - Call ms_refant({VIS}, field={TARGET_FIELD}):
+       * Record {PRIOR_DEAD_ANTS} = set of antennas with flag_score == 0.0
+         (already 100% flagged on {TARGET_FIELD}).
+       * Keep {PRIOR_REFANT} whenever its flag_score > 0 on {TARGET_FIELD};
+         else pick highest-ranked healthy antenna as {REFANT}.
 
----
+S3.  Solve phase-only gains pcal1.g against MODEL_DATA (Step 3):
+     - Call ms_gaincal({VIS}, caltable='{WORKDIR}/pcal1.g',
+       field={SOLVE_TARGET_FIELD}, target_fields={TARGET_FIELD},
+       spw={GAINCAL_SPW}, solint='inf', refant={REFANT}, gaintype='G',
+       calmode='p', minsnr=3.0, gaintable={BASE_GAINTABLE},
+       gainfield={BASE_GAINFIELD}, interp={BASE_INTERP},
+       spwmap={BASE_SPWMAP} (if non-empty), parang={PARANG},
+       workdir={WORKDIR}, execute=False) -> run via run-step.sh.
+     - Check T.pcal:
+       * If gaincal_pcal1_g.py exited with rc=1 AND {WORKDIR}/pcal1.g was NOT
+         created on disk (zero target solutions above minsnr=3.0) -> retry
+         ms_gaincal ONCE with minsnr=2.0 -> run; if pcal1.g is still not
+         created on disk -> clean stop (insufficient target SNR; do NOT apply).
+       * Else call ms_calsol_stats(caltable_path='{WORKDIR}/pcal1.g',
+         workdir={WORKDIR}). If overall_flagged_frac > 0.30 (at minsnr=3.0) ->
+         retry ms_gaincal ONCE with minsnr=2.0 (same caltable pcal1.g) -> run
+         -> re-run ms_calsol_stats (or clean stop if pcal1.g absent).
+       * If overall_flagged_frac > 0.50 OR
+         len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > 3 -> clean stop (do NOT
+         apply broken pcal1.g).
+       * If phase_mean_abs_max_deg is not None AND
+         phase_mean_abs_max_deg < 1.0 AND
+         all((r is None or r < 1.0) for r in phase_rms_deg) -> clean stop
+         (near-zero phase errors; selfcal will not help; do NOT apply or
+         re-image).
+     - Call ms_plot_caltable_library(caltable_paths=[t for t in
+       {BASE_GAINTABLE} if t not in {PRIORCALS}] + ['{WORKDIR}/pcal1.g'],
+       output_dir={WORKDIR}) (only after T.pcal passes).
 
-## Step 0 — Assess whether selfcal is warranted
+S4.  Apply full stack + pcal1.g to {TARGET_FIELD} (Step 4):
+     - Call ms_applycal(ms_path={VIS}, field={TARGET_FIELD},
+       gaintable={BASE_GAINTABLE} + ['{WORKDIR}/pcal1.g'],
+       gainfield={BASE_GAINFIELD} + [''],
+       interp={BASE_INTERP} + ['nearest'],
+       spwmap={BASE_SPWMAP} + [[]] (if {BASE_SPWMAP} is non-empty),
+       calwt=False, applymode='calflag', parang={PARANG}, flagbackup=True,
+       workdir={WORKDIR}, execute=False) -> run via run-step.sh.
+     - Confirm {WORKDIR}/stage_log.jsonl last applycal entry for {VIS}
+       records corrected_data == True (and expected pol_types when
+       {POL_TABLES} is non-empty, T.apply).
 
-Self-calibration is most effective when the residuals are dominated by
-antenna-based phase errors rather than noise or calibration artefacts.
+S5.  Re-image with identical parameters as {IMAGENAME}_sc1 (Step 5):
+     - Read {TCLEAN_SCRIPT} (and cross-check {TCLEAN_PARAMS}) so every imaging
+       parameter (field, spw, phasecenter, psfphasecenter, stokes, specmode,
+       deconvolver, nterms, scales, gridder, wprojplanes, weighting, robust,
+       cell, imsize, niter, threshold, nsigma, pblimit, pbmask, usemask, mask,
+       cfcache, outlierfile, allow_geometry_override, and any cube args) is
+       IDENTICAL to the first-pass image, changing ONLY:
+       * imagename = '{IMAGENAME}_sc1'
+       * datacolumn = 'corrected' (always 'corrected', even on pre-calibrated
+         DATA-only split MSs, because S4 applycal wrote CORRECTED_DATA)
+       * savemodel = 'none' (preserves first-pass MODEL_DATA untouched on disk)
+     - Call ms_tclean(..., execute=False) -> run via run-step.sh until
+       status=done (rc=0).
+     - Read stopcode and converged from stage_log.jsonl (T.converge):
+       * stopcode in (2, 8) and converged == True -> go to S6.
+       * Else -> run Rollback (below), then go to S7 reporting non-converged
+         stopcode and verified rollback.
 
-From the first-pass `ms_image_stats` result:
+S6.  Measure {IMAGENAME}_sc1 and compare before vs after (Step 5):
+     - Call ms_image_stats on {SC1_PBCOR} (with {SC1_PSF},
+       pb_level={PB_LEVEL}, png_path='{IMAGENAME}_sc1.png').
+     - Compute dr_change_pct = 100 * ({DR_AFTER} - {DR_BEFORE}) / {DR_BEFORE},
+       plus deltas in rms_jy, residual_out_mask_rms_jy (or residual_rms_jy),
+       residual_dynamic_range, peak_jy, negative_to_peak_ratio, and
+       model_neg_to_pos_flux_ratio.
+     - Classify against T.improve:
+       * dr_change_pct <= 0 OR negative_to_peak_ratio > 0.05 OR
+         model_neg_to_pos_flux_ratio >= 0.25 -> diverged / no gain: run
+         Rollback (below) so {VIS} FLAG and CORRECTED_DATA return cleanly to
+         the pre-selfcal state, keep the first-pass image, point at pcal1.g
+         solutions, and go to S7.
+       * 0 < dr_change_pct < 10 -> negligible improvement (keep {IMAGENAME}_sc1
+         or first-pass per user; no further selfcal recommended; go to S7).
+       * 10 <= dr_change_pct < 50 -> moderate improvement (effective; recommend
+         one more round to user; go to S7).
+       * dr_change_pct >= 50 -> significant improvement (phase errors were
+         dominant; strongly recommend full selfcal loop to user; go to S7).
 
-| Dynamic range (peak / rms) | Assessment | Action |
-|---|---|---|
-| < 30 | Calibration quality is the limit — selfcal unlikely to help | Note and skip; flag for re-calibration review |
-| 30–100 | Phase errors likely significant — selfcal appropriate | Proceed |
-| 100–500 | Moderate phase errors — selfcal will likely improve image | Proceed |
-| > 500 | Good first-pass — selfcal may still yield marginal improvement | Proceed; modest gains expected |
+     Rollback (ONLY on S5 non-convergence or S6 divergence/gate violation):
+     1. Move any remaining {IMAGENAME}_sc1.* products into
+        {WORKDIR}/rejected/ (if not already auto-quarantined by tclean.py).
+     2. List flag versions via ms_casa_task(task='flagmanager',
+        params={'vis': {VIS}, 'mode': 'list'}, workdir={WORKDIR},
+        execute=True), find the pre-S4 applycal_* backup, and restore it via
+        ms_casa_task(task='flagmanager', params={'vis': {VIS},
+        'mode': 'restore', 'versionname': '<pre_S4_ver>', 'merge': 'replace'},
+        workdir={WORKDIR}, execute=True).
+     3. Restore CORRECTED_DATA and stage_log.jsonl coverage:
+        * If {BASE_GAINTABLE} is non-empty: immediately re-run ms_applycal on
+          {VIS} for {TARGET_FIELD} (and for any {OTHER_APPLIED_TARGETS} using
+          their pre-S4 stacks so multi-target coverage in ms_workflow_status is
+          preserved) with gaintable={BASE_GAINTABLE},
+          gainfield={BASE_GAINFIELD}, interp={BASE_INTERP},
+          spwmap={BASE_SPWMAP} (if non-empty), calwt=False,
+          applymode='calflag', parang={PARANG}, flagbackup=False,
+          workdir={WORKDIR}, execute=False -> run via run-step.sh.
+        * Else ({IS_PRECAL_SPLIT} == True, {BASE_GAINTABLE} == []): overwrite
+          the diverged CORRECTED_DATA column with 1.0 * DATA (parang=False) via
+          ms_casa_task(task='gencal', params={'vis': {VIS}, 'caltable':
+          '{WORKDIR}/unity.g', 'caltype': 'amp', 'parameter': [1.0]},
+          workdir={WORKDIR}, execute=True) followed by ms_applycal(ms_path={VIS},
+          field=<all OBSERVE_TARGET field names on {VIS}>,
+          gaintable=['{WORKDIR}/unity.g'], gainfield=[''], interp=['nearest'],
+          calwt=False, applymode='calflag', parang=False, flagbackup=False,
+          workdir={WORKDIR}, execute=False) -> run via run-step.sh.
 
-Also call `ms_residual_stats` on the target to confirm the residuals are not
-dominated by RFI or bad baselines. It takes one integer FIELD_ID: for a mosaic,
-run it once per pointing (IDs from `ms_field_list` on this MS) and judge by the
-worst:
-
-```python
-ms_residual_stats(
-    ms_path = {VIS},
-    field_id = {TARGET_FIELD_ID},
-)
+S7.  Done (T.done). Emit the outcome (clean early stop, verified rollback, or
+     accepted {IMAGENAME}_sc1), before/after comparison table (rms_jy,
+     residual_out_mask_rms_jy / residual_rms_jy, dynamic_range,
+     residual_dynamic_range, peak_jy, negative_to_peak_ratio,
+     model_neg_to_pos_flux_ratio), pcal1.g stats, plot/PNG paths, and T.improve
+     classification. Stop here -- NEVER run a second selfcal pass automatically.
 ```
 
-If `p95_amp / median_amp > 10` in any SPW, the residuals are RFI-dominated —
-selfcal will not help and may make things worse. Flag for additional rflag
-before selfcal.
+Side rules:
+- **One pass only.** Never iterate automatically to `pcal2.g` or `apcal`.
+- **Full prior calibration stack is mandatory in BOTH S3 (`ms_gaincal`) and S4
+  (`ms_applycal`).** Both read `DATA` and apply `gaintable` on the fly (except
+  on a pre-calibrated `DATA`-only split MS where `{BASE_GAINTABLE} == []` and
+  `{PARANG} == False`).
+- **`ms_casa_task` is granted ONLY for `flagmanager(mode='list'|'restore')`
+  (rollback / crashed-attempt recovery) and `gencal(caltype='amp',
+  parameter=[1.0])` (solely for `{IS_PRECAL_SPLIT}` rollback).** Never use
+  `ms_casa_task` for any other CASA task.
+- **Tool authority:** never import or run `casatasks` or `casatools` directly
+  in bash (not even read-only or diagnostics). Run every generated script via
+  `run-step.sh --wait 240` until `status=done` (`rc=0`).
 
 ---
 
-## Step 1 — Phase-only gain solve against MODEL_DATA
+## Thresholds
+
+| Name | Limit |
+|---|---|
+| `T.prereq` | Normal MS: `ms_workflow_status` `corrected_populated_target == True` and `next_recommended_step == 'selfcal_or_done'`; pre-calibrated split MS (`datacolumn='data'`): `'tclean' in stages_completed`. First-pass image exists, `{TCLEAN_PARAMS}.savemodel == 'modelcolumn'` with no later target `savemodel='modelcolumn'` pass. `ms_verify_model({VIS}, field={TARGET_FIELD})`: every target field present by name, no `'pinned at MODEL=1 Jy default'` note (`outside plausible band` alone is fine), `status != 'UNAVAILABLE'` on single pointing (or `>= 1` target field on a multi-pointing mosaic) |
+| `T.warrant` | First-pass `dynamic_range >= 30`; flat-noise `negative_to_peak_ratio <= 0.05`; `model_neg_to_pos_flux_ratio < 0.25`; when `CORRECTED_DATA` exists, `ms_residual_stats` across every target pointing and every in-scope SPW in `{SPW}` (with `median_amp > 0`): `p95_amp / median_amp <= 10.0` |
+| `T.pcal` | Initial `minsnr=3.0`; if `pcal1.g` is not created (zero solutions, `rc=1`) or `overall_flagged_frac > 0.30` -> retry once with `minsnr=2.0`; after retry, absent `pcal1.g`, `overall_flagged_frac > 0.50`, or `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > 3` -> clean stop (do NOT apply); if `phase_mean_abs_max_deg is not None and phase_mean_abs_max_deg < 1.0 and all((r is None or r < 1.0) for r in phase_rms_deg)` -> clean stop (near-zero phase error; do NOT apply or re-image) |
+| `T.apply` | Full prior stack `{BASE_GAINTABLE}` (including `{POL_TABLES}` if `stokes=IQUV`, never duplicated) + `pcal1.g` (`gainfield=''`, `interp='nearest'`), `calwt=False`, `applymode='calflag'`, `parang={PARANG}`, `flagbackup=True`; `stage_log.jsonl` confirms `corrected_data == True` and expected `pol_types` |
+| `T.converge` | `{IMAGENAME}_sc1` `ms_tclean` has `converged == True` (`stopcode in (2, 8)`); else run Rollback |
+| `T.improve` | `dr_change_pct = 100 * (DR_after - DR_before) / DR_before`: `<= 0%` (or `negative_to_peak_ratio > 0.05` or `model_neg_to_pos_flux_ratio >= 0.25`) -> diverged / no gain (run Rollback, keep first-pass image); `0..10%` -> negligible (stop, no further selfcal recommended); `10..50%` -> moderate (recommend one more round to user, stop); `>= 50%` -> significant (strongly recommend full selfcal loop to user, stop) |
+| `T.done` | Either clean stop at `S2`/`S3`, verified rollback at `S5`/`S6`, or accepted `{IMAGENAME}_sc1` with before/after table (`rms_jy`, `residual_out_mask_rms_jy` / `residual_rms_jy`, `dynamic_range`, `residual_dynamic_range`, `peak_jy`, `negative_to_peak_ratio`, `model_neg_to_pos_flux_ratio`), `pcal1.g` stats, plot/PNG paths, and `T.improve` verdict; never iterates automatically |
+
+---
+
+## Placeholder reference
+
+Before every `ms_gaincal`, `ms_applycal`, or `ms_tclean` call, write a one-line
+provenance check (`parameter | tool_name -> exact_returned_value | value_to_pass`)
+for `field`, `spw`, `refant`, `gaintable`, `gainfield`, `interp`, and
+`imagename`.
+
+| Placeholder | Source tool / file | What to extract |
+|---|---|---|
+| `{VIS}` | provided | full calibrated MS path (`CORRECTED_DATA` and `MODEL_DATA` populated on targets, or pre-calibrated `DATA`-only split MS) |
+| `{CAL_MS}` | `ms_workflow_status` | `{WORKDIR}/calibrators.ms` if `calibrators_ms_present == True`, else `{VIS}` |
+| `{WORKDIR}` | provided | working directory containing caltables, `stage_log.jsonl`, and images |
+| `{IMAGENAME}` | `imagename=` arg | full prefix inside `{WORKDIR}` of the converged first-pass Stokes I target image (strip `.image*`/`.pbcor*` if given; prepend `{WORKDIR}/` if bare/relative) |
+| `{TCLEAN_PARAMS}`, `{TCLEAN_SCRIPT}`, `{IS_MTMFS}` | `Read({WORKDIR}/stage_log.jsonl)` | exact `params` dict and `script_path` of the `tclean` entry for `{IMAGENAME}`; `{IS_MTMFS} = (deconvolver == 'mtmfs' and (nterms is None or nterms > 1))` |
+| `{FIRST_PBCOR}`, `{FIRST_PSF}` | disk (`{IMAGENAME}`) | `{IMAGENAME}.image.pbcor` + `.psf` (or `.image.tt0.pbcor` / `.image.pbcor.tt0` + `.psf.tt0` when `{IS_MTMFS}`) |
+| `{SC1_PBCOR}`, `{SC1_PSF}` | disk (`{IMAGENAME}_sc1`) | `{IMAGENAME}_sc1.image.pbcor` + `.psf` (or `.tt0` variants when `{IS_MTMFS}`) |
+| `{TARGET_FIELD}` | `{TCLEAN_PARAMS}.field` via `ms_field_list` | explicit comma-separated target field names (never IDs, wildcards, or mosaic `group_name`) |
+| `{SOLVE_TARGET_FIELD}` | `S1` `ms_verify_model` | subset of `{TARGET_FIELD}` with `status != 'UNAVAILABLE'` (excludes zero-model outer mosaic pointings) |
+| `{SPW}`, `{GAINCAL_SPW}` | `spw:` arg or `{TCLEAN_PARAMS}.spw`, fallback `ms_spectral_window_list` | surviving continuum SPWs (whole-SPW syntax); `{GAINCAL_SPW}` falls back to `suggested.science_spw_string` else SPWs with non-null `correlations` |
+| `{PB_LEVEL}` | `pbmask` / default `0.1` | science PB boundary matching first-pass `ms_image_stats` |
+| `{IS_PRECAL_SPLIT}`, `{PARANG}` | `S1` `stage_log.jsonl` | `{IS_PRECAL_SPLIT}` True on `DATA`-only split MS (`{PARANG} = False`); else False (`{PARANG} = True`) |
+| `{PRIORCALS}` | `ms_verify_priorcals({CAL_MS}, {WORKDIR})` | `priorcals_list` (`[]` on `{IS_PRECAL_SPLIT}`) |
+| `{BASE_GAINTABLE}`, `{BASE_GAINFIELD}`, `{BASE_INTERP}`, `{BASE_SPWMAP}`, `{BASE_POL_TYPES}` | `Read({WORKDIR}/stage_log.jsonl)` + `pol_tables:` arg | complete prior target calibration stack from the latest completed `applymode='calflag'` target `applycal` on `{VIS}` (`{PRIORCALS}` + `delay.K` + `bandpass.B` + `{FINAL_GAIN_TABLE}` + deduplicated `{POL_TABLES}`; `[]` on `{IS_PRECAL_SPLIT}`) |
+| `{POL_TABLES}` | `pol_tables:` arg or `{BASE_GAINTABLE}` | `[kcross.K, dterms.D]` (+ `polangle.X` if solved) when `stokes=IQUV`, else `[]` |
+| `{REFANT}`, `{PRIOR_REFANT}`, `{PRIOR_DEAD_ANTS}` | `ms_refant({VIS}, field={TARGET_FIELD})` + `stage_log.jsonl` | healthy reference antenna (preferring `calibrate`'s refant) and set of antennas with `flag_score == 0.0` on `{TARGET_FIELD}` |
+
+---
+
+## Step 1 -- Verify prerequisites and prior stack (S1)
+
+```python
+ms_field_list(ms_path={VIS})
+ms_workflow_status(ms_path={VIS}, workdir={WORKDIR}, stokes='IQUV' if ({POL_TABLES} or {BASE_POL_TYPES}) else 'I')
+ms_verify_priorcals(ms_path={CAL_MS}, workdir={WORKDIR})  # skip if {IS_PRECAL_SPLIT}
+ms_verify_model(ms_path={VIS}, field={TARGET_FIELD})
+```
+
+Also `Read({WORKDIR}/stage_log.jsonl)` to extract `{TCLEAN_PARAMS}`,
+`{TCLEAN_SCRIPT}`, and `{BASE_GAINTABLE}` / `{BASE_GAINFIELD}` /
+`{BASE_INTERP}` / `{BASE_SPWMAP}` / `{BASE_POL_TYPES}`.
+
+---
+
+## Step 2 -- Warrant check, residuals, SPWs, and refant (S2)
+
+```python
+ms_image_stats(
+    image_path = {FIRST_PBCOR},
+    psf_path   = {FIRST_PSF},
+    pb_level   = {PB_LEVEL},
+)  # skip if first-pass stats already supplied
+
+# Only when {TCLEAN_PARAMS}.datacolumn == 'corrected' (once per target pointing integer field_id):
+ms_residual_stats(
+    ms_path  = {VIS},
+    field_id = <target_field_id>,
+    workdir  = {WORKDIR},
+)
+
+ms_spectral_window_list(ms_path={VIS})
+ms_refant(ms_path={VIS}, field={TARGET_FIELD})
+```
+
+---
+
+## Step 3 -- Phase-only gain solve pcal1.g and verification (S3)
 
 ```python
 ms_gaincal(
-    ms_path   = {VIS},
-    caltable  = f"{WORKDIR}/pcal1.g",
-    field     = {TARGET_FIELD},
-    spw       = {ALL_SPW},
-    solint    = 'inf',
-    refant    = {REFANT},
-    gaintype  = 'G',
-    calmode   = 'p',
-    minsnr    = 3.0,
-    gaintable = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}],
-    gainfield = [''] * len({PRIORCALS}) + ['', '', <nearest phase cal, or {FLUX_FIELD} on single-cal MS>],
-    interp    = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'linear'],
-    workdir   = {WORKDIR},
-    execute   = False,
-)
-```
+    ms_path       = {VIS},
+    caltable      = '{WORKDIR}/pcal1.g',
+    field         = {SOLVE_TARGET_FIELD},
+    target_fields = {TARGET_FIELD},
+    spw           = {GAINCAL_SPW},
+    solint        = 'inf',
+    refant        = {REFANT},
+    gaintype      = 'G',
+    calmode       = 'p',
+    minsnr        = 3.0,          # retry once with 2.0 if overall_flagged_frac > 0.30
+    gaintable     = {BASE_GAINTABLE},
+    gainfield     = {BASE_GAINFIELD},
+    interp        = {BASE_INTERP},
+    spwmap        = {BASE_SPWMAP}, # omit when empty
+    parang        = {PARANG},
+    workdir       = {WORKDIR},
+    execute       = False,
+)  # -> run via run-step.sh
 
-**The gaintable is the full target stack from 07 Step 7c, not the priorcals
-alone.** gaincal solves against DATA with `gaintable` applied on the fly, never
-against CORRECTED. With only the priorcals, `pcal1.g` absorbs the delay,
-bandpass and gain corrections as well as the residual phase errors: the
-solutions show tens to hundreds of degrees, and the flux scale is lost. If the
-polarisation tables were applied (09 Step 5), append `kcross.K`, `dterms.D` and
-`polangle.X` with `gainfield=''` and `interp='nearest'`.
+ms_calsol_stats(caltable_path='{WORKDIR}/pcal1.g', workdir={WORKDIR})
 
-`gainfield` takes `gain.fluxscaled` (or `gain.G` on a single-calibrator MS where
-`fluxscale` was skipped) from `{PHASE_FIELD}` (or `{FLUX_FIELD}` on a single-cal
-MS) only, exactly as the apply in Step 2 does. Without it the solve draws rows
-from every field, interpolated in time, and a target scan next to a flux-calibrator
-scan picks up that field's solutions.
-
-Parameter choices:
-
-| Parameter | Value | Reason |
-|---|---|---|
-| `calmode='p'` | Phase only | Do not solve amplitude in first pass — risk of absorbing source structure |
-| `solint='inf'` | Time-averaged per scan | Conservative; use `'int'` only if source is bright (> 1 Jy) and ionosphere is active |
-| `minsnr=3.0` | Minimum SNR gate | Prevents flagging all solutions on faint targets; lower to 2.0 if many solutions are flagged |
-| `gaintype='G'` | Per-polarisation | Standard; use `'T'` only if polarisation independent solutions are acceptable (low SNR) |
-
-Generate the script (`execute=False`), then run it via `run-step.sh` (SKILL.md "Running generated scripts").
-
-After the script completes, call `ms_calsol_stats` to inspect solution quality:
-
-```python
-ms_calsol_stats(
-    caltable_path = f"{WORKDIR}/pcal1.g",
-    workdir       = {WORKDIR},  # compact default includes per-antenna phase_mean_deg
-)
-```
-
-Check:
-
-| Output | What to look for | Action if bad |
-|---|---|---|
-| `flagged_frac` / `overall_flagged_frac` | > 0.30 flagged -> solution failed for that antenna | Lower `minsnr` to 2.0 and re-solve |
-| `phase_mean_deg` / `phase_rms_deg` per antenna | Large mean offset or > 30° scatter over time → large phase errors being corrected (this is fine) | Just note — this is what selfcal is for |
-| `abs(phase_mean_deg)` < 1° **and** `phase_rms_deg` < 1° on every antenna | Solutions are near-zero — no phase error to correct | Selfcal will not help; stop here |
-
-Also plot with `ms_plot_caltable_library`:
-
-```python
+# Run ONLY after T.pcal passes:
 ms_plot_caltable_library(
-    caltable_paths = [f"{WORKDIR}/pcal1.g"],
+    caltable_paths = [t for t in {BASE_GAINTABLE} if t not in {PRIORCALS}] + ['{WORKDIR}/pcal1.g'],
     output_dir     = {WORKDIR},
 )
 ```
 
-Look for smooth phase vs time per antenna. Jumps or discontinuities between
-scans indicate the solution is fitting noise — consider longer `solint`.
-
 ---
 
-## Step 2 — Apply phase corrections
+## Step 4 -- Apply full stack + pcal1.g to targets (S4)
 
 ```python
 ms_applycal(
     ms_path    = {VIS},
     field      = {TARGET_FIELD},
-    # When 09 Step 5 applied the polarisation tables, insert kcross.K,
-    # dterms.D (and polangle.X) before pcal1.g, gainfield '' and interp 'nearest'.
-    gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}, f"{WORKDIR}/pcal1.g"],
-    gainfield  = [''] * len({PRIORCALS}) + ['', '', <nearest phase cal, or {FLUX_FIELD} on single-cal MS>, ''],
-    interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'linear', 'nearest'],
+    gaintable  = {BASE_GAINTABLE} + ['{WORKDIR}/pcal1.g'],
+    gainfield  = {BASE_GAINFIELD} + [''],
+    interp     = {BASE_INTERP} + ['nearest'],
+    spwmap     = {BASE_SPWMAP} + [[]],  # omit when {BASE_SPWMAP} is empty
     calwt      = False,
     applymode  = 'calflag',
+    parang     = {PARANG},
+    flagbackup = True,
     workdir    = {WORKDIR},
     execute    = False,
-)
+)  # -> run via run-step.sh
 ```
-
-Generate (`execute=False`) and run via `run-step.sh`. This overwrites CORRECTED_DATA.
-
-**applycal writes CORRECTED from DATA, so the stack must be complete.** Pass the
-same tables as the first-pass apply (07 Step 7c, plus the polarisation tables if
-09 Step 5 applied them), then `pcal1.g` last. A stack of the priorcals and
-`pcal1.g` alone discards the delay, bandpass and flux-scaled gains.
-
-`pcal1.g` takes `gainfield=''` and `interp='nearest'`: with `solint='inf'` each
-target scan has its own solution, and `nearest` picks it. `linear` would
-interpolate between scans of different pointings in a mosaic.
 
 ---
 
-## Step 3 — Re-image with corrected data
+## Step 5 -- Re-image as {IMAGENAME}_sc1, measure, and rollback if diverged (S5, S6)
 
-Run `ms_tclean` with identical parameters to the first-pass image (same cell,
-imsize, threshold, niter, gridder, weighting). Use a different `imagename`
-to preserve the first-pass image for comparison:
-
-```python
-ms_tclean(
-    ms_path   = {VIS},
-    imagename = f"{WORKDIR}/{imagename}_sc1",
-    ...            # all other parameters identical to first-pass
-    savemodel = 'modelcolumn',
-    execute   = False,
-)
-```
-
-Generate (`execute=False`) and run via `run-step.sh` (SKILL.md "Running generated scripts").
-
----
-
-## Step 4 — Compare before and after
-
-Call `ms_image_stats` on both the first-pass and selfcal images:
+Read `{TCLEAN_SCRIPT}` and call `ms_tclean` with every parameter identical to
+`{TCLEAN_PARAMS}` except `imagename='{IMAGENAME}_sc1'`,
+`datacolumn='corrected'`, and `savemodel='none'`, `execute=False` -> run via
+`run-step.sh --wait 240` until `status=done` (`rc=0`). Then:
 
 ```python
-# First-pass (already have this result — no need to re-run if values are recorded)
-
-# Selfcal image
 ms_image_stats(
-    image_path = f"{WORKDIR}/{imagename}_sc1.image.pbcor",
-    psf_path   = f"{WORKDIR}/{imagename}_sc1.psf",
+    image_path = {SC1_PBCOR},
+    psf_path   = {SC1_PSF},
+    pb_level   = {PB_LEVEL},
+    png_path   = '{IMAGENAME}_sc1.png',
 )
 ```
 
-Report the comparison:
-
-| Metric | First-pass | After selfcal | Change |
-|---|---|---|---|
-| `rms_jy` | ... | ... | ... |
-| `dynamic_range` | ... | ... | ... |
-| `peak_jy` | ... | ... | ... |
-
-Interpret the improvement:
-
-| Dynamic range improvement | Assessment |
-|---|---|
-| < 10% | Negligible — selfcal did not help; no further selfcal recommended |
-| 10–50% | Moderate — single-pass selfcal was effective; recommend one more round to user |
-| > 50% | Significant — phase errors were dominant; strongly recommend full selfcal loop to user |
-| Dynamic range decreased | Selfcal diverged — applycal worsened the image; investigate `pcal1.g` solutions |
+If `S5` did not converge OR `S6` diverged / violated bowl or positivity gates,
+run the `S6` Rollback: move `{IMAGENAME}_sc1.*` to `{WORKDIR}/rejected/`,
+restore the pre-`S4` `applycal_*` flagbackup via `ms_casa_task(task='flagmanager',
+params={'vis': {VIS}, 'mode': 'list'|'restore', 'merge': 'replace'},
+workdir={WORKDIR}, execute=True)`, and restore `CORRECTED_DATA` by re-running
+`ms_applycal` (`flagbackup=False`) with `{BASE_GAINTABLE}` (covering
+`{TARGET_FIELD}` and any `{OTHER_APPLIED_TARGETS}`) -- or on `{IS_PRECAL_SPLIT}`,
+creating `{WORKDIR}/unity.g` via `ms_casa_task(task='gencal', params={'vis':
+{VIS}, 'caltable': '{WORKDIR}/unity.g', 'caltype': 'amp', 'parameter': [1.0]},
+workdir={WORKDIR}, execute=True)` and applying it (`parang=False`,
+`flagbackup=False`) via `run-step.sh`.
 
 ---
 
-## Step 5 — Report and recommendation
+## Next stage
 
-Summarise the selfcal assessment to the user:
+Stop here (one pass only). On `stokes=IQUV` orchestrated runs, Stage 6
+(`11-imaging.md`, IQUV continuum) runs next using `{IMAGENAME}_sc1_iquv` when
+selfcal improved DR (`dr_change_pct > 0` without rollback), or
+`{IMAGENAME}_iquv` when selfcal stopped cleanly at `S2`/`S3` or rolled back at
+`S5`/`S6`.
 
-1. First-pass image quality (DR, RMS, peak)
-2. Phase solution quality (`phase_rms_deg`, flagged fraction, plot observations)
-3. Post-selfcal image quality
-4. Whether improvement was significant
+---
 
-**If improvement ≥ 10%:** state clearly that additional selfcal rounds are
-likely to yield further improvement, and recommend running a full selfcal loop
-with convergence management (not implemented yet — flag as a manual next step).
+## Why (background, no rules)
 
-**If improvement < 10%:** state that the first-pass calibration quality is
-the limiting factor, not antenna-based phase errors. Identify the most likely
-alternative (remaining RFI, calibration transfer error, source structure).
-
-**Stop here.** Do not iterate automatically. In an interactive session the user
-decides whether to proceed; hands-off, record the recommendation in the report
-and end the run.
+- **Why phase-only (`calmode='p'`) with `solint='inf'`:** solving amplitude on
+  a first pass risks absorbing real unmodeled sky structure into antenna gains;
+  scan-averaged `solint='inf'` preserves SNR on faint or extended targets.
+- **Why the full prior `gaintable` stack is required in both `gaincal` and
+  `applycal`:** CASA applies `gaintable` on the fly to `DATA` (never
+  `CORRECTED_DATA`); omitting `delay.K`, `bandpass.B`, `{FINAL_GAIN_TABLE}`,
+  or `{POL_TABLES}` forces `pcal1.g` to absorb instrumental phases and wipes
+  the flux scale or polarization calibration on apply.
+- **Why `{SOLVE_TARGET_FIELD}` excludes zero-model mosaic pointings:** outer
+  mosaic pointings with no clean components have `MODEL_DATA == 0+0j`; solving
+  on them writes 100%-flagged scan rows into `pcal1.g`, which `applycal`
+  (`calflag`, `interp='nearest'`) would propagate onto the entire pointing.
+- **Why `gainfield=''` and `interp='nearest'` for `pcal1.g`:** with
+  `solint='inf'`, each target scan has its own solution; `'linear'` would
+  interpolate across different mosaic pointings.
+- **Why `{PARANG} = True` on calibrated MSs and `False` on pre-calibrated split
+  MSs:** when `{POL_TABLES}` are applied on the fly, `parang=True` is mandatory;
+  on a split MS whose `DATA` already came from `parang=True` `applycal`,
+  `parang=True` would double-rotate parallactic angle.
+- **Why rollback restores both `FLAG` and `CORRECTED_DATA`:** `S4`
+  `applymode='calflag'` mutates `FLAG` and overwrites `CORRECTED_DATA`; leaving
+  a diverged `pcal1.g` applied would corrupt Stage 6 `image_iquv`.
+- **Why `dynamic_range >= 30`, `negative_to_peak_ratio <= 0.05`, and
+  `model_neg_to_pos_flux_ratio < 0.25`:** below DR ~30 solutions fit noise
+  rather than antenna phase errors, and selfcal against a bowled or negative
+  model locks artefacts into the phases permanently.

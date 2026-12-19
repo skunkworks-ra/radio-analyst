@@ -143,7 +143,7 @@ Find them once from context; the stages do not search for them.
 | 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 | 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw or "">`, `force_rflag: true` |
 | 5 | selfcal (when section 4 says so) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`); with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, and polangle.X if solved, full paths>` |
-| 6 | image, IQUV continuum (`stokes=IQUV` only, last, after non-diverged selfcal -- or after Stage 4 if selfcal was skipped) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the accepted Stokes I target image>_iquv` (`<prefix>_sc1_iquv` whenever Stage 5 ran without diverging, else `<Stage 4 delivered prefix>_iquv`), `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
+| 6 | image, IQUV continuum (`stokes=IQUV` only, last, after Stage 5 selfcal -- or after Stage 4 if selfcal was skipped) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the accepted Stokes I target image>_iquv` (`<prefix>_sc1_iquv` when Stage 5 improved DR without rollback, else `<Stage 4 delivered prefix>_iquv` after skip, clean stop, or verified rollback), `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 
 **User constraint & `surviving_spws` forwarding (mandatory):** Whenever the user
 prompt states explicit constraints (`field`, `spw`, `cell`, `imsize`,
@@ -394,16 +394,36 @@ B or C finds outliers) -> Steps 1--3 (Cleaning/PNG/Selfcal) in strict order
 | Flagged fraction before and after, per target field & SPW (`T.flag_warn`) | the stage's `ms_flag_summary` numbers, from the handoff | report it (note any `T.flag_warn` alert) | none |
 | Surviving continuum SPWs clean after rflag (`T.spectrum`) | `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws>, workdir=workdir)` (skip if stopped with `surviving_spws == "none"`) | `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`spw_noise_density_ratio` / `spw_rms_ratio` secondary smoothness diagnostic only) | if `< 2` cumulative `rflag` rounds ran so far, retry once (`timedevscale=4.0, freqdevscale=4.0, max_rounds: 1, force_rflag: true`) on continuum SPWs and re-triage `surviving_spws` from `per_spw`; otherwise stop and ask (never destructively flag whole SPWs and never auto-drop spectral-line / maser SPWs) |
 
-### 5. selfcal (12-selfcal.md:193-246)
+### 5. selfcal (`12-selfcal.md` Selfcal algorithm & Thresholds)
+
+If `selfcal-stage` reports a clean stop (`S2` `T.warrant` or `S3` `T.pcal`
+near-zero phase / excessive flagging / zero solutions) OR a `S5`/`S6` rollback,
+**verify it directly** via `Read({workdir}/stage_log.jsonl)` and
+`ms_workflow_status({ms}, workdir, stokes=...)` (do not take the handoff on
+trust):
+- **Clean stop verified** iff no unrolled-back `pcal1.g` `applycal` ran on `{ms}`
+  and (for calibrated MSs, i.e. not a `DATA`-only split MS) `ms_workflow_status`
+  reports `corrected_populated_target == true` (plus `pol_applied_target == true`
+  when `stokes=IQUV`).
+- **Rollback verified** iff `stage_log.jsonl` records `ms_casa_task:flagmanager`
+  (`mode='restore'`) followed by a completed post-restore non-`pcal1.g`
+  `applycal`, `ms_workflow_status` reports `corrected_populated_target == true`
+  (and `pol_applied_target == true` when `stokes=IQUV`), and `Read` confirms
+  `<prefix>_sc1.image/table.info` (or `.image.tt0/table.info`) and
+  `<prefix>_sc1.png` are absent outside `{workdir}/rejected/`.
+
+When verified, do **not** retry; keep Stage 4's accepted prefix and proceed to
+Stage 6 (`<Stage 4 delivered prefix>_iquv`) when `stokes=IQUV`, else end and
+pass Stage 4's accepted `.image.pbcor` to `ms_report`.
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| Selfcal image measures | `ms_image_stats(<prefix>_sc1.image.pbcor, psf_path, pb_level)` | status ok | retry |
-| `dynamic_range` change vs the image before (12:217-224) | `ms_image_stats`, both images | report it | `< 10%` (and `>= 0%`): did not help, proceed to Stage 6 when `stokes=IQUV`, else end; `>= 10%`: recommend more rounds to the user (12:235-246, one pass only), proceed to Stage 6 when `stokes=IQUV`, else end; decreased (`< 0%`): diverged -- emit `decision="stop_ask_user"` pointing at `pcal1.g` when `stokes=IQUV` (do NOT run Stage 6 on diverged `pcal1.g`-overwritten `CORRECTED_DATA`), or end passing Stage 4's accepted `.image.pbcor` to `ms_report` when `stokes=I` |
+| Selfcal image measures (`T.converge` / `T.done`) | `ms_image_stats(<prefix>_sc1.image.pbcor` or `.image.tt0.pbcor` / `.image.pbcor.tt0` + `.psf.tt0` for `mtmfs`, `pb_level)` (skip when clean stop or verified rollback) | status ok (`converged == True`) | crash / incomplete execution -> retry; verified rollback -> accept rollback (no retry) |
+| `dynamic_range` change vs first-pass (`T.improve`) | `ms_image_stats`, both images (skip when clean stop or verified rollback) | report `dr_change_pct`, `residual_dynamic_range`, `negative_to_peak_ratio`, `model_neg_to_pos_flux_ratio` | `0..10%`: negligible, proceed to Stage 6 (`<prefix>_sc1_iquv`) when `stokes=IQUV`, else end; `>= 10%`: recommend more rounds to user (`12-selfcal.md` `T.improve`, one pass only), proceed to Stage 6 (`<prefix>_sc1_iquv`) when `stokes=IQUV`, else end; `<= 0%` or bowl/positivity violated without verified rollback: emit `decision="stop_ask_user"` pointing at `pcal1.g` (never run Stage 6 on unrolled-back diverged `CORRECTED_DATA`) |
 
 With `stokes=IQUV`, also apply Stage 5's `pol_tables` check in `{orch}/checks-polcal-iquv.md`.
 
-Read `<prefix>_sc1.png` and record `png_reviewed` as in section 4.
+When `<prefix>_sc1` was accepted (not clean stop or rollback), Read `<prefix>_sc1.png` and record `png_reviewed` as in section 4.
 
 ### 6. image, IQUV continuum (`stokes=IQUV` only)
 

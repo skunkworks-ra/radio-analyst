@@ -22,6 +22,7 @@ tools:
   ms-inspect_ms_plot_caltable_library: true
   ms-modify_ms_applycal: true
   ms-modify_ms_tclean: true
+  ms-modify_ms_casa_task: true
   ms-inspect_ms_image_stats: true
 permission:
   edit: deny
@@ -42,6 +43,7 @@ permission:
   ms-inspect_ms_plot_caltable_library: allow
   ms-modify_ms_applycal: allow
   ms-modify_ms_tclean: allow
+  ms-modify_ms_casa_task: allow
   ms-inspect_ms_image_stats: allow
 ---
 

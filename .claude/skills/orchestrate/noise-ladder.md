@@ -88,7 +88,7 @@ With A to C (and D, if triggered) clear, the calibrator's solutions and target
 RFI are ruled out; remaining excess noise or residual structure is either
 gain/phase transfer to the target or deconvolution limits. Run Steps 1--3 in
 order; if target noise is still `> 2x thermal_rms_jy` and Step 3 (`Selfcal`)
-cannot run (bowled PNG, `dynamic_range < 30`, or no Phase C `MODEL_DATA`), stop
+cannot run (bowled PNG, `dynamic_range < 30`, or no A12 `MODEL_DATA`), stop
 and ask, naming gain transfer (interpolation between phase-calibrator scans,
 calibrator-target separation) as a candidate cause in `reason`:
 
@@ -99,20 +99,24 @@ calibrator-target separation) as a candidate cause in `reason`:
    `ms_record_stage_decision(..., png_reviewed=...)`: is the source structure
    clean, or are there stripes, rings or negative bowls around it? Never run
    selfcal against a bowled model.
-3. **Selfcal, if the model is good.** Apply 12 Step 0 (12:36-62): `dynamic_range`
-   from `ms_image_stats` (< 30: selfcal unlikely to help, stop and ask; 30 and
-   up: proceed), and `ms_residual_stats` on each target pointing (check only
-   `per_spw[]` entries whose `spw_id` is in `<surviving_spws or continuum_spws
-   or user spw>`, never unflagged dropped/line SPWs; any in-scope SpW with
-   `p95_amp / median_amp` > 10: RFI-dominated, stop and ask). If the PNG shows a
-   clean, bowl-free model and both pass, confirm first that the **delivered**
+3. **Selfcal, if the model is good.** Apply `12-selfcal.md` `T.warrant`:
+   `dynamic_range` from `ms_image_stats` (`< 30`: selfcal unlikely to help,
+   stop and ask; `>= 30`: proceed), `negative_to_peak_ratio <= 0.05`,
+   `model_neg_to_pos_flux_ratio < 0.25`, and (when `CORRECTED_DATA` exists)
+   `ms_residual_stats` on each target pointing (check only `per_spw[]` entries
+   whose `spw_id` is in `<surviving_spws or continuum_spws or user spw>` with
+   `median_amp > 0`, never unflagged dropped/line SPWs; any in-scope SpW with
+   `p95_amp / median_amp > 10`: RFI-dominated, stop and ask). If the PNG shows
+   a clean, bowl-free model and these pass, confirm first that the **delivered**
    target prefix is itself the A12 pass (`<name>_<deconvolver>`, NOT a Phase B
    `_rN` pass kept after a rejected Phase C pass left stale `MODEL_DATA`; stop
    and ask if Phase B was delivered), then call `ms_verify_model({ms},
    field=<target field names>)`. The image stage writes `MODEL_DATA` on the
    Stokes I A12 pass with `savemodel='modelcolumn'` (`11-imaging.md` A12 &
-   Step 8). Stop and ask if `per_field` misses a target field, any target field
-   is `UNAVAILABLE`, or a `note` says `pinned at MODEL=1 Jy default` (`outside
-   plausible band` alone is expected for a faint target). Otherwise run stage 5
-   (selfcal) with `imagename=` the delivered A12 target prefix (never the
-   calibrator noise image or a quarantined prefix).
+   Step 8). Stop and ask per `12-selfcal.md` `T.prereq` if `per_field` misses a
+   target field, a `note` says `pinned at MODEL=1 Jy default` (`outside
+   plausible band` alone is expected for a faint target), or `status ==
+   'UNAVAILABLE'` on a single pointing (or on EVERY pointing of a
+   multi-pointing mosaic). Otherwise run stage 5 (selfcal) with `imagename=`
+   the delivered A12 target prefix (never the calibrator noise image or a
+   quarantined prefix).

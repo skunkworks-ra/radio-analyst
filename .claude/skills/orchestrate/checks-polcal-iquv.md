@@ -24,23 +24,27 @@ Stage 3b `polcal`, Stage 5 `pol_tables`, and Stage 6 `image, IQUV continuum`).
 Note as `not_checked` for `caveats`, with the reason that no tool measures them:
 the sky EVPA residual after `Xf` and the `Df+QU` recovered Q/U (`09-polcal-execution.md` `## Why`).
 
-## Stage 5 (`selfcal`): Pol tables in selfcal apply (`12-selfcal.md` Step 2)
+## Stage 5 (`selfcal`): Pol tables in selfcal apply (`12-selfcal.md` Step 4 / `T.apply`)
 
-With `stokes=IQUV`, selfcal's applycal rebuilds CORRECTED on the target, so it
-must carry the polarisation tables again.
+With `stokes=IQUV`, selfcal's `applycal` (and any `S6` rollback re-apply)
+rebuilds `CORRECTED_DATA` on the target, so it must carry the polarisation
+tables again. On an `S2`/`S3` clean stop (no selfcal `applycal` executed), the
+last `applycal` line on `{ms}` remains Stage 3b's `applycal` (pass; do not
+retry).
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| Pol tables in selfcal's apply (12 Step 2) | the last `applycal` line for `{ms}` in `{workdir}/stage_log.jsonl` (Read it), `measurement.pol_types` vs `ms_workflow_status` `polcal_solves_completed` | holds `Kcross` and `Df`, plus `Xf` whenever `'Xf'` is in `polcal_solves_completed` | retry, with the `pol_tables:` line |
+| Pol tables in target's latest apply (`12-selfcal.md` `S4` / `T.apply`) | the last `applycal` line for `{ms}` in `{workdir}/stage_log.jsonl` (Read it), `measurement.pol_types` vs `ms_workflow_status` `polcal_solves_completed` | holds `Kcross` and `Df`, plus `Xf` whenever `'Xf'` is in `polcal_solves_completed` | retry, with the `pol_tables:` line |
 
 ## Stage 6: `image, IQUV continuum` (`11-imaging.md` Imaging algorithm)
 
-`stokes=IQUV` only, after non-diverged selfcal (or after Stage 4 if selfcal was
-skipped; `imagename` is `<prefix>_sc1_iquv` whenever Stage 5 ran without
-diverging, else `<Stage 4 delivered prefix>_iquv`). The image stage runs the
-same continuum algorithm with `stokes='IQUV'`: `hogbom` seed, `multiscale`
-masked passes, mask from Stokes I. Section 4 steps 1--3 and 5 apply to the
-delivered image `<delivered>` (the two Stokes-I-only `T.gates` rows
+`stokes=IQUV` only, after Stage 5 selfcal (or after Stage 4 if selfcal was
+skipped; `imagename` is `<prefix>_sc1_iquv` when Stage 5 improved DR without
+rollback, else `<Stage 4 delivered prefix>_iquv` after skip, `S2`/`S3` clean
+stop, or verified `S5`/`S6` rollback). The image stage runs the same continuum
+algorithm with `stokes='IQUV'`: `hogbom` seed, `multiscale` masked passes, mask
+from Stokes I. Section 4 steps 1--3 and 5 apply to the delivered image
+`<delivered>` (the two Stokes-I-only `T.gates` rows
 `model_neg_to_pos_flux_ratio` and `negative_to_peak_ratio` return `UNAVAILABLE`
 on `IQUV` and do not apply; if a remaining non-input `T.gates` row fails on
 Stage 6 after Stage 4/5 already ran, emit `decision="stop_ask_user"` instead of
