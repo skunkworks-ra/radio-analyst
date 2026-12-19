@@ -59,8 +59,8 @@ Symptom: `n_observation_rows == 0`
 Cause: Extremely rare but possible with partially-written or mock MSs.
 Action: Cannot proceed. The MS may be from a simulator or corrupted write.
 
-### `ms_field_list` — all fields at (0°, 0°)
-Symptom: All `ra_j2000_deg.flag == "SUSPECT"`
+### `ms_field_list` -- all fields at (0 deg, 0 deg)
+Symptom: Every field has `ra_j2000_deg ~ 0` and `dec_j2000_deg ~ 0`, with `ra_j2000_deg` / `dec_j2000_deg` flagged `"SUSPECT"` in `field_flags` (under `fields[*].ra_j2000_deg` when grouped, or `fields[i].ra_j2000_deg` per field).
 Cause: UVFITS export with missing direction metadata, or a simulator
 that set all directions to the reference position.
 Action: Cannot compute elevation or PA for any field. Phase 1 can still
@@ -121,11 +121,11 @@ flags.
 dict, because `action='calculate'` emits a report only when the run includes a
 summary agent. The tool used to read that empty dict as zero shadowing.
 
-| `method.flag` | Meaning |
+| `field_flags['method']['flag']` | Meaning |
 |---|---|
-| `COMPLETE` | A real measurement. `shadowing_detected: false` here is a genuine finding of no shadowing, which is the normal result away from low elevation in compact configurations. |
+| *(omitted / `COMPLETE`)* | A real measurement (`COMPLETE` entries are omitted from `field_flags`). `shadowing_detected: false` here is a genuine finding of no shadowing, which is the normal result away from low elevation in compact configurations. |
 | `UNAVAILABLE` | The run returned no usable summary pair. `shadowing_detected` and `shadow_flag_fraction` are `None`: nobody looked. |
-| `INFERRED` | `casatasks` not importable, or the call raised — exception text in `warnings`. |
+| `INFERRED` | `casatasks` not importable, or the call raised -- exception text in `warnings`. |
 
 Action in every non-`COMPLETE` case: treat shadowing as **unmeasured**, not as
 absent. `shadowing_detected: null` means nobody looked. If the array is in a
