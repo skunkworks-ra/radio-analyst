@@ -423,10 +423,14 @@ def run(
 
         flagdata = debug_mode.wrap("flagdata", flagdata, _debug)
         if do_split:
-            from casatasks import mstransform, split  # type: ignore[import]
+            if spw:
+                from casatasks import mstransform  # type: ignore[import]
 
-            split = debug_mode.wrap("split", split, _debug)
-            mstransform = debug_mode.wrap("mstransform", mstransform, _debug)
+                mstransform = debug_mode.wrap("mstransform", mstransform, _debug)
+            else:
+                from casatasks import split  # type: ignore[import]
+
+                split = debug_mode.wrap("split", split, _debug)
     except ImportError:
         from ms_inspect.exceptions import CASANotAvailableError
 

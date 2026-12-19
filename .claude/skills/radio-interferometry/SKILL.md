@@ -74,7 +74,7 @@ from calibration straight to `ms_tclean`:**
 | 2. Precal | `10-precal-workflow.md` | `ms_workflow_status.missing_precal_steps == []` (`next_recommended_step == 'delay_bandpass_gain'`) |
 | 3. Calibrate (+ Polcal if IQUV) | `07-calibration-execution.md` (+ `09-polcal-execution.md`) | `ms_workflow_status.corrected_populated_target == True` (and `pol_applied_target == True` for IQUV) |
 | 4. Postcal target spectrum gate | `13-postcal-rfi-flagging.md` (and `11-imaging.md` Step 0.5) | **NEVER SKIP:** run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, spw=<continuum_spws or ''>, workdir=workdir)`. If `T.spectrum` fails (`chan_diff_std_over_mad >= 1.5`, `max_spw_chan_diff_std_over_mad >= 1.8`, or `chan_diff_gt10sigma_frac >= 0.001`; `spw_noise_density_ratio` / `spw_rms_ratio` are secondary smoothness diagnostics), follow `13-postcal-rfi-flagging.md` (`R1`--`R6`: bounded `<= 2` `ms_apply_rflag` rounds on continuum SPWs, NEVER clip targets, NEVER destructively flag whole SPWs, select clean `{SURVIVING_SPWS}`). `next_recommended_step == 'first_image'` only says a check or rflag ran on every target field after the last applycal; it does not say the spectrum is clean. |
-| 5. Image (noise-limited) | `11-imaging.md` | **Read `11-imaging.md` BEFORE calling `ms_tclean`.** Derive `cell`/`imsize`/`pblimit`/`deconvolver`, run masked deep clean whenever `residual_in_model_rms_ratio > 1.5` or `residual_rms_jy > 1.3 * thermal_rms_jy`, remove/quarantine any rejected non-converged image, and deliver ONLY a converged (`stopcode in (2, 8)`) science image. |
+| 5. Image (noise-limited) | `11-imaging.md` | **Read `11-imaging.md` BEFORE calling `ms_tclean`.** Derive `cell`/`imsize`/`pblimit`/`deconvolver`, never deliver the Phase A seed, run masked Phase B passes (`A8`--`A11`) and Phase C / Stokes I `MODEL_DATA` pass (`A12`), remove/quarantine any rejected non-converged image, and deliver ONLY a converged (`stopcode in (2, 8)`) masked science image. |
 
 ## Locating the supporting files
 
@@ -146,6 +146,7 @@ Read these three now, before anything else:
 
 Read each file with the Read tool only when you reach that stage:
 
+- `00b-import.md` (when starting from a raw ASDM/SDM directory)
 - `02-orientation.md`
 - `03-instrument-sanity.md`
 - `04-diagnostic-reasoning.md`

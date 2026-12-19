@@ -115,7 +115,7 @@ directly in bash (not even for read-only inspection, diagnostics, or scratch-MS 
 |---|---|---|
 | `{VIS}` | provided | calibrated MS path (full MS after `applycal`, or a pre-calibrated split target MS; never `calibrators.ms`) |
 | `{DATACOLUMN}` | Step 0 | `'corrected'` (default) on full MSs after `applycal`; `'data'` on pre-calibrated/split MSs whose calibrated visibilities live in `DATA` (never run `applycal` with empty `gaintable=[]` to materialize `CORRECTED_DATA`) |
-| `{TARGET_FIELD}` | Step 0 | field **names**, comma-separated, e.g. `'SRC_C1,SRC_C2'` (never numeric IDs; 07 "Field selection") |
+| `{TARGET_FIELD}` | Step 0 | field **names**, comma-separated, e.g. `'SRC_C1,SRC_C2'` (never numeric IDs; `07-calibration-execution.md` side rule) |
 | `{IS_MOSAIC}` | Step 0 | True if imaging multiple pointings together |
 | `{STOKES}` | Step 0 | `'IQUV'` if requested or polcal ran, else `'I'` |
 | `{POINTING_CENTERS}` | `ms_field_list` | RA/Dec of each target pointing and `mosaic_groups[]` (`extent_ra_arcmin`, `extent_dec_arcmin`, `max_extent_arcmin`) |

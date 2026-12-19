@@ -320,8 +320,10 @@ Side rules:
 
 ## Step 1 -- Online flags (P2)
 
-Never edit `.flagonline.txt`. Pass `online_flag_file` straight to
-`ms_apply_preflag` (or `""` when `online_flags=none`).
+Raw ASDM/SDM ingestion is handled upstream in `00b-import.md`. Never edit
+`.flagonline.txt`. Pass `online_flag_file` straight to `ms_apply_preflag` (or
+`""` only when the user explicitly states `online_flags=none`; a missing flag
+file without that statement is a hard stop in `P2`).
 
 ---
 
@@ -391,7 +393,7 @@ Never pass `standard` (resolved per field from observing frequency). When
 ms_setjy_polcal(ms_path={CAL_MS}, field={ANGLE_CAL}, workdir={WORKDIR}, spw={USER_SPW}, execute=False)  # -> run
 ms_verify_model(ms_path={CAL_MS}, field={CAL_FIELDS}, polcal_fields={ANGLE_CAL})
 ```
-Skill 09 Step 1 is then done; do not re-run it. Zero-pol leakage calibrators
+`09-polcal-execution.md` `L3` is then done; do not re-run `ms_setjy_polcal`. Zero-pol leakage calibrators
 (3C84, 3C147 at low frequency) need no model of their own.
 
 ---

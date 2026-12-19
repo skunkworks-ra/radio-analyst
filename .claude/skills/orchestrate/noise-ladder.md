@@ -34,7 +34,7 @@ stands in for an earlier one:
 
 A. **Noise on the calibrator.** A point-source calibrator images to the noise
    when its own calibration is good. It is calibrated with its own gains
-   (`gainfield=<self>`, 07 Step 7a/7b), so this tests the solutions on the
+   (`gainfield=<self>`, `07-calibration-execution.md` `C12` / Step 7), so this tests the solutions on the
    calibrator, not their transfer to the target (time interpolation between
    scans, angular separation, ionosphere). Use `<cal>` = the phase calibrator
    (or the primary flux calibrator on a single-calibrator MS with no separate
@@ -42,25 +42,25 @@ A. **Noise on the calibrator.** A point-source calibrator images to the noise
    the `radio-analyst:image-stage` subagent via the Agent/task tool (never call
    `ms_tclean` yourself -- the orchestrator does not execute scripts) with
    arguments `<ms_path> workdir=<workdir>`, `field: <cal>`, `stokes: I`,
-   `spw: <surviving_spws or continuum_spws or user spw or "">`,
+   `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`,
    `passes: 1`, `imagename: <cal>_noise` (its own name, so the target
    images are not overwritten), plus its `SKILL EXCERPT FILE:` line
    (`{ri}/bundles/image.md`). Compare its `residual_rms_jy` (Phase A `passes: 1`
    is unmasked, so `residual_rms_jy` is the science-beam RMS per `11-imaging.md`
    `T.gates`) against `ms_radiometer_estimate({ms}, field=<cal>,
-   spw=<surviving_spws or continuum_spws or user spw or ''>, stokes='I',
+   spw=<surviving_spws or continuum_spws or user spw (if not split in Stage 0) or ''>, stokes='I',
    weighting='briggs', robust=0.5)` `thermal_rms_jy` (11 Step 9): within 2x
    rules out errors in the calibrator's own solutions. Over 2x: the calibration
    is suspect; stop and ask.
 B. **Target amplitude against frequency.** `ms_spw_amp_severity({ms},
    datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws or
-   continuum_spws or user spw or ''>, workdir=workdir)`. Evaluate
+   continuum_spws or user spw (if not split in Stage 0) or ''>, workdir=workdir)`. Evaluate
    `13-postcal-rfi-flagging.md` `T.spectrum` (`chan_diff_std_over_mad`,
    `max_spw_chan_diff_std_over_mad`, `chan_diff_gt10sigma_frac`) and `per_spw[]`
    (plus `spw_noise_density_ratio` / `spw_rms_ratio` as secondary smoothness
    diagnostics). Note any residual RFI on that reading, then run C.
 C. **Target amplitude against time.** `ms_vis_amp_time_stats({ms},
-   field=<targets>, spw=<surviving_spws or continuum_spws or user spw or ''>,
+   field=<targets>, spw=<surviving_spws or continuum_spws or user spw (if not split in Stage 0) or ''>,
    datacolumn='CORRECTED_DATA', top_k=5)`. Read `median_amp`, `median_npts`,
    and the `top_outliers` entries (`utc`, `amp_mean`, `ratio_to_median`, and
    `npts` against `median_npts` -- a mostly flagged integration's mean rests on
@@ -74,7 +74,7 @@ D. **Flag, then check again.** Postcal occupies at most one slot per reduction
    when `< 2` rounds ran; `.rc != 0` retries count against the stage cap of 5).
    If Stage 3c already ran, stop and ask. Otherwise run stage 4b
    (`postcal-stage`, `field: <target fields>`, `spw: <continuum_spws or user
-   spw or "">`, `force_rflag: true`) and verify Section 4b (including its
+   spw (if not split in Stage 0) or "">`, `force_rflag: true`) and verify Section 4b (including its
    1-round retry if `< 2` rounds ran and `T.spectrum` still fails; if
    `status: stopped` or `surviving_spws: none`, stop and ask). Re-run B and C
    on `spw=<surviving_spws>`: if either still finds outliers, stop and ask (do
@@ -104,7 +104,7 @@ calibrator-target separation) as a candidate cause in `reason`:
    stop and ask; `>= 30`: proceed), `negative_to_peak_ratio <= 0.05`,
    `model_neg_to_pos_flux_ratio < 0.25`, and (when `CORRECTED_DATA` exists)
    `ms_residual_stats` on each target pointing (check only `per_spw[]` entries
-   whose `spw_id` is in `<surviving_spws or continuum_spws or user spw>` with
+   whose `spw_id` is in `<surviving_spws or continuum_spws or user spw (if not split in Stage 0)>` with
    `median_amp > 0`, never unflagged dropped/line SPWs; any in-scope SpW with
    `p95_amp / median_amp > 10`: RFI-dominated, stop and ask). If the PNG shows
    a clean, bowl-free model and these pass, confirm first that the **delivered**
@@ -112,8 +112,8 @@ calibrator-target separation) as a candidate cause in `reason`:
    `_rN` pass kept after a rejected Phase C pass left stale `MODEL_DATA`; stop
    and ask if Phase B was delivered), then call `ms_verify_model({ms},
    field=<target field names>)`. The image stage writes `MODEL_DATA` on the
-   Stokes I A12 pass with `savemodel='modelcolumn'` (`11-imaging.md` A12 &
-   Step 8). Stop and ask per `12-selfcal.md` `T.prereq` if `per_field` misses a
+   Stokes I A12 pass with `savemodel='modelcolumn'` (`11-imaging.md` A12).
+   Stop and ask per `12-selfcal.md` `T.prereq` if `per_field` misses a
    target field, a `note` says `pinned at MODEL=1 Jy default` (`outside
    plausible band` alone is expected for a faint target), or `status ==
    'UNAVAILABLE'` on a single pointing (or on EVERY pointing of a

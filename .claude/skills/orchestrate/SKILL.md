@@ -109,7 +109,7 @@ ms_record_stage_decision(
     try=1,
     workdir="<workdir>",
     decision="next",
-    deciding_metric="ms_workflow_status.next_recommended_step = delay_bandpass_gain (commands/calibrate.md step 1)",
+    deciding_metric="ms_workflow_status.next_recommended_step = delay_bandpass_gain (10-precal-workflow.md T.done)",
     reason="Priorcals, BP0.b, and bandpass model verified.",
     debug_directive=None,
     png_reviewed=None,
@@ -136,20 +136,23 @@ Find them once from context; the stages do not search for them.
 |---|---|---|---|
 | 0 | import (when starting from `sdm_path`) | `radio-analyst:import-stage` | `sdm_path=<asdm_dir> workdir=<workdir>` (plus `ms_name:`, `spw:`, or `spw_mode: continuum\|all` if requested) |
 | 1 | inspect | `radio-analyst:inspect-stage` | `<ms_path>` |
-| 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` when `stokes=I` (omit when `stokes=IQUV` so precal decides), plus explicit user `spw:` if requested (orchestrated runs always split `calibrators.ms`) |
-| 3 | calibrate | `radio-analyst:calibrate-stage` | `<ms_path> workdir=<workdir>` (plus explicit user `spw:` if requested) |
-| 3b | polcal (`stokes=IQUV` only) | `radio-analyst:polcal-stage` | `<ms_path> workdir=<workdir>`, `angle_cal: <the precal handoff's angle_cal>` (plus any user `spw:` / `constraints:`) |
-| 3c | postcal (pre-imaging, when section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw or "">`, `force_rflag: true` |
-| 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
-| 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw or "">`, `force_rflag: true` |
-| 5 | selfcal (when section 4 says so) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`); with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, and polangle.X if solved, full paths>` |
-| 6 | image, IQUV continuum (`stokes=IQUV` only, last, after Stage 5 selfcal -- or after Stage 4 if selfcal was skipped) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the accepted Stokes I target image>_iquv` (`<prefix>_sc1_iquv` when Stage 5 improved DR without rollback, else `<Stage 4 delivered prefix>_iquv` after skip, clean stop, or verified rollback), `spw: <surviving_spws>` (from `postcal` handoff / user `spw:`), plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
+| 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` when `stokes=I` (omit when `stokes=IQUV` so precal decides), plus explicit user `spw:` if requested and NOT already split by Stage 0 `import-stage` (orchestrated runs always split `calibrators.ms`) |
+| 3 | calibrate | `radio-analyst:calibrate-stage` | `<ms_path> workdir=<workdir>` (plus explicit user `spw:` if requested and NOT already split by Stage 0) |
+| 3b | polcal (`stokes=IQUV` only) | `radio-analyst:polcal-stage` | `<ms_path> workdir=<workdir>`, `angle_cal: <the precal handoff's angle_cal>` (plus any user `spw:` if not already split by Stage 0 / `constraints:`) |
+| 3c | postcal (pre-imaging, when section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw (if not split in Stage 0) or "">`, `force_rflag: true` |
+| 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`, plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
+| 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw (if not split in Stage 0) or "">`, `force_rflag: true` |
+| 5 | selfcal (when section 4 says so) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`; with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, and polangle.X if solved, full paths>` |
+| 6 | image, IQUV continuum (`stokes=IQUV` only, last, after Stage 5 selfcal -- or after Stage 4 if selfcal was skipped) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <prefix of the accepted Stokes I target image>_iquv` (`<prefix>_sc1_iquv` when Stage 5 improved DR without rollback, else `<Stage 4 delivered prefix>_iquv` after skip, clean stop, or verified rollback), `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`, plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 
 **User constraint & `surviving_spws` forwarding (mandatory):** Whenever the user
 prompt states explicit constraints (`field`, `spw`, `cell`, `imsize`,
 `deconvolver`, `pblimit`, `pbmask`, `nsigma`, `cube_width`, or continuum-SPW
 selection), pass each constraint verbatim as a `name: value` line (and any
-free-form requirements as `constraints: <text>`) to the relevant stage agent.
+free-form requirements as `constraints: <text>`) to the relevant stage agent
+(exception: if Stage 0 `import-stage` already split `spw:` into `continuum.ms`,
+do **not** re-forward the pre-split `spw:` to Stages 2--6 because `continuum.ms`
+SPWs are renumbered from `0`; use `continuum_spws` from Stage 0's handoff instead).
 Never silently drop or override user parameters across stage handoffs. Whenever `postcal-stage` reports `surviving_spws:` in `STAGE HANDOFF: postcal`
 (whole-SPW ID/range CASA syntax such as `2,3,4,5` or `0~15`, no `:` or `*`; `""`
 ONLY when input `spw:` was `""` and every SPW survived; `"none"` ONLY on a
@@ -183,7 +186,7 @@ takes none):
 
 Note: `07b-gaincal-recovery.md` is deferred by design -- `bundles/calibrate.md`
 instructs `calibrate-stage` to `Read` `{ri}/07b-gaincal-recovery.md` only when a
-Step 4b post-flight check fails.
+`C8a` or `C13r` check fails.
 
 Put one line at the end of the stage prompt, after the arguments and values:
 
@@ -201,7 +204,9 @@ Where the skill says "Hard stop" or "stop", the row stops and asks the user.
 ### 0. import (only when starting from `sdm_path=<asdm_dir>`)
 
 Only when `sdm_path=` is given: `Read({orch}/checks-import.md)` before checking
-Stage 0, then use its handoff `ms_path` as `{ms}` and `online_flags` downstream.
+Stage 0, then use its handoff `ms_path` as `{ms}`, `online_flags` as
+`online_flags`, and `continuum_spws` (in `{ms}`'s SPW numbering; never re-forward
+pre-split user `spw:` once Stage 0 split `continuum.ms`) downstream.
 
 ### 1. inspect (commands/inspect.md, handoff block)
 
@@ -282,9 +287,9 @@ Stage 3b `polcal` passes (for `stokes=IQUV`), **before** launching Stage 4
 causes `stopcode=6` divergence, and inflates residual RMS even when calibration
 is spotless; on clean data this check is a fast read-only no-op.
 
-Run both read-only tools on the target fields (continuum SPWs):
-1. `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<continuum_spws or user spw or ''>, workdir=workdir)`
-2. `ms_vis_amp_time_stats({ms}, field=<targets>, spw=<continuum_spws or user spw or ''>, datacolumn='CORRECTED_DATA', top_k=5)`
+Run both read-only tools on the target fields (continuum SPWs; omit pre-split `user spw` whenever Stage 0 `import-stage` already split `continuum.ms`):
+1. `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<continuum_spws or user spw (if not split in Stage 0) or ''>, workdir=workdir)`
+2. `ms_vis_amp_time_stats({ms}, field=<targets>, spw=<continuum_spws or user spw (if not split in Stage 0) or ''>, datacolumn='CORRECTED_DATA', top_k=5)`
 
 Trigger `radio-analyst:postcal-stage` (passing `spw: <continuum_spws>` whenever
 spectral-line SPWs are present; bounded `<= 2` `rflag` rounds on continuum SPWs
@@ -306,7 +311,7 @@ sky-temperature gradient), not a hard trigger gate.
 If NONE of these hold (clean continuum target spectrum, e.g.
 `chan_diff_std_over_mad ~ 1.0`), skip `postcal-stage` and proceed directly to
 Stage 4 `image`. If `postcal-stage` runs here (`13-postcal-rfi-flagging.md`
-`R1`--`R6`, passing `spw: <continuum_spws or user spw or "">` and
+`R1`--`R6`, passing `spw: <continuum_spws or user spw (if not split in Stage 0) or "">` and
 `force_rflag: true`):
 - Read `surviving_spws:` from `STAGE HANDOFF: postcal` (whole-SPW ID/range CASA
   syntax, e.g. `2,3,4,5` or `0~15`, `""` ONLY when input `spw:` was `""` and
@@ -336,7 +341,7 @@ Stage 4 `image`. If `postcal-stage` runs here (`13-postcal-rfi-flagging.md`
 The image stage runs the 11-imaging.md Imaging algorithm and delivers its last
 kept masked pass with every failing `T.gates` row listed (A14). The Phase A seed
 is never delivered. Compute the radiometer prediction with
-`ms_radiometer_estimate({ms}, field=<targets>, spw=<surviving_spws or continuum_spws or user spw or ''>, stokes='I', weighting='briggs', robust=0.5)`
+`ms_radiometer_estimate({ms}, field=<targets>, spw=<surviving_spws or continuum_spws or user spw (if not split in Stage 0) or ''>, stokes='I', weighting='briggs', robust=0.5)`
 (`thermal_rms_jy`, `fractional_span`, `min_freq_hz`, `max_freq_hz`). Orchestrator
 input-fix retry cap for `image` is `<= 3` (separate from noise-ladder Check A
 calibrator diagnostic and Check D `_rflag` re-image, all sharing the hard

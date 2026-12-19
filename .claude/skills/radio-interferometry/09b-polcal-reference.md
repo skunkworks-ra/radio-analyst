@@ -1,6 +1,6 @@
 # Polcal reference — setjy model conventions
 
-Reference material for `09-polcal-execution.md` Step 1. Read this when setting or
+Reference material for `09-polcal-execution.md` `L3` / Step 1. Read this when setting or
 debugging a polarisation calibrator model with `setjy(standard='manual')`.
 
 ## The three model terms follow DIFFERENT polynomial forms — do not conflate them

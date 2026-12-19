@@ -2,7 +2,7 @@
 util/stage_bundles.py -- Build-time stage skill bundle generator.
 
 Generates static, single-file stage excerpts under
-`.claude/skills/radio-interferometry/bundles/{precal,calibrate,polcal,image,image_iquv,postcal,selfcal}.md`
+`.claude/skills/radio-interferometry/bundles/{import,precal,calibrate,polcal,image,image_iquv,postcal,selfcal}.md`
 so neither the orchestrator nor standalone stage commands slice skill markdown
 at runtime with `awk` or load ungranted tool cues into stage prompts.
 
@@ -48,6 +48,18 @@ _COMMON_SKILL_HEADINGS: tuple[str, ...] = (
 )
 
 _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "import": (
+        "00b-import.md",
+        (
+            "## Import algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
+            "## Step 1 ",
+            "## Step 2 ",
+            "## Step 3 ",
+            "## Step 4 ",
+        ),
+    ),
     "precal": (
         "10-precal-workflow.md",
         (
@@ -151,30 +163,6 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
 }
 
-_IMPORT_BODY = """\
-## Stage 0 -- Raw ASDM/SDM ingestion & continuum SPW selection
-
-1. Run `ms_sdm_summary(sdm_path)` first (pure XML, no CASA): verify telescope,
-   configuration, band, full-Stokes correlation products, continuum vs
-   spectral-line SPW classification, calibrator sources/intents, and scan
-   balance before starting a multi-GB conversion.
-2. Generate `import_asdm.py` with `ms_import_asdm(asdm_path=sdm_path,
-   workdir=workdir, execute=False)` (fixed `ocorr_mode='co'`, `savecmds=True`,
-   `applyflags=False`, `asis='ExecBlock'`), then run it via `run-step.sh`
-   (`--wait 240`), re-running on `status=running` until `status=done` (`rc=0`).
-3. Verify the converted MS and `.flagonline.txt` with
-   `ms_verify_import(ms_path, online_flag_file)`: `ms_valid`,
-   `flag_file_exists`, and `ready_for_preflag` must all be True (STOP if not).
-4. Inspect `ms_spectral_window_list(ms_path)`. When mixed spectral-line +
-   continuum SPWs or dummy/setup SPWs (e.g. 2-corr `[RR,LL]` pointing scans
-   alongside 4-corr science SPWs) exist and the reduction goal is continuum
-   science, split out the continuum science SPWs into `<workdir>/continuum.ms`
-   with `ms_casa_task(task='split', params={'vis': ms_path, 'outputvis':
-   '<workdir>/continuum.ms', 'spw': '<continuum_spw_ids>', 'datacolumn': 'data',
-   'keepflags': True}, workdir=workdir, execute=False)` -> run via `run-step.sh`.
-   Check `.flagonline.txt` with Read to confirm online flags have no `spw=`
-   tokens before reusing it on the SPW-renumbered `continuum.ms`."""
-
 _TOOL_REG_RE = re.compile(r'@mcp\.tool\(\s*name="(ms_\w+)"')
 _PLUGIN_GRANT_RE = re.compile(r"^mcp__plugin_[\w-]+?_ms-\w+__(ms_\w+)$")
 _MS_TOKEN_RE = re.compile(r"\b(ms_[a-z0-9_]+)\b")
@@ -267,12 +255,9 @@ def build_stage_bundles(repo_root: Path | None = None) -> dict[str, str]:
             "-- do not edit by hand -->\n\n"
             f"# Stage Skill Bundle: {name}"
         )
-        if name == "import":
-            body = _IMPORT_BODY
-        else:
-            src_file, prefixes = _SECTION_SPECS[name]
-            src_text = (ri_dir / src_file).read_text(encoding="utf-8")
-            body = slice_sections(src_text, prefixes)
+        src_file, prefixes = _SECTION_SPECS[name]
+        src_text = (ri_dir / src_file).read_text(encoding="utf-8")
+        body = slice_sections(src_text, prefixes)
         full = f"{header}\n\n{common_block}\n\n---\n\n{body}\n"
         bundles[name] = _normalize_typography(full)
     return bundles

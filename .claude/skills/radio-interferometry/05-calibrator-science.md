@@ -251,7 +251,7 @@ In a standard VLA L-band/S-band/C-band reduction:
 9. `polcal(poltype='Xf')` → absolute PA from 3C286 or 3C138 (or 3C48 at S-band)
 10. `applycal(parang=True)` → apply all tables with parallactic angle correction
 
-Steps 6–10 are polarisation calibration and are covered in `09-polcal-execution.md`.
+Polarisation calibration (`L1`--`L8`) is covered in `09-polcal-execution.md`.
 
 > **Setjy ordering (step 1 vs step 6).** Plain `ms_setjy` (Stokes I) must run
 > *strictly before* `ms_setjy_polcal`, never in parallel — `MODEL_DATA` is

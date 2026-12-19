@@ -226,75 +226,12 @@ Side rules:
 
 ---
 
-## Step 0 -- ASDM triage and ingestion
-
-### 0a -- Read the ASDM before converting it
-
-Run `ms_sdm_summary(sdm_path)` first when starting from raw ASDM data. It reads
-the ASDM XML directly -- no casatools, no conversion -- and tells you what the
-dataset is before you spend the import on it: telescope and array configuration,
-band, per-SPW continuum-vs-line classification, HI-21cm coverage, correlation
-products (whether cross-hands are present at all, which decides whether polcal
-is even on the table), sources with their intents, scan balance between
-calibrators and target, and maximum target elevation.
-
-Use it to answer, before importing:
-- Is this the dataset you think it is (right target, right band, right config)?
-- Are the cross-hand products there? Without RL/LR there is no polarisation path.
-- Is there a flux/bandpass calibrator in the scan list at all?
-- Does the target ever rise high enough to be worth calibrating?
-
-A wrong answer here costs one command; the same wrong answer after import costs
-the import plus everything built on it.
-
-### 0b -- Convert
-
-Run `ms_import_asdm` next if starting from raw ASDM data.
-
-**Always generate the script first (`execute=False`).** The script is short --
-review it to confirm the output paths are correct before running.
-
-Fixed parameters (not configurable):
-- `ocorr_mode='co'` -- cross-correlations only; auto-correlations are dropped
-- `savecmds=True` -- online flags written to `<ms_name>.flagonline.txt`
-- `applyflags=False` -- flags are NOT applied during import; `ms_apply_preflag` owns flagging
-
-After running `import_asdm.py`, call `ms_verify_import` to confirm:
-
-| Check | Pass | Fail |
-|-------|------|------|
-| `ms_valid` | True | MS directory exists but no `table.info` -- import failed mid-run |
-| `flag_file_exists` | True | `.flagonline.txt` absent -- re-run with `savecmds=True` |
-| `flag_file_n_commands` | > 0 | Empty file -- no online flags recorded |
-| `ready_for_preflag` | True | All three above must pass before proceeding |
-
-Pass `online_flag_file` from the `ms_import_asdm` response directly to
-`ms_apply_preflag` as its `online_flag_file` parameter.
-
-**Mixed-SPW / setup-SPW continuum split (before precal):** After `ms_verify_import`,
-inspect `ms_spectral_window_list(ms_path)`. If the observation contains VLA setup/pointing
-SPWs (different band or 2-correlation `RR/LL` alongside 4-correlation science SPWs) or
-narrow spectral-line windows mixed with continuum windows and the requested science is
-continuum:
-1. Split only the desired continuum SPWs into `<workdir>/continuum.ms` using
-   `ms_casa_task(task='split', params={'vis': raw_ms, 'outputvis': '<workdir>/continuum.ms', 'spw': '<continuum_spw_list>', 'datacolumn': 'data'}, workdir=workdir, execute=False)` -> run.
-2. **Online flags after SPW renumbering:** CASA `split` renumbers the surviving SPWs
-   starting from `0`. Before passing the original `.flagonline.txt` to `ms_apply_preflag`
-   on `continuum.ms`, check whether `.flagonline.txt` contains any `spw=` tokens: if none
-   (typical VLA online flags select by `antenna` / `timerange`), reuse the file directly;
-   if `spw=` tokens exist, remap or drop out-of-range SPW tokens before applying.
-
-An MS that did not come from an ASDM (a tutorial or archive MS) has no
-`.flagonline.txt`. Continue without online flags only when the user states
-`online_flags=none`: pass `online_flag_file=""` to `ms_apply_preflag`. A
-missing flag file without that statement is a failed import: STOP.
-
----
-
 ## Step 1 -- Online flags (P2)
 
-Never edit `.flagonline.txt`. Pass `online_flag_file` straight to
-`ms_apply_preflag` (or `""` when `online_flags=none`).
+Raw ASDM/SDM ingestion is handled upstream in `00b-import.md`. Never edit
+`.flagonline.txt`. Pass `online_flag_file` straight to `ms_apply_preflag` (or
+`""` only when the user explicitly states `online_flags=none`; a missing flag
+file without that statement is a hard stop in `P2`).
 
 ---
 
@@ -364,7 +301,7 @@ Never pass `standard` (resolved per field from observing frequency). When
 ms_setjy_polcal(ms_path={CAL_MS}, field={ANGLE_CAL}, workdir={WORKDIR}, spw={USER_SPW}, execute=False)  # -> run
 ms_verify_model(ms_path={CAL_MS}, field={CAL_FIELDS}, polcal_fields={ANGLE_CAL})
 ```
-Skill 09 Step 1 is then done; do not re-run it. Zero-pol leakage calibrators
+`09-polcal-execution.md` `L3` is then done; do not re-run `ms_setjy_polcal`. Zero-pol leakage calibrators
 (3C84, 3C147 at low frequency) need no model of their own.
 
 ---
