@@ -1149,3 +1149,335 @@ class TestEdgePbMaxAndPixelsPerBeamMinor:
         assert len(slab_calls) == 4
         assert res["flag"] == "COMPLETE"
         assert res["value"] == pytest.approx(0.4125)
+
+
+class TestMultiStokesResidualStats:
+    def test_iquv_scalar_residuals_slice_stokes_i_and_expose_per_plane_residual_rms(self, tmp_path):
+        """Multi-Stokes IQUV scalar residual metrics must slice Stokes I instead of pooling
+        quiet Q/U/V planes into the MAD denominator, while planes[] carries per-Stokes residual_rms_jy."""
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        img_dir = tmp_path / "src_iquv.image.pbcor"
+        res_dir = tmp_path / "src_iquv.residual"
+        pb_dir = tmp_path / "src_iquv.pb"
+        msk_dir = tmp_path / "src_iquv.mask"
+        mod_dir = tmp_path / "src_iquv.model"
+        for d in (img_dir, res_dir, pb_dir, msk_dir, mod_dir):
+            d.mkdir()
+
+        rng = np.random.default_rng(12345)
+        # Put Stokes I at index 1 (['Q', 'I', 'U', 'V']) to verify non-zero Stokes-I index handling.
+        stokes_names = ["Q", "I", "U", "V"]
+        shape = (40, 40, 4, 1)
+        res_arr = np.zeros(shape, dtype=float)
+        res_arr[:, :, 0, 0] = rng.normal(0.0, 5.0e-5, size=(40, 40))  # Q quiet
+        res_arr[:, :, 1, 0] = rng.normal(0.0, 5.0e-4, size=(40, 40))  # I 10x noisier
+        res_arr[:, :, 2, 0] = rng.normal(0.0, 5.0e-5, size=(40, 40))  # U quiet
+        res_arr[:, :, 3, 0] = rng.normal(0.0, 5.0e-5, size=(40, 40))  # V quiet
+
+        # Outer-PB pixel in Stokes I at (2, 2) with 2.0 mJy (~4 sigma in Stokes I, ~35 sigma if pooled)
+        res_arr[2, 2, 1, 0] = 0.0020
+        # Also put a huge fake outer-PB value in Stokes V that must be ignored by Stokes-I scalar check
+        res_arr[3, 3, 3, 0] = 0.050
+
+        pb_arr = np.full(shape, 0.8, dtype=float)
+        pb_arr[:5, :5, :, :] = 0.05  # outer PB region (0 < PB < 0.1)
+
+        msk_arr = np.zeros(shape, dtype=float)
+        msk_arr[15:25, 15:25, :, :] = 1.0
+
+        mod_arr = np.zeros(shape, dtype=float)
+        mod_arr[18:22, 18:22, 1, 0] = 0.05
+
+        img_arr = res_arr.copy()
+        img_arr[20, 20, 1, 0] = 0.15  # Stokes I peak
+        img_arr[20, 20, 0, 0] = -0.003  # Stokes Q negative peak
+
+        toworld_pixels: list[list[float]] = []
+
+        def _make_csys():
+            csys = MagicMock()
+            csys.stokes.return_value = stokes_names
+
+            def _findcoord(kind):
+                if kind == "stokes":
+                    return {"return": True, "pixel": [2]}
+                if kind == "spectral":
+                    return {"return": True, "pixel": [3]}
+                return {"return": False}
+
+            csys.findcoordinate.side_effect = _findcoord
+
+            def _toworld(pix, fmt="n"):
+                toworld_pixels.append(list(pix))
+                return {"numeric": [0.5, -0.2, 0.0, 1.5e9]}
+
+            csys.toworld.side_effect = _toworld
+            return csys
+
+        arrays = {
+            "src_iquv.image.pbcor": img_arr,
+            "src_iquv.residual": res_arr,
+            "src_iquv.pb": pb_arr,
+            "src_iquv.mask": msk_arr,
+            "src_iquv.model": mod_arr,
+        }
+
+        def fake_open(path):
+            arr = arrays[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.return_value = _make_csys()
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open):
+            res_rms, region, why = image_stats._residual_rms(str(img_dir), 0.1, [])
+            assert why is None
+            assert region["stokes"] == "I"
+            assert 4.0e-4 < res_rms < 6.0e-4
+
+            mask_st = image_stats._mask_partitioned_residual_stats(str(img_dir), 0.1, None, [], [])
+            out_rms = mask_st["residual_out_mask_rms_jy"]["value"]
+            assert 4.0e-4 < out_rms < 6.0e-4
+            assert "(Stokes I plane)" in mask_st["residual_out_mask_rms_jy"]["note"]
+            assert 0.5 < mask_st["residual_in_to_out_rms_ratio"]["value"] < 1.6
+
+            full_st = image_stats._full_residual_peak_stats(str(img_dir), 0.1, out_rms, [], [])
+            assert full_st["residual_outer_pb_peak_jy"]["value"] == pytest.approx(0.0020)
+            assert 3.0 < full_st["residual_outer_pb_peak_snr"]["value"] < 5.5
+            assert "(Stokes I plane)" in full_st["residual_outer_pb_peak_jy"]["note"]
+            assert toworld_pixels and toworld_pixels[-1][2] == 1.0
+
+            in_mod = image_stats._in_model_residual_stats(str(img_dir), 0.1, out_rms, [], [])
+            assert 0.4 < in_mod["residual_in_model_rms_ratio"]["value"] < 2.0
+            assert "(Stokes I plane)" in in_mod["residual_in_model_rms_jy"]["note"]
+
+            with fake_open(str(img_dir)) as ia_img:
+                planes = image_stats._per_plane_stats(
+                    ia_img, [], [], image_path=str(img_dir), pb_level=0.1
+                )
+            assert planes is not None and len(planes) == 4
+            by_st = {p["stokes"]: p for p in planes}
+            assert 4.0e-4 < by_st["I"]["residual_rms_jy"] < 6.0e-4
+            for st_key in ("Q", "U", "V"):
+                assert 3.5e-5 < by_st[st_key]["residual_rms_jy"] < 6.5e-5
+
+    def test_freq_first_axis_order_and_transposed_mask_rejected(self, tmp_path):
+        """[RA, Dec, Freq, Stokes] (32, 32, 3, 4) with 1-Stokes PB/mask slices Stokes I cleanly,
+        while a transposed (32, 32, 3, 1) mask against (32, 32, 4, 3) residual is rejected."""
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        img_dir = tmp_path / "cube_fs.image.pbcor"
+        res_dir = tmp_path / "cube_fs.residual"
+        pb_dir = tmp_path / "cube_fs.pb"
+        msk_dir = tmp_path / "cube_fs.mask"
+        for d in (img_dir, res_dir, pb_dir, msk_dir):
+            d.mkdir()
+
+        rng = np.random.default_rng(7)
+        res_fs = np.zeros((32, 32, 3, 4), dtype=float)
+        res_fs[:, :, :, 0] = rng.normal(0.0, 4.0e-4, size=(32, 32, 3))  # Stokes I on axis 3
+        res_fs[:, :, :, 1:] = rng.normal(0.0, 4.0e-5, size=(32, 32, 3, 3))  # Q, U, V quiet
+        pb_1st = np.full((32, 32, 3, 1), 0.7, dtype=float)
+        msk_1st = np.zeros((32, 32, 3, 1), dtype=float)
+        msk_1st[12:20, 12:20, :, :] = 1.0
+
+        csys_list: list[MagicMock] = []
+
+        def _make_csys(stokes_axis: int, spec_axis: int):
+            csys = MagicMock()
+            csys.stokes.return_value = ["I", "Q", "U", "V"]
+
+            def _findcoord(kind):
+                if kind == "stokes":
+                    return {"return": True, "pixel": [stokes_axis]}
+                if kind == "spectral":
+                    return {"return": True, "pixel": [spec_axis]}
+                return {"return": False}
+
+            csys.findcoordinate.side_effect = _findcoord
+            csys_list.append(csys)
+            return csys
+
+        arrays_fs = {
+            "cube_fs.residual": res_fs,
+            "cube_fs.pb": pb_1st,
+            "cube_fs.mask": msk_1st,
+        }
+
+        def fake_open_fs(path):
+            arr = arrays_fs[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = lambda: _make_csys(stokes_axis=3, spec_axis=2)
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open_fs):
+            res_rms, region, why = image_stats._residual_rms(str(img_dir), 0.1, [])
+            assert why is None
+            assert region["stokes"] == "I"
+            assert 3.0e-4 < res_rms < 5.0e-4
+
+            mask_st = image_stats._mask_partitioned_residual_stats(str(img_dir), 0.1, None, [], [])
+            assert 3.0e-4 < mask_st["residual_out_mask_rms_jy"]["value"] < 5.0e-4
+
+        assert csys_list and all(c.done.called for c in csys_list)
+
+        # Transposed mask (32, 32, 3, 1) against [RA, Dec, Stokes, Freq] residual (32, 32, 4, 3):
+        # must fail _broadcast_pb with original disk shapes instead of slicing channel 0.
+        res_sf = np.zeros((32, 32, 4, 3), dtype=float)
+        pb_sf = np.full((32, 32, 1, 3), 0.7, dtype=float)
+        arrays_bad = {
+            "cube_fs.residual": res_sf,
+            "cube_fs.pb": pb_sf,
+            "cube_fs.mask": msk_1st,
+        }
+
+        def fake_open_bad(path):
+            arr = arrays_bad[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = lambda: _make_csys(stokes_axis=2, spec_axis=3)
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        warns: list[str] = []
+        with patch.object(image_stats, "open_image", side_effect=fake_open_bad):
+            bad = image_stats._mask_partitioned_residual_stats(str(img_dir), 0.1, None, [], warns)
+        assert bad["residual_out_mask_rms_jy"]["flag"] == "UNAVAILABLE"
+        assert "(32, 32, 4, 3)" in bad["residual_out_mask_rms_jy"]["note"]
+        assert "(32, 32, 3, 1)" in bad["residual_out_mask_rms_jy"]["note"]
+
+    def test_run_iv_uses_stokes_i_peak_for_residual_dr_and_qu_preserves_negative_peak(
+        self, tmp_path
+    ):
+        """run() uses Stokes I peak for residual_dynamic_range even if Stokes V has a larger
+        inner-PB spike, and preserves negative peaks on all-signed QU multi-Stokes images."""
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        rng = np.random.default_rng(99)
+
+        # --- Case A: IV image where V has a larger spike (0.20) than I (0.04) ---
+        iv_img = tmp_path / "iv.image.pbcor"
+        iv_res = tmp_path / "iv.residual"
+        iv_pb = tmp_path / "iv.pb"
+        for d in (iv_img, iv_res, iv_pb):
+            d.mkdir()
+
+        img_iv = np.zeros((24, 24, 2, 1), dtype=float)
+        img_iv[:, :, 0, 0] = rng.normal(0.0, 1.0e-3, size=(24, 24))
+        img_iv[:, :, 1, 0] = rng.normal(0.0, 1.0e-4, size=(24, 24))
+        img_iv[12, 12, 0, 0] = 0.040  # Stokes I peak = 40 mJy
+        img_iv[10, 10, 1, 0] = 0.200  # Larger Stokes V spike = 200 mJy
+
+        res_iv = np.zeros((24, 24, 2, 1), dtype=float)
+        res_iv[:, :, 0, 0] = rng.normal(0.0, 1.0e-3, size=(24, 24))  # I residual ~1 mJy
+        res_iv[:, :, 1, 0] = rng.normal(0.0, 1.0e-4, size=(24, 24))  # V residual ~0.1 mJy
+        pb_iv = np.full((24, 24, 1, 1), 0.8, dtype=float)
+
+        beam = {
+            "major": {"value": 10.0, "unit": "arcsec"},
+            "minor": {"value": 8.0, "unit": "arcsec"},
+            "positionangle": {"value": 0.0, "unit": "deg"},
+        }
+        iv_csys_list: list[MagicMock] = []
+
+        def _make_csys_stokes(names: list[str]):
+            csys = MagicMock()
+            csys.stokes.return_value = names
+            csys.increment.return_value = {"numeric": [-1e-5, 1e-5, 1.0, 1e6]}
+            csys.units.return_value = ["rad", "rad", "", "Hz"]
+
+            def _findcoord(kind):
+                if kind == "stokes":
+                    return {"return": True, "pixel": [2]}
+                if kind == "spectral":
+                    return {"return": True, "pixel": [3]}
+                return {"return": False}
+
+            csys.findcoordinate.side_effect = _findcoord
+            iv_csys_list.append(csys)
+            return csys
+
+        iv_arrays = {
+            "iv.image.pbcor": img_iv,
+            "iv.residual": res_iv,
+            "iv.pb": pb_iv,
+        }
+
+        def fake_open_iv(path):
+            arr = iv_arrays[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = lambda: _make_csys_stokes(["I", "V"])
+            ia.restoringbeam.return_value = beam
+            ia.statistics.side_effect = [
+                {"medabsdevmed": [0.0005]},
+                {"max": [0.200], "min": [-0.003], "rms": [0.002]},
+            ]
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open_iv):
+            out_iv = image_stats.run(str(iv_img), pb_level=0.1)
+
+        d_iv = out_iv["data"]
+        assert 7.0e-4 < d_iv["residual_rms_jy"]["value"] < 1.3e-3
+        # Must divide Stokes I peak (~0.04) by Stokes I residual RMS (~0.001) -> DR ~40, NOT ~200
+        assert 25.0 < d_iv["residual_dynamic_range"]["value"] < 60.0
+        assert d_iv["residual_dynamic_range"]["note"] == "Stokes I peak / residual_rms_jy"
+        assert iv_csys_list and all(c.done.called for c in iv_csys_list)
+
+        # --- Case B: All-signed QU image (no Stokes I) with negative Q = -50 mJy ---
+        qu_img = tmp_path / "qu.image.pbcor"
+        qu_pb = tmp_path / "qu.pb"
+        qu_img.mkdir()
+        qu_pb.mkdir()
+
+        img_qu = np.zeros((24, 24, 2, 1), dtype=float)
+        img_qu[:, :, 0, 0] = rng.normal(0.0, 5.0e-4, size=(24, 24))
+        img_qu[:, :, 1, 0] = rng.normal(0.0, 5.0e-4, size=(24, 24))
+        img_qu[12, 12, 0, 0] = -0.050  # Dominant negative Q signal
+        pb_qu = np.full((24, 24, 1, 1), 0.8, dtype=float)
+
+        qu_arrays = {"qu.image.pbcor": img_qu, "qu.pb": pb_qu}
+
+        def fake_open_qu(path):
+            arr = qu_arrays[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = lambda: _make_csys_stokes(["Q", "U"])
+            ia.restoringbeam.return_value = beam
+            ia.statistics.side_effect = [
+                {"medabsdevmed": [0.0005]},
+                {"max": [0.0015], "min": [-0.050], "rms": [0.001]},
+            ]
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open_qu):
+            out_qu = image_stats.run(str(qu_img), pb_level=0.1)
+
+        d_qu = out_qu["data"]
+        assert d_qu["peak_jy"]["value"] == pytest.approx(-0.050)
+        assert d_qu["detection"]["value"] == "detection"
+        assert d_qu["negative_to_peak_ratio"]["flag"] == "UNAVAILABLE"
+        assert "multi-Stokes" in d_qu["negative_to_peak_ratio"]["note"]
