@@ -156,8 +156,8 @@ L5.  D-term leakage Df / Df+QU (Step 3):
           reason='D-term amp_mean > 20%', execute=True), then re-run
           ms_calsol_stats('{WORKDIR}/dterms.D', workdir={WORKDIR}).
      L5b. Solution validity: amp_median == null OR overall_flagged_frac >= 0.30
-          OR n_antennas_lost > 3 (beyond antennas already dead in calibrate) ->
-          hard stop (do not applycal).
+          OR newly lost antennas beyond calibrate > max(3, int(0.15 * N_ANT))
+          -> hard stop (do not applycal).
      L5c. Table-wide scalar data.amp_median (median of unflagged |CPARAM|):
           - > 0.10 -> hard stop and report (elevated array-wide D-terms).
           - 0.05..0.10 -> proceed with caveat.
@@ -231,7 +231,7 @@ Side rules:
 | `T.pa_coverage` | `Df+QU` (`{FEED_BASIS} == 'circular'` only; any non-`leakage_zero_pol` calibrator solved before `Xf`): `pa_spread_deg >= 60` well conditioned; `30..60` usable (percent-level caveat); `< 30` or `n_scans < 3` infeasible / degenerate (hard stop -> Stokes I only). `Df` (`leakage_zero_pol >= 1` scan) and `Xf` (`{FEED_BASIS} == 'circular'` only) do NOT require PA coverage |
 | `T.model` | `MODEL_DATA` present, `{FLUX_FIELD}` not pinned at 1 Jy default, and `{ANGLE_CAL_FIELD}` `cross_amp != null` with `unpolarized_spws == []` inside `{ALL_SPW}` |
 | `T.kcross` | Solution validity: `delay_abs_max_ns != null` and `overall_flagged_frac < 0.30` (else hard stop). Cross-SPW (`{N_SPW} >= 2`): per-baseband `mad_m * bw_ghz < 0.10` cycles (warn if `>= 0.10`); single-SPW outlier: `|m_i - med_m| * bw_ghz > 0.25` AND `|m_i - med_m| > 5 * mad_m` -> flag SPW via `ms_flag_caltable(mode='manual', execute=True)` before `L5` |
-| `T.dterms` | Post-`ms_flag_caltable(sigma=5.0, execute=True)`: per-antenna `amp_mean[i] > 0.20` -> flag antenna manually (`execute=True`) and re-check; validity: `amp_median != null`, `overall_flagged_frac < 0.30`, `n_antennas_lost <= 3` beyond already-dead antennas (else hard stop); scalar `data.amp_median`: `< 0.05` clean, `0.05..0.10` caveat, `> 0.10` hard stop |
+| `T.dterms` | Post-`ms_flag_caltable(sigma=5.0, execute=True)`: per-antenna `amp_mean[i] > 0.20` -> flag antenna manually (`execute=True`) and re-check; validity: `amp_median != null`, `overall_flagged_frac < 0.30`, newly lost antennas `<= max(3, int(0.15 * N_ANT))` beyond already-dead antennas from `calibrate` (else hard stop); scalar `data.amp_median`: `< 0.05` clean, `0.05..0.10` caveat, `> 0.10` hard stop |
 | `T.xf` | Required (`{FEED_BASIS} == 'circular'`, Category A `{ANGLE_CAL_FIELD}` with `pol_angle_deg != null`, independent of PA coverage); validity: `amp_median != null` and `overall_flagged_frac < 0.30` (else hard stop); report `phase_rms_deg` (never gate `phase_mean_deg` near `0 deg`) |
 | `T.done` | `ms_workflow_status({FULL_MS}, workdir, stokes='IQUV')`: `polcal_solves_completed` holds `'Kcross'`, `'Df'`, and `'Xf'`; `pol_applied_target == True`; `next_recommended_step in ('postcal_target_rfi', 'first_image', 'selfcal_or_done')` |
 

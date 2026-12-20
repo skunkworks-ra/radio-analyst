@@ -19,22 +19,20 @@ the entire calibration chain.
 ## Flux density standards
 
 ### Perley-Butler 2017 (VLA default)
-Applies to: VLA (all bands), uGMRT (approximately)
+Applies to: VLA (`0.05--50 GHz`), uGMRT (northern standards)
 Sources: 3C286, 3C48, 3C138, 3C147, CasA, CygA, TauA, VirA
 Scale: tied to Baars et al. 1977, updated with VLA monitoring data
-CASA standard name: `Perley-Butler 2017`
+CASA standard name: `Perley-Butler 2017` (resolved automatically by `ms_setjy`)
 
-### Reynolds 1994 (MeerKAT default for PKS1934-638)
-Applies to: MeerKAT, ATCA
-Source: PKS1934-638 only
-Note: At 1.4 GHz, S ≈ 14.9 Jy. Flux model valid 400 MHz – 8.6 GHz.
-Outside this range: use with caution, note uncertainty.
+### Stevens-Reynolds 2016 (MeerKAT / ATCA default for PKS1934-638 / J1939-6342)
+Applies to: MeerKAT, ATCA (`1.0--50 GHz`; above 50 GHz use Uranus)
+Source: PKS1934-638 (`J1939-6342`) only
+Note: At 1.4 GHz, S ~ 14.9 Jy. Unpolarized to `< 0.2%`. Resolved automatically by `ms_setjy` as `Stevens-Reynolds 2016` (never pass `standard=` manually).
 
-### Stevens 2004 (PKS0408-65)
+### PKS0408-65 (J0408-6545, MeerKAT secondary)
 Applies to: MeerKAT (when PKS1934-638 is not visible)
-Source: PKS0408-65 only
-Note: Less well-characterised than PKS1934-638. Prefer PKS1934-638 when
-both are above 20° elevation.
+Source: PKS0408-65 (`J0408-6545`) only
+Note: CASA has **no built-in flux standard** for `PKS0408-65` (`flux_standard=None` in `util/calibrators.py`). Pass an explicit `manual_flux` dict to `ms_setjy` (`10-precal-workflow.md` `P7`). Prefer `PKS1934-638` when both are above 20 deg elevation.
 
 ---
 
@@ -52,18 +50,15 @@ If `ms_baseline_lengths` shows the maximum baseline exceeds the safe range,
 `ms_field_list` will issue a `CALIBRATOR_RESOLVED_WARNING`.
 
 **When you see this warning:**
-1. Do NOT use `setjy(model='point')` or `setjy` without a model.
-2. Use the component model: `setjy(vis=..., field='CasA', model='CasA_Epoch2010.0')`
-3. The warning message contains the exact `setjy` command to use.
-4. For CasA, also apply the secular flux decline correction (~0.6%/yr at GHz frequencies).
+1. Always run `ms_setjy(ms_path=..., workdir=..., usescratch=True, execute=False)` without passing `standard=` or `model=` -- `ms_setjy` automatically applies CASA's bundled component model and standard for catalogued sources (`10-precal-workflow.md` `P7`), or flags `skipped_no_standard` / `skipped_fields` when `manual_flux` is needed.
+2. Follow `10-precal-workflow.md` `P8a` (`uvrange` from `ms_field_list` warning) during bandpass/gain solves when the calibrator is resolved on long baselines.
+3. Never call raw CASA `setjy` in bash (Tool Authority).
 
 ### Source-specific resolved calibrator notes
 
 **CasA (Cassiopeia A)**
 - ~4 arcmin diameter SNR. Resolved at essentially all VLA configurations above D.
-- Flux declines ~0.6%/yr since 1965. Apply epoch correction in `setjy`.
-- Component model: `CasA_Epoch2010.0` (update epoch as needed).
-- CASA command: `setjy(vis=..., field='CasA', standard='Perley-Butler 2017', epoch='2017.5')`
+- Flux declines ~0.6%/yr since 1965 (CASA `Perley-Butler 2017` applies epoch scaling from the MS observation date when invoked via `ms_setjy`).
 
 **CygA (Cygnus A)**
 - Double-lobed structure, lobe separation ~1.5 arcmin.

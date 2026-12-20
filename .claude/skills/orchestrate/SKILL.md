@@ -295,8 +295,8 @@ Precal cannot re-run on the same MS without undoing flags; any failing row stops
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| `gain_curves.gc` valid (`T.priorcals`) | `ms_verify_priorcals({cal}, workdir)` `tables[].valid` | true | stop |
-| `opacities.opac` valid when `bp_field_centre_ghz >= 18` (`T.priorcals`) | same | true | stop |
+| `gain_curves.gc` valid (`T.priorcals`) | `ms_verify_priorcals({cal}, workdir)` `tables[].valid` | true when `telescope == 'VLA'` (`skipped` allowed on MeerKAT / uGMRT / ALMA, where `priorcals_list == []` is valid) | stop (VLA only) |
+| `opacities.opac` valid when `telescope == 'VLA'` and `bp_field_centre_ghz >= 18` (`T.priorcals`) | same | true | stop |
 | Initial bandpass caltables present (`P9`) | `ms_verify_caltables({cal}, init_gain_table={workdir}/init_gain.g, bp_table={workdir}/BP0.b)` `caltables_valid` | true | stop |
 | Bandpass model not 1 Jy default (`T.model`) | `ms_verify_model({cal}, field=bp_field)` `per_field[].status` and `note`; with `pol_scope: on`, `field=<bp_field>,<angle_cal>` and `polcal_fields=<angle_cal>` | not default, or default with `ms_workflow_status({ms}, workdir)` `initial_rflag_mode == 'skipped_no_model'` (`P10`); when `pol_scope: on`, cross-hands present on `angle_cal` | stop |
 | Pre-calibration complete (`T.done`) | `ms_workflow_status({ms}, workdir)` `missing_precal_steps`, `next_recommended_step` | `[]` and `delay_bandpass_gain` | stop |
@@ -309,7 +309,7 @@ Read phase calibrator fields (or primary flux cal on a single-cal MS) from `ms_f
 |---|---|---|---|
 | BP flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/bandpass.B)` `overall_flagged_frac` | `< 0.20` | stop (needs precal RFI excision) |
 | Gain flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/gain.G)` `overall_flagged_frac` (and `{final_gain}` if distinct) | `< 0.15` | stop |
-| Antennas lost (`T.gate`) | `ms_calsol_stats` `n_antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, `gain.G` (and `{final_gain}` if distinct) | `<= 3` each | stop (`T.gate`) |
+| Antennas lost (`T.gate`) | `ms_calsol_stats` `antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, `gain.G` (and `{final_gain}` if distinct) | newly lost antennas `len(set(antennas_lost) - prior_dead_ants) <= max(3, int(0.15 * n_antennas))` each (`prior_dead_ants` = pre-solve 100%-flagged + `{UV_EXCLUDED_ANTS}`) | stop (`T.gate`) |
 | Antenna-set intersection (`T.ant_intersection`) | `len(common) / n_antennas_in_main_table` across `delay.K`, `bandpass.B`, `{final_gain}` (`surviving = {ant_names[i] for f is not None and f < 1.0}`) | `>= 0.50` | stop (`T.ant_intersection`) |
 | Final solves complete (`T.done`) | `ms_workflow_status({ms}, workdir)` `fluxscale_required`, `final_solves_completed`, `next_recommended_step` | `next_recommended_step != "delay_bandpass_gain"` (`"fluxscale"` in `final_solves_completed` if required) | retry |
 | CORRECTED on target (`T.done`) | same, `corrected_populated_target` (and `{ms}` in `products_recorded.applycal`) | true | retry |
@@ -349,7 +349,9 @@ Run these five checks in order on Stage 4's delivered target prefix (`<delivered
    - stopcode in (1, 5, 6) or crash -> retry with named change (11 Step 8).
 2. Measure: ms_image_stats(<delivered>.image.pbcor [or .image.tt0.pbcor /
    .image.pbcor.tt0 + .psf.tt0 for mtmfs], psf_path, pb_level=<user pbmask or
-   0.1>). Evaluate every 11-imaging.md T.gates row against thermal_rms_jy.
+   0.1>). Evaluate every 11-imaging.md T.gates row against thermal_rms_jy
+   (if thermal_rms_jy is null / UNAVAILABLE, skip the <= 2 * thermal_rms_jy
+   ratio gate and record thermal_rms_jy: not_checked (UNAVAILABLE) in caveats).
 3. Input fixes (retry image-stage, <= 3 retries within stage="image" try <= 5):
    - edge_pb_max >= 0.02 OR fov < extent + 4.0 * pb_fwhm(nu_low, D_min) ->
      phasecenter = mosaic_groups[].bbox_center_j2000 (psfphasecenter =

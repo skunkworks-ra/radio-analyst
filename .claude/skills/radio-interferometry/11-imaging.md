@@ -75,9 +75,9 @@ Side rules:
 | `T.positivity` | `model_neg_to_pos_flux_ratio > 0.25` (Stokes I) |
 | `T.continue` | (`ms_make_mask`) (`mask_growth_fraction >= 0.05` OR `residual_out_mask_peak_snr >= 5.0`) AND `mask_fraction_in_pb <= 0.50` AND `N < 4` |
 | `T.phaseC` | `residual_in_mask_peak_snr >= 3.5` OR `residual_in_to_out_rms_ratio >= 1.5` OR `residual_in_model_rms_ratio >= 1.5` |
-| `T.outerpb` | `residual_outer_pb_peak_snr >= 20` AND science-beam RMS (`residual_out_mask_rms_jy`, else `residual_rms_jy`) `> 1.3 * thermal_rms_jy` |
+| `T.outerpb` | `residual_outer_pb_peak_snr >= 20` AND (`thermal_rms_jy == null` OR science-beam RMS (`residual_out_mask_rms_jy`, else `residual_rms_jy`) `> 1.3 * thermal_rms_jy`) |
 | `T.retry` | `<= 2` recoveries per failed call or failed convergence, per image-stage run. Orchestrator: `<= 3` image-stage retries |
-| `T.gates` (counted) | `converged == True`; `edge_pb_max < 0.02` AND `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)`; `pixels_per_beam_minor >= 2.5`; `model_neg_to_pos_flux_ratio < 0.25` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`); `residual_out_mask_peak_snr < 5.0`; `residual_in_mask_peak_snr < 3.5`; `residual_in_to_out_rms_ratio < 1.5`; `residual_in_model_rms_ratio < 1.5`; `residual_out_mask_rms_jy` (else `residual_rms_jy`) `<= 2 * thermal_rms_jy`; `negative_to_peak_ratio <= 0.05` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`) |
+| `T.gates` (counted) | `converged == True`; `edge_pb_max < 0.02` AND `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)`; `pixels_per_beam_minor >= 2.5`; `model_neg_to_pos_flux_ratio < 0.25` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`); `residual_out_mask_peak_snr < 5.0`; `residual_in_mask_peak_snr < 3.5`; `residual_in_to_out_rms_ratio < 1.5`; `residual_in_model_rms_ratio < 1.5`; `residual_out_mask_rms_jy` (else `residual_rms_jy`) `<= 2 * thermal_rms_jy` (skipped when `thermal_rms_jy` is `null` / `UNAVAILABLE` -- record `thermal_rms_jy: not_checked (UNAVAILABLE)` in caveats); `negative_to_peak_ratio <= 0.05` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`) |
 | `T.report` (not counted) | `mask_growth_fraction`, `mask_fraction_in_pb`, `residual_dynamic_range`, `dynamic_range` and `detection`, `beam_major_arcsec`, `peak_jy`, `residual_outer_pb_peak_*`, `model_neg_to_pos_peak_ratio`, `model_neg_pixel_fraction`, `model_outer_pb_flux_frac` |
 | `T.peel` | peel cutout `model_neg_to_pos_flux_ratio < 0.30` before `uvsub`; at most one peel per run |
 
@@ -212,7 +212,7 @@ single pointing):
 | `imagename` | `<name>_hogbom` (`<name>_mtmfs_init`) | `<name>_<deconvolver>_rN` | `<name>_<deconvolver>` |
 | `usemask` | `'pb'`, `pbmask=0.1` | `'user'`, `mask=<name>_rN.mask` | `'user'`, mask of the kept Phase B round |
 | `nsigma` | `T.nsigma` Phase A | `T.nsigma` Phase B | `T.nsigma` Phase C |
-| `threshold` | `'0mJy'`; `nsigma` stops the pass | `'0mJy'`; `nsigma` stops the round | `max(2 * thermal_rms_jy, 1.5 * residual_out_mask_rms_jy)` of the kept Phase B round, in mJy |
+| `threshold` | `'0mJy'`; `nsigma` stops the pass | `'0mJy'`; `nsigma` stops the round | `max(2 * thermal_rms_jy, 1.5 * residual_out_mask_rms_jy)` when `thermal_rms_jy != null`, else `1.5 * residual_out_mask_rms_jy`, of the kept Phase B round, in mJy |
 | `savemodel` | `'none'` | `'none'` | Step 8 |
 
 **Mask for Phase B round N:**

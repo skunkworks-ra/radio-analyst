@@ -34,18 +34,24 @@ N0.  Record Stage 4's target image attempt before Check A (Check 0):
 N1.  Check A -- Calibrator noise image (tests calibrator solutions):
      - Pick the phase calibrator <cal> (or primary flux calibrator on a
        single-cal MS with no separate phase cal).
-     - Invoke radio-analyst:image-stage (try = k+1; field: <cal>, stokes: I,
-       spw: {SPW_SCOPE}, passes: 1, imagename: <cal>_noise,
+     - Call ms_radiometer_estimate({ms}, field=<cal>, spw={SPW_SCOPE},
+       stokes='I', weighting='briggs', robust=0.5) first.
+       * If thermal_rms_jy is null / UNAVAILABLE (e.g. ALMA or band without
+         tabulated SEFD) -> skip Check A (record "Check A skipped:
+         thermal_rms_jy UNAVAILABLE" in caveats), set {LAST_IMG_TRY} = k,
+         {PENDING_IMG_TRY} = None, and go directly to N2.
+     - Otherwise invoke radio-analyst:image-stage (try = k+1; field: <cal>,
+       stokes: I, spw: {SPW_SCOPE}, passes: 1, imagename: <cal>_noise,
        SKILL EXCERPT FILE: {ri}/bundles/image.md).
      - Compare <cal>_noise residual_rms_jy (unmasked Phase A science-beam RMS)
-       against ms_radiometer_estimate({ms}, field=<cal>, spw={SPW_SCOPE},
-       stokes='I', weighting='briggs', robust=0.5) thermal_rms_jy (T.cal_noise):
+       against thermal_rms_jy (T.cal_noise):
        * residual_rms_jy > 2 * thermal_rms_jy -> calibration suspect; call
          ms_record_stage_decision(seq+=1, stage="image", try=k+1,
          decision="stop_ask_user", ...) with both numbers -> go to O11.
        * residual_rms_jy <= 2 * thermal_rms_jy -> calibrator's own solutions
-         ruled out; set {PENDING_IMG_TRY} = k+1 (recorded before N4 launches
-         postcal-stage, or at N7 if N4 is skipped) -> go to N2.
+         ruled out; set {LAST_IMG_TRY} = k+1, {PENDING_IMG_TRY} = k+1
+         (recorded before N4 launches postcal-stage, or at N7 if N4 is
+         skipped) -> go to N2.
 
 N2.  Check B -- Target amplitude vs frequency:
      - Call ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA',
@@ -68,13 +74,15 @@ N3.  Check C -- Target amplitude vs time:
 N4.  Check D -- Bounded postcal fallback and re-image (ONLY if N2/N3 fired):
      - BEFORE launching postcal-stage (before mutating MS flags), check budget:
        if {POSTCAL_RAN} == True (Stage 3c already ran; postcal has at most 1
-       slot per reduction) OR {PENDING_IMG_TRY} >= 5 (no try slot left for
+       slot per reduction) OR {LAST_IMG_TRY} >= 5 (no try slot left for
        <target>_rflag) -> call ms_record_stage_decision(seq+=1, stage="image",
-       try={PENDING_IMG_TRY}, decision="stop_ask_user", ...) -> go to O11.
-     - Close Check A BEFORE launching postcal-stage: call
-       ms_record_stage_decision(seq+=1, stage="image", try={PENDING_IMG_TRY},
-       decision="next", reason="Check A passed; Check B/C detected target RFI,
-       routing to Stage 4b postcal").
+       try=({PENDING_IMG_TRY} or {LAST_IMG_TRY}), decision="stop_ask_user",
+       ...) -> go to O11.
+     - If {PENDING_IMG_TRY} is not None, close Check A BEFORE launching
+       postcal-stage: call ms_record_stage_decision(seq+=1, stage="image",
+       try={PENDING_IMG_TRY}, decision="next", reason="Check A passed;
+       Check B/C detected target RFI, routing to Stage 4b postcal") and set
+       {PENDING_IMG_TRY} = None.
      - Invoke radio-analyst:postcal-stage (Stage 4b, postcal_try=1:
        field: <targets>, spw: {BASE_SPW}, force_rflag: true,
        SKILL EXCERPT FILE: {ri}/bundles/postcal.md); set {POSTCAL_RAN} = True.
@@ -95,7 +103,7 @@ N4.  Check D -- Bounded postcal fallback and re-image (ONLY if N2/N3 fired):
            and O10) and recompute thermal_rms_jy via
            ms_radiometer_estimate({ms}, field=<targets>, spw=<surviving_spws>,
            stokes='I', weighting='briggs', robust=0.5).
-     - Re-image as <target>_rflag (img_try = {PENDING_IMG_TRY} + 1):
+     - Re-image as <target>_rflag (img_try = {LAST_IMG_TRY} + 1):
        * Invoke radio-analyst:image-stage (imagename: <target>_rflag,
          spw: <surviving_spws>, SKILL EXCERPT FILE: {ri}/bundles/image.md).
        * Run Section 4 steps 1--5 on <target>_rflag (against recomputed
@@ -112,8 +120,8 @@ N4.  Check D -- Bounded postcal fallback and re-image (ONLY if N2/N3 fired):
            try=img_try, decision="next", ..., png_reviewed=...), and go
            DIRECTLY to O10 if {STOKES} == 'IQUV' else O11 (do NOT re-enter O8).
          - Converged with remaining non-input T.gates failure or bad PNG ->
-           set <target_prefix> = <target>_rflag, {PENDING_IMG_TRY} = img_try
-           -> go to N5.
+           set <target_prefix> = <target>_rflag, {LAST_IMG_TRY} = img_try,
+           {PENDING_IMG_TRY} = img_try -> go to N5.
 
 N5.  Cleaning and masking check (Step 1):
      - Already recorded in N0 (or N4's <target>_rflag check). Never rerun
@@ -140,17 +148,17 @@ N7.  Selfcal warrant & MODEL_DATA gate (Step 3):
           T.prereq (every target field in per_field[], no 'pinned at MODEL=1 Jy
           default' note, status != 'UNAVAILABLE' on single pointing or >= 1
           pointing on a multi-pointing mosaic).
-     - All 5 hold -> set {ACCEPTED_I_PREFIX} = <target_prefix>, call
-       ms_record_stage_decision(seq+=1, stage="image", try={PENDING_IMG_TRY},
-       decision="next", reason="Noise ladder Checks A--C clear; routing to
-       Stage 5 selfcal", png_reviewed=...) -> go to O9 (Stage 5 selfcal-stage
-       with imagename=<target_prefix>, never <cal>_noise or a quarantined
-       prefix).
+     - All 5 hold -> set {ACCEPTED_I_PREFIX} = <target_prefix>; if
+       {PENDING_IMG_TRY} is not None, call ms_record_stage_decision(seq+=1,
+       stage="image", try={PENDING_IMG_TRY}, decision="next", reason="Noise
+       ladder Checks A--C clear; routing to Stage 5 selfcal", png_reviewed=...)
+       -> go to O9 (Stage 5 selfcal-stage with imagename=<target_prefix>, never
+       <cal>_noise or a quarantined prefix).
      - Any fails -> call ms_record_stage_decision(seq+=1, stage="image",
-       try={PENDING_IMG_TRY}, decision="stop_ask_user", reason=<diagnostic
-       numbers + gain/phase transfer (scan interpolation, cal-target separation)
-       and deconvolution limits as candidate causes>, png_reviewed=...) -> go
-       to O11.
+       try=({PENDING_IMG_TRY} or {LAST_IMG_TRY}), decision="stop_ask_user",
+       reason=<diagnostic numbers + gain/phase transfer (scan interpolation,
+       cal-target separation) and deconvolution limits as candidate causes>,
+       png_reviewed=...) -> go to O11.
 ```
 
 ---

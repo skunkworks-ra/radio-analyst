@@ -120,8 +120,7 @@ that the feed-frame values are pending validation.
 
 ### Preflight before reading FLAG data
 
-Always call `ms_flag_preflight` before `ms_antenna_flag_fraction`. The probe completes in
-seconds and returns:
+On large MSs (`> 50 GB`) or when checking runtime, call `ms_flag_preflight` before `ms_antenna_flag_fraction` (routine small/medium MSs can call `ms_antenna_flag_fraction` directly per `01b-workflow-phase2.md` `I12`). The probe completes in seconds and returns:
 
 | Field | How to use |
 |-------|-----------|
