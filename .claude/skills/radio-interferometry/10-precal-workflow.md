@@ -68,42 +68,46 @@ P5.  Priorcals (Step 3):
      Check T.priorcals -> fail: hard stop.
      Record {PRIORCALS} = priorcals_list.
 
-P6.  Polarization scope:
-     P6a. pol_scope: off in args -> pol_scope = off, {ANGLE_CAL} = none.
+P6.  Polarization feasibility gate:
+     P6a. Explicit Stokes I override (pol_scope: off or stokes=I in args) ->
+          pol_scope = off ("user requested Stokes I only"), {ANGLE_CAL} = none.
           Go to P7.
-     P6b. ms_correlator_config({CAL_MS}) and ms_pol_cal_conditions({CAL_MS}).
-          full_stokes == False -> pol_scope = off ("not full_stokes"),
-          {ANGLE_CAL} = none. Go to P7.
-     P6c. Set {ANGLE_CAL} (then continue to P6d):
-          polarization_basis == 'circular' AND pol_angle_calibrator.available
-          == True AND pol_angle_calibrator.pol_angle_deg != null (not
-          UNAVAILABLE in field_flags) -> {ANGLE_CAL} =
-          pol_angle_calibrator.field_name; else {ANGLE_CAL} = none (on linear
-          feeds, CASA Xf is circular-basis only; linear EVPA requires
-          Xfparang+QU / PosAng).
-     P6d. Check D-term and Kcross viability on calibrators (name in
-          {CAL_FIELDS}, T.pol_scope limits; requires at least one calibrator
-          with effective_role_at_band != 'leakage_zero_pol' so KCROSS has a
-          polarized source; first D-term match sets pol_scope = on):
-          1. Zero-pol leakage cal (circular or linear): candidate with
-             effective_role_at_band == 'leakage_zero_pol' AND n_scans >= 1 ->
-             pol_scope = on.
-          2. Polarized / unknown-pol Df+QU cal (circular feeds only --
-             polarization_basis == 'circular'; CASA Df+QU is circular-basis
-             only): candidate with n_scans >= 3 AND pa_spread_deg >= 10.0 ->
-             pol_scope = on (note marginal coverage if pa_spread_deg < 30.0).
-          3. None matched (or no non-zero-pol calibrator for KCROSS) ->
-             pol_scope = off (quote failing tool values; on linear feeds
-             without a zero-pol leakage cal note Xfparang+QU / PosAng is
-             required), {ANGLE_CAL} = none.
+     P6b. ms_correlator_config({CAL_MS}), ms_spectral_window_list({CAL_MS}),
+          and ms_pol_cal_conditions({CAL_MS}).
+          - full_stokes == False OR no in-scope ({USER_SPW_WHOLE} if given,
+            else all science SPWs) 4-correlation SPW in
+            ms_spectral_window_list -> pol_scope = off ("no in-scope
+            full_stokes SPWs"), {ANGLE_CAL} = none. Go to P7.
+          - polarization_basis != 'circular' -> pol_scope = off
+            ("non-circular feeds; linear-feed polcal not yet supported"),
+            {ANGLE_CAL} = none. Go to P7.
+     P6c. EVPA angle + KCROSS calibrator (REQUIRED for feasibility):
+          Require pol_angle_calibrator.available == True AND
+          pol_angle_calibrator.category == 'A' AND
+          pol_angle_calibrator.pol_angle_deg != null (not UNAVAILABLE in
+          field_flags) AND pol_angle_calibrator.field_name in {CAL_FIELDS}.
+          - Fails -> pol_scope = off ("no valid Category A EVPA angle
+            calibrator at observing band"), {ANGLE_CAL} = none. Go to P7.
+          - Passes -> {ANGLE_CAL} = pol_angle_calibrator.field_name; continue
+            to P6d.
+     P6d. Leakage D-term calibrator (REQUIRED for feasibility; check
+          leakage_cal_candidates with name in {CAL_FIELDS}, T.pol_scope):
+          1. Zero-pol leakage cal: candidate with effective_role_at_band ==
+             'leakage_zero_pol' AND n_scans >= 1 -> pol_scope = on (Df).
+          2. Polarized / unknown-pol Df+QU cal (circular feeds): candidate
+             with n_scans >= 3 AND pa_spread_deg >= 30.0 -> pol_scope = on
+             (Df+QU; note percent-level caveat if pa_spread_deg < 60.0).
+          3. None matched -> pol_scope = off (quote best candidate
+             pa_spread_deg / n_scans and absence of a zero-pol leakage cal),
+             {ANGLE_CAL} = none.
 
 P7.  Flux and polarization models (Step 4):
-     - pol_scope == off OR {ANGLE_CAL} == none ->
+     - pol_scope == off ->
        ms_setjy({CAL_MS}, workdir, usescratch=True,
        manual_flux={MANUAL_FLUX} (if given), execute=False).
        flux_fields == [] -> hard stop (report skipped_no_standard /
        skipped_fields). Else -> run.
-     - pol_scope == on AND {ANGLE_CAL} != none ->
+     - pol_scope == on (implies {ANGLE_CAL} != none) ->
        ms_setjy({CAL_MS}, workdir, usescratch=True,
        exclude_fields={ANGLE_CAL}, manual_flux={MANUAL_FLUX} (if given),
        execute=False) -> run ONLY if flux_fields is non-empty;
@@ -193,7 +197,7 @@ Side rules:
 | `T.import` | `ms_verify_import`: `ready_for_preflag == True` (`ms_valid`, `flag_file_exists`, `flag_file_n_commands > 0`) |
 | `T.dead_ant` | Per-calibrator `ms_antenna_amp_stats({CAL_MS}, field=<cal>, spw={USER_SPW_WHOLE}, datacolumn='DATA')`: dead when on `<best_cal>` (highest-`array_median_amp` cal with `n_unflagged_samples > 0`) `ratio_to_array_median <= 0.05` and `near_zero_fraction >= 0.95`, and no other cal with `n_unflagged_samples > 0` has `ratio_to_array_median >= 0.50` and `amp_median > 2 * amp_median(<best_cal>)` (`1..3` flag across all fields on `{VIS}` and `{CAL_MS}`, one call if equal; `> 3` hard stop) |
 | `T.priorcals` | `tables[]`: `gain_curves.gc` `valid == True` (all bands); `opacities.opac` `valid == True` when `{BP_CENTRE_GHZ} >= 18` (optional below 18 GHz); `requantizer.rq` pass when valid (skipped if no `SYSPOWER`); `antpos.ap` optional |
-| `T.pol_scope` | `full_stokes == True`; `>= 1` calibrator in `{CAL_FIELDS}` with `effective_role_at_band != 'leakage_zero_pol'` (for `KCROSS`); plus D-term calibrator in `{CAL_FIELDS}`: `leakage_zero_pol` `>= 1` scan (`Df`, circular or linear), OR (`polarization_basis == 'circular'` AND any calibrator `>= 3` scans and `pa_spread_deg >= 10.0`, `Df+QU`, marginal caveat `< 30.0`); `Xf` (`{ANGLE_CAL} != none`) requires `polarization_basis == 'circular'` |
+| `T.pol_scope` | Feasible (`pol_scope = on`) iff ALL hold (unless overridden by `pol_scope: off` / `stokes=I`): `full_stokes == True` and `>= 1` in-scope (`{USER_SPW_WHOLE}` if given) 4-correlation circular SPW in `ms_spectral_window_list`; `polarization_basis == 'circular'`; Category A EVPA angle calibrator in `{CAL_FIELDS}` (`pol_angle_calibrator.available == True`, `category == 'A'`, `pol_angle_deg != null`, not `UNAVAILABLE` in `field_flags`); AND a D-term leakage calibrator in `{CAL_FIELDS}`: `leakage_zero_pol` `>= 1` scan (`Df`), OR any calibrator with `n_scans >= 3` and `pa_spread_deg >= 30.0` (`Df+QU`; `30..60` usable with caveat, `>= 60` clean). Missing any prerequisite -> `pol_scope = off` (Stokes I only) |
 | `T.refant` | `n_antennas >= 3` (else escalate); exclude `flag_score` near 0 and `{UV_EXCLUDED_ANTS}`; note `flag_score >> geo_score` (peripheral) or `INFERRED` |
 | `T.model` | `{BP_FIELD}`: `pinned at MODEL=1 Jy default` allowed only if in `ms_setjy.skipped_fields` (`skip_no_model=True`); `{ANGLE_CAL}` (`pol_scope == on`): cross-hands non-zero |
 | `T.rflag` | `{BP_MIN_EL} < 30` -> `timedevscale=7.0, freqdevscale=7.0`; else `5.0, 5.0`; `timecutoff=4.0, freqcutoff=4.0` |
@@ -290,13 +294,13 @@ ms_setjy(
     ms_path        = {CAL_MS},
     workdir        = {WORKDIR},
     usescratch     = True,
-    exclude_fields = {ANGLE_CAL},   # "" unless pol_scope == on and {ANGLE_CAL} != none
+    exclude_fields = {ANGLE_CAL},   # "" when pol_scope == off; {ANGLE_CAL} when pol_scope == on
     manual_flux    = {MANUAL_FLUX}, # omit unless given in args
     execute        = False,
 )
 ```
 Never pass `standard` (resolved per field from observing frequency). When
-`pol_scope == on` and `{ANGLE_CAL} != none`, also run:
+`pol_scope == on`, also run:
 ```
 ms_setjy_polcal(ms_path={CAL_MS}, field={ANGLE_CAL}, workdir={WORKDIR}, spw={USER_SPW}, execute=False)  # -> run
 ms_verify_model(ms_path={CAL_MS}, field={CAL_FIELDS}, polcal_fields={ANGLE_CAL})

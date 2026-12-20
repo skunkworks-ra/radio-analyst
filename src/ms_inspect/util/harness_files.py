@@ -126,9 +126,10 @@ STAGE_SPECS: dict[str, StageAgentSpec] = {
 }
 
 _ORCHESTRATE_DESC = (
-    "Orchestrate a continuum reduction of one CASA Measurement Set (Stokes I by "
-    "default, or IQUV on request) with stage subagents, checking each stage with "
-    "read-only inspection tools before the next starts."
+    "Orchestrate a continuum reduction of one CASA Measurement Set (full-Stokes "
+    "IQUV whenever calibrators pass the polarization feasibility gate, else "
+    "Stokes I; or explicit stokes=I / stokes=IQUV) with stage subagents, "
+    "checking each stage with read-only inspection tools before the next starts."
 )
 
 
@@ -298,9 +299,10 @@ def _render_claude_orchestrate_agent(skill_tools: list[str]) -> str:
         f"tools: {agent_tools}",
         "---",
         "",
-        "You are the root orchestrator for `radio-analyst` continuum reductions (Stokes I",
-        "by default, or IQUV on request). You do not run CASA, Bash, or file edits",
-        "directly.",
+        "You are the root orchestrator for `radio-analyst` continuum reductions",
+        "(full-Stokes IQUV when calibrators pass the polarization feasibility gate,",
+        "else Stokes I; or explicit stokes=I / stokes=IQUV). You do not run CASA,",
+        "Bash, or file edits directly.",
         "",
         "1. If the `orchestrate` skill instructions are not already present in your",
         '   prompt, call the `Skill` tool once (`skill: "radio-analyst:orchestrate"`,',
@@ -358,9 +360,10 @@ def _render_opencode_orchestrate_agent(skill_tools: list[str]) -> str:
         *[f"  {name}: allow" for name in mcp_names],
         "---",
         "",
-        "You are the root orchestrator for `radio-analyst` continuum reductions (Stokes I",
-        "by default, or IQUV on request). You do not run CASA, Bash, or file edits",
-        "directly. You delegate each stage to its `-stage` subagent via the `task` tool,",
+        "You are the root orchestrator for `radio-analyst` continuum reductions",
+        "(full-Stokes IQUV when calibrators pass the polarization feasibility gate,",
+        "else Stokes I; or explicit stokes=I / stokes=IQUV). You do not run CASA,",
+        "Bash, or file edits directly. You delegate each stage to its `-stage` subagent via the `task` tool,",
         "verify every stage output yourself with your granted read-only `ms-inspect`",
         "tools and `read`, record every stage attempt via the",
         "`ms-create_ms_record_stage_decision` tool (never prose `<stage_decision>` XML),",

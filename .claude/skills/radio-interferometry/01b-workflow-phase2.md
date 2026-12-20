@@ -94,7 +94,7 @@ I12. Pre-existing antenna flag fractions (Step 2.6):
 | `T.ant` | `status == 'ok'` (not `INSUFFICIENT_METADATA`: zero orphaned IDs, and no numeric-only names with unusable ECEF positions); warn-and-proceed if numeric names have valid ECEF positions; flag any `(0, 0, 0)` position |
 | `T.config` | VLA `B_max`: D `<= 1 km`, C `<= 3.4 km`, B `<= 11.1 km`, A `<= 36.4 km`. Expected complements: VLA `27`, MeerKAT `64` (`80` MeerKAT+), uGMRT `30` |
 | `T.el` | `< 10 deg` unusable; `10--20 deg` recommend `flagcmd` / manual flagging before calibration; `20--30 deg` acceptable; `> 30 deg` normal |
-| `T.pa` | `fields[].validation_status == 'PENDING'` -> `fields[].pa_sky_range_deg` only (never `pa_feed_*_deg`). For `Df+QU` reference (`09-polcal-execution.md` `T.pa_coverage`): `>= 60 deg` well conditioned, `30--60 deg` usable, `10--30 deg` marginal, `< 10 deg` degenerate |
+| `T.pa` | `fields[].validation_status == 'PENDING'` -> `fields[].pa_sky_range_deg` only (never `pa_feed_*_deg`). For `Df+QU` feasibility (`09-polcal-execution.md` `T.pa_coverage`): `>= 60 deg` well conditioned, `30--60 deg` usable (caveat), `< 30 deg` infeasible / degenerate |
 | `T.shadow` | Trust `shadowing_detected` only when `'method'` is absent from `field_flags` (`COMPLETE`); `'method'` in `field_flags` (`UNAVAILABLE` or `INFERRED`) = unmeasured; `tolerance_m` `SUSPECT` = tolerance `0` answer |
 | `T.ant_flag` | `per_antenna[].flag_fraction`: `> 0.80` effectively dead (exclude from calibration); `> 0.30` significant data loss (investigate); `< 0.05` benign |
 

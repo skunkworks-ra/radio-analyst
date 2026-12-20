@@ -823,7 +823,7 @@ Reason over it — the tool does not interpret:
 |---|---|---|
 | Stokes I `rms_jy` per plane | rises smoothly toward band edges / RFI-flagged chunks | a single spiking plane = residual RFI or a flagged-out chunk; flag and re-image or drop the plane |
 | Q, U `peak_jy` per plane | present and varying smoothly with frequency | Q/U at noise across all planes when the source is known-polarized = polcal (skill 09) didn't apply, or parang was off in applycal |
-| V `peak_jy` per plane | near noise (most sources have negligible circular pol) | significant V everywhere (`abs(peak_jy) > 5 * rms_jy`, i.e. V `dynamic_range > 5`) = leakage (D-term) error; stop and report for polcal review (skill 09) |
+| V `flat_noise_peak_jy` per plane | near noise (most sources have negligible circular pol; ALWAYS evaluate on flat-noise `.image`, never `1/PB`-amplified `.image.pbcor`) | significant flat-noise V (`flat_noise_dynamic_range > 5`, i.e. `abs(flat_noise_peak_jy) > 5 * flat_noise_rms_jy`) = leakage (D-term) error; stop and report for polcal review (skill 09) |
 | fractional pol = sqrt(Q²+U²)/I | physically plausible (≲ a few–10% for most sources) | > ~20% smoothly across the band = I likely wrong (model/fluxscale); spiky = per-plane artefact |
 
 Compute fractional polarization and RM-related quantities yourself from the

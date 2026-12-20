@@ -76,15 +76,19 @@ E1.  Import (ONLY if starting from raw ASDM/SDM):
 E2.  Inspect (Phase 1 Orientation + Phase 2 Instrument Sanity):
      - Read 01-workflow.md (I1--I6) + 01b-workflow-phase2.md (I7--I12).
      - Stop on INSUFFICIENT_METADATA (T.meta / T.ant).
-E3.  Pre-calibration:
-     - Read 10-precal-workflow.md -> run P1--P11 until
-       ms_workflow_status.missing_precal_steps == [] and
+E3.  Pre-calibration (and polarization feasibility gate):
+     - Read 10-precal-workflow.md -> run P1--P11 (pass pol_scope: off ONLY if
+       user explicitly requested Stokes I only; otherwise P6 checks T.pol_scope
+       feasibility) until ms_workflow_status.missing_precal_steps == [] and
        next_recommended_step == 'delay_bandpass_gain'.
+     - Feasibility outcome: if P6 returned pol_scope == on -> set stokes =
+       'IQUV'; if pol_scope == off -> set stokes = 'I' (if user explicitly
+       demanded stokes=IQUV, stop and ask whether Stokes I only is acceptable).
 E4.  Calibration:
      - Read 07-calibration-execution.md -> run C1--C14 until
        corrected_populated_target == True (read 07b-gaincal-recovery.md only on
        C8a/C13r failure; read 08-pband-specifics.md only at VLA P-band).
-E5.  Polarisation calibration (ONLY if stokes=IQUV and pol_scope == on):
+E5.  Polarisation calibration (ONLY when P6 passed feasibility: pol_scope == on):
      - Read 09-polcal-execution.md -> run L1--L8 until pol_applied_target == True.
 E6.  Post-calibration target spectrum gate (NEVER skip):
      - Run ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA',
@@ -101,9 +105,9 @@ E7.  Target imaging (Stokes I continuum):
 E8.  Optional self-calibration, IQUV continuum imaging, and report:
      - If DR >= 30, clean model, and MODEL_DATA verified -> Read 12-selfcal.md
        and run S1--S7 (one pass only; automatic rollback on divergence).
-     - If stokes=IQUV -> run 11-imaging.md A1--A14 with stokes='IQUV' (Phase A
-       hogbom seed -> Phase B/C multiscale, spw={SURVIVING_SPWS},
-       savemodel='none') on the accepted target prefix.
+     - If pol_scope == on (polcal ran) -> run 11-imaging.md A1--A14 with
+       stokes='IQUV' (Phase A hogbom seed -> Phase B/C multiscale,
+       spw={SURVIVING_SPWS}, savemodel='none') on the accepted target prefix.
      - Build final HTML report via report skill (ms_reduction_log render +
        ms_report).
 ```
@@ -115,7 +119,7 @@ E8.  Optional self-calibration, IQUV continuum imaging, and report:
 | 0. Import (ASDM only) | `00b-import.md` | `ms_verify_import`: `ms_valid == True`, `flag_file_exists == True`, `ready_for_preflag == True` |
 | 1. Inspect | `01-workflow.md` + `01b-workflow-phase2.md` | Field roles, SPWs, antennas, elevation, flagging baseline (`T.meta`, `T.ant`) |
 | 2. Precal | `10-precal-workflow.md` | `ms_workflow_status.missing_precal_steps == []` (`next_recommended_step == 'delay_bandpass_gain'`) |
-| 3. Calibrate (+ Polcal if IQUV) | `07-calibration-execution.md` (+ `09-polcal-execution.md`) | `ms_workflow_status.corrected_populated_target == True` (and `pol_applied_target == True` for IQUV) |
+| 3. Calibrate (+ Polcal when `pol_scope == on`) | `07-calibration-execution.md` (+ `09-polcal-execution.md`) | `ms_workflow_status.corrected_populated_target == True` (and `pol_applied_target == True` when `pol_scope == on`) |
 | 4. Postcal target spectrum gate | `13-postcal-rfi-flagging.md` (and `11-imaging.md` Step 0.5) | **NEVER SKIP:** `ms_spw_amp_severity` on continuum SPWs (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; `spw_noise_density_ratio` / `spw_rms_ratio` secondary). If failed, run `13-postcal-rfi-flagging.md` `R1`--`R6` (`<= 2` `rflag` rounds, never clip targets, never destructively flag whole SPWs, select `{SURVIVING_SPWS}`). |
 | 5. Image (+ Selfcal / IQUV) | `11-imaging.md` (+ `12-selfcal.md`) | **Read `11-imaging.md` BEFORE calling `ms_tclean`.** Phase A seed is never delivered; run masked Phase B passes (`A8`--`A11`) and Phase C / Stokes I `MODEL_DATA` pass (`A12`), quarantine rejected passes, and deliver ONLY a converged (`stopcode in (2, 8)`) masked science image. |
 

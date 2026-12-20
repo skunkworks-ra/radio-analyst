@@ -526,7 +526,7 @@ Finish with C14 (`ms_workflow_status({FULL_MS}, workdir)`).
 ## Next stage
 
 Once C14 passes:
-- Polarization in scope: Read `09-polcal-execution.md`.
+- If `precal` passed the polarization feasibility gate (`pol_scope == on`, not restricted to Stokes I): Read `09-polcal-execution.md`.
 - Continuum Stokes I imaging: check target spectrum (`13-postcal-rfi-flagging.md` if RFI fails `11-imaging.md` `T.spectrum`), then Read `11-imaging.md`.
 
 ---

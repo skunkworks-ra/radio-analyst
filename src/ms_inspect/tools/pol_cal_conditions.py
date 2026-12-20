@@ -289,16 +289,35 @@ def run(ms_path: str) -> dict:
     lat, lon, _height, arr_calls = _read_array_centre(ms_str)
     casa_calls.extend(arr_calls)
 
-    # --- Match fields against pol calibrator catalogue ---
+    # --- Read per-field intents once (for angle-cal ranking and intent fallback) ---
+    field_intents: dict[int, set[str]] = {}
+    try:
+        with open_msmd(ms_str) as msmd:
+            casa_calls.append("msmd.intentsforfield()")
+            for fid in field_ids:
+                try:
+                    field_intents[fid] = set(msmd.intentsforfield(fid))
+                except Exception:
+                    field_intents[fid] = set()
+    except Exception:
+        field_intents = {fid: set() for fid in field_ids}
+
+    # --- Match observed fields against pol calibrator catalogue ---
+    # Skip 0-scan unobserved FIELD rows (VLA SDMs routinely keep unused FIELD
+    # entries; picking one would mask an observed pol calibrator or fail solve).
     angle_cal_entry: PolCalEntry | None = None
     angle_cal_name: str | None = None
     angle_cal_field_id: int | None = None
+    angle_cal_rank: tuple | None = None
 
     leakage_cal_entry: PolCalEntry | None = None
     leakage_cal_field_id: int | None = None
     leakage_cal_name: str | None = None
 
     for fid, fname in zip(field_ids, field_names, strict=False):
+        n_field_scans = len(scan_midpoints.get(fid, []))
+        if n_field_scans == 0:
+            continue
         entry = lookup_pol(fname)
         if entry is None:
             continue
@@ -307,22 +326,21 @@ def run(ms_path: str) -> dict:
                 pol_properties_at_freq(entry, band_ghz) if not math.isnan(band_ghz) else None
             )
             entry_has_angle = entry_props is not None and entry_props.pol_angle_deg is not None
-            if angle_cal_entry is None:
-                take_angle = True
-            else:
-                cur_props = (
-                    pol_properties_at_freq(angle_cal_entry, band_ghz)
-                    if not math.isnan(band_ghz)
-                    else None
-                )
-                cur_has_angle = cur_props is not None and cur_props.pol_angle_deg is not None
-                take_angle = (entry_has_angle and not cur_has_angle) or (
-                    entry_has_angle == cur_has_angle and entry.category < angle_cal_entry.category
-                )
-            if take_angle:
+            intents = field_intents.get(fid, set())
+            has_pol_angle_intent = any("POL_ANGLE" in i for i in intents)
+            rank = (
+                1 if entry_has_angle else 0,
+                -ord(entry.category[0]) if entry.category else -ord("Z"),
+                1 if has_pol_angle_intent else 0,
+                1 if entry.stable_pa else 0,
+                1 if entry.variability_note is None else 0,
+                n_field_scans,
+            )
+            if angle_cal_rank is None or rank > angle_cal_rank:
                 angle_cal_entry = entry
                 angle_cal_name = fname
                 angle_cal_field_id = fid
+                angle_cal_rank = rank
         # A *dedicated* leakage calibrator only: role carries "leakage" and not
         # "angle". Every Category A angle standard also lists "leakage", so
         # accepting the first role match promotes 3C286 the moment it precedes
@@ -346,38 +364,30 @@ def run(ms_path: str) -> dict:
     # even when per-scan STATE-ID linkage is broken. Use it to rescue pol cal
     # identification when catalogue lookup finds nothing.
     if angle_cal_entry is None or leakage_cal_field_id is None:
-        with open_msmd(ms_str) as msmd:
-            casa_calls.append("msmd.intentsforfield() (pol cal intent fallback)")
-            for fid, fname in zip(field_ids, field_names, strict=False):
-                try:
-                    intents = set(msmd.intentsforfield(fid))
-                except Exception:
-                    intents = set()
-                if not intents:
-                    continue
-                if angle_cal_entry is None and any("POL_ANGLE" in i for i in intents):
-                    # Field has CALIBRATE_POL_ANGLE intent — treat as angle cal.
-                    # Look up in the pol catalogue using a substring match on the name.
-                    entry = lookup_pol(fname)
-                    if entry is not None and "angle" in entry.role:
-                        angle_cal_entry = entry
-                        angle_cal_name = fname
-                        angle_cal_field_id = fid
-                    else:
-                        warnings.append(
-                            f"Field '{fname}' has CALIBRATE_POL_ANGLE intent but is not in "
-                            "the pol calibrator catalogue — pol angle properties unavailable."
-                        )
-                if leakage_cal_field_id is None and any("POL_LEAKAGE" in i for i in intents):
-                    # Field has CALIBRATE_POL_LEAKAGE intent — use as leakage cal.
-                    # leakage_cal_entry stays None (no catalogue properties), but
-                    # PA spread is still computed from scan times.
-                    leakage_cal_field_id = fid
-                    leakage_cal_name = fname
+        for fid, fname in zip(field_ids, field_names, strict=False):
+            if len(scan_midpoints.get(fid, [])) == 0:
+                continue
+            intents = field_intents.get(fid, set())
+            if not intents:
+                continue
+            if angle_cal_entry is None and any("POL_ANGLE" in i for i in intents):
+                entry = lookup_pol(fname)
+                if entry is not None and "angle" in entry.role:
+                    angle_cal_entry = entry
+                    angle_cal_name = fname
+                    angle_cal_field_id = fid
+                else:
                     warnings.append(
-                        f"Leakage calibrator '{fname}' identified from CALIBRATE_POL_LEAKAGE "
-                        "intent; not in catalogue — using PA spread from scan times only."
+                        f"Field '{fname}' has CALIBRATE_POL_ANGLE intent but is not in "
+                        "the pol calibrator catalogue — pol angle properties unavailable."
                     )
+            if leakage_cal_field_id is None and any("POL_LEAKAGE" in i for i in intents):
+                leakage_cal_field_id = fid
+                leakage_cal_name = fname
+                warnings.append(
+                    f"Leakage calibrator '{fname}' identified from CALIBRATE_POL_LEAKAGE "
+                    "intent; not in catalogue — using PA spread from scan times only."
+                )
 
     # --- Pol properties of the angle calibrator at the observed frequency ---
     angle_frac_field = field(None, flag="UNAVAILABLE")

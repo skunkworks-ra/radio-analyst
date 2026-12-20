@@ -22,11 +22,11 @@ a workdir created before the stage log existed cannot be resumed here.
 
 With stokes='IQUV' the chain gains two steps between the target applycal and
 the first image, by the same presence rule: 'polcal' until a cross-hand delay
-(gaincal, gaintype KCROSS) and a leakage solve (polcal, poltype Df*) are
-recorded, then 'applycal_pol_target' until an applycal on the target MS records
-both kinds of table in pol_types. The solve kind comes from the keys the tools
-record, never from a filename. The position-angle solve (Xf) is reported when
-present but is not required.
+(gaincal, gaintype KCROSS), a leakage solve (polcal, poltype Df*), and an
+absolute EVPA solve (polcal, poltype Xf) are recorded, then
+'applycal_pol_target' until an applycal on the target MS records all three
+kinds of table in pol_types. The solve kind comes from the keys the tools
+record, never from a filename.
 
 The target steps count by field. An applycal, polarisation apply or postcal
 check on the target MS counts only for the fields its recorded ``field``
@@ -323,8 +323,10 @@ def _pol_state(
             if not _same_ms(e, target) or not _is_calflag_apply(e):
                 continue
             kinds = [str(k).lower() for k in m.get("pol_types") or []]
-            if any(k.startswith("kcross") for k in kinds) and any(
-                k.startswith("df") for k in kinds
+            if (
+                any(k.startswith("kcross") for k in kinds)
+                and any(k.startswith("df") for k in kinds)
+                and any(k.startswith("x") for k in kinds)
             ):
                 covered |= _fields_covered(m.get("field"), names) or set()
     order = (_POL_KCROSS, _POL_DTERMS, _POL_XF)
@@ -554,7 +556,11 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
     any_target_apply, target_applied, unreadable_apply = _target_applied(entries, p, names_, ids_)
     target_postcal_checked, unkeyed_postcal, _ = _target_postcal_checked(entries, p, names_, ids_)
     pol_solves_done, pol_applied_target, unkeyed = _pol_state(entries, p, names_, ids_)
-    pol_solved = _POL_KCROSS in pol_solves_done and _POL_DTERMS in pol_solves_done
+    pol_solved = (
+        _POL_KCROSS in pol_solves_done
+        and _POL_DTERMS in pol_solves_done
+        and _POL_XF in pol_solves_done
+    )
     cal_corrected = corrected_target if inplace_cal_mode else corrected_calibrators
     initial_bp_on_target = inplace_cal_mode and _initial_bandpass_on(entries, p)
     preflag_missing = _PREFLAG not in done or (

@@ -1481,3 +1481,71 @@ class TestMultiStokesResidualStats:
         assert d_qu["detection"]["value"] == "detection"
         assert d_qu["negative_to_peak_ratio"]["flag"] == "UNAVAILABLE"
         assert "multi-Stokes" in d_qu["negative_to_peak_ratio"]["note"]
+
+    def test_iquv_per_plane_flat_noise_avoids_pbcor_edge_amplification(self, tmp_path):
+        """Pure Gaussian Stokes V noise on .image.pbcor gets 1/PB edge amplification
+        (DR > 10), while flat_noise_dynamic_range from sibling .image stays near ~3-4."""
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        pbcor_dir = tmp_path / "vtest.image.pbcor"
+        flat_dir = tmp_path / "vtest.image"
+        pb_dir = tmp_path / "vtest.pb"
+        for d in (pbcor_dir, flat_dir, pb_dir):
+            d.mkdir()
+
+        rng = np.random.default_rng(7)
+        shape = (40, 40, 4, 1)
+        flat_arr = rng.normal(0.0, 1.0e-4, size=shape)
+        flat_arr[20, 20, 0, 0] = 0.05  # Stokes I signal
+        # Radial PB tapering from 1.0 at center to 0.1 at corner
+        yy, xx = np.mgrid[:40, :40]
+        r = np.hypot(yy - 20.0, xx - 20.0)
+        pb_2d = np.clip(1.0 - 0.9 * (r / r.max()), 0.10, 1.0)
+        pb_arr = np.broadcast_to(pb_2d[:, :, None, None], shape).copy()
+        # Inject a 2.5-sigma thermal noise sample at the PB=0.10 corner in Stokes V
+        flat_arr[0, 0, 3, 0] = 2.5e-4
+        pbcor_arr = flat_arr / pb_arr  # At (0,0), 2.5e-4 / 0.10 = 2.5e-3 (10x!)
+
+        def _csys():
+            c = MagicMock()
+            c.stokes.return_value = ["I", "Q", "U", "V"]
+            c.findcoordinate.side_effect = lambda k: (
+                {"return": True, "pixel": [2]}
+                if k == "stokes"
+                else ({"return": True, "pixel": [3]} if k == "spectral" else {"return": False})
+            )
+            return c
+
+        arrays = {
+            "vtest.image.pbcor": pbcor_arr,
+            "vtest.image": flat_arr,
+            "vtest.pb": pb_arr,
+        }
+
+        def fake_open(path):
+            arr = arrays[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = _csys
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with (
+            patch.object(image_stats, "open_image", side_effect=fake_open),
+            fake_open(str(pbcor_dir)) as ia_pbcor,
+        ):
+            planes = image_stats._per_plane_stats(
+                ia_pbcor, [], [], image_path=str(pbcor_dir), pb_level=0.1
+            )
+
+        by_stokes = {p["stokes"]: p for p in planes}
+        v_plane = by_stokes["V"]
+        # PB-corrected V DR is inflated by 1/PB edge noise (> 10),
+        # while flat-noise V DR stays cleanly below 5.
+        assert v_plane["dynamic_range"] > 10.0
+        assert v_plane["flat_noise_dynamic_range"] < 5.0
+        assert abs(v_plane["flat_noise_peak_jy"]) < 5.0e-4

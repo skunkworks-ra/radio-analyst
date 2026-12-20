@@ -257,3 +257,87 @@ def test_band_centre_prefers_full_stokes_science_spws_over_setup_spw0(tmp_path):
 
     assert len(calls) >= 1
     assert 1.5 <= ghz <= 1.7  # L-band science median (~1.6 GHz), NOT X-band 8.5 GHz!
+
+
+def test_pol_cal_conditions_skips_zero_scan_fields_and_prefers_3c286(tmp_path):
+    """0-scan FIELD rows must be skipped; among observed Cat A angle cals,
+    prefer CALIBRATE_POL_ANGLE intent, stable_pa=True (3C286), and non-flaring."""
+    from unittest.mock import MagicMock, patch
+
+    from ms_inspect.tools import pol_cal_conditions
+
+    ms_dir = tmp_path / "multi_angle.ms"
+    ms_dir.mkdir()
+    (ms_dir / "table.info").write_text("Type = Measurement Set\n")
+
+    # fid 0: 3C48 (0 scans, unobserved SDM leftover)
+    # fid 1: 3C138 (2 scans, flaring K/Ka/Q note, no POL_ANGLE intent)
+    # fid 2: 3C286 (1 scan, stable_pa=True, CALIBRATE_POL_ANGLE intent)
+    names = ["3C48", "3C138", "3C286"]
+    coords = [(0.42, 0.58), (1.40, 0.29), (3.54, 0.53)]
+    scan_midpoints = {1: [5.1e9, 5.1e9 + 600.0], 2: [5.1e9 + 1200.0]}
+
+    msmd_mock = MagicMock()
+    msmd_mock.__enter__.return_value = msmd_mock
+    msmd_mock.intentsforfield.side_effect = lambda fid: (
+        ["CALIBRATE_POL_ANGLE#ON_SOURCE"] if fid == 2 else ["CALIBRATE_FLUX#ON_SOURCE"]
+    )
+
+    with (
+        patch.object(pol_cal_conditions, "_read_band_centre_ghz", return_value=(6.0, [])),
+        patch.object(
+            pol_cal_conditions,
+            "_read_fields",
+            return_value=(names, coords, scan_midpoints, []),
+        ),
+        patch.object(
+            pol_cal_conditions, "_read_array_centre", return_value=(34.08, -107.62, 2124.0, [])
+        ),
+        patch.object(pol_cal_conditions, "open_msmd", return_value=msmd_mock),
+    ):
+        res = pol_cal_conditions.run(str(ms_dir))
+
+    ang = res["data"]["pol_angle_calibrator"]
+    assert ang["available"] is True
+    assert ang["field_name"] == "3C286"
+    assert ang["source"] == "3C286"
+
+
+def test_correlator_config_ignores_unreferenced_polarization_rows(tmp_path):
+    """A 2-corr split MS whose POLARIZATION subtable still holds an unreferenced
+    4-corr row must report full_stokes=False."""
+    from unittest.mock import MagicMock, patch
+
+    from ms_inspect.tools import spectral
+
+    ms_dir = tmp_path / "split_2corr.ms"
+    ms_dir.mkdir()
+    (ms_dir / "table.info").write_text("Type = Measurement Set\n")
+    (ms_dir / "POLARIZATION").mkdir()
+    (ms_dir / "DATA_DESCRIPTION").mkdir()
+
+    msmd_mock = MagicMock()
+    msmd_mock.__enter__.return_value = msmd_mock
+    msmd_mock.fieldnames.return_value = ["SRC"]
+    msmd_mock.scannumbers.return_value = [1]
+    msmd_mock.nspw.return_value = 1
+    msmd_mock.timesforscan.return_value = [5.1e9, 5.1e9 + 10.0, 5.1e9 + 20.0]
+
+    with (
+        patch.object(
+            spectral,
+            "_read_polarization_table",
+            return_value=({0: [5, 8], 1: [5, 6, 7, 8]}, []),
+        ),
+        patch.object(
+            spectral,
+            "_read_data_description_table",
+            return_value=({0: (0, 0)}, []),
+        ),
+        patch.object(spectral, "open_msmd", return_value=msmd_mock),
+    ):
+        res = spectral.run_correlator_config(str(ms_dir))
+
+    assert res["data"]["full_stokes"]["value"] is False
+    assert res["data"]["polarization_basis"]["value"] == "circular"
+    assert any("unreferenced" in w for w in res["warnings"])

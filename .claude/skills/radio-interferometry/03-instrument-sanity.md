@@ -93,11 +93,13 @@ So does the position-angle solve (`Xf`).
 
 ### Coverage (sky-frame PA range), for a `Df+QU` solve only
 
-Coverage is a continuum, not a pass mark. `09-polcal-execution.md` `T.pa_coverage`
+Coverage is a continuum, not a pass mark, but below 30 deg the D-term / source-QU
+separation becomes strongly degenerate. `09-polcal-execution.md` `T.pa_coverage`
 (under "Thresholds") gives what each range supports and what to say about the
-result: ≥ 60° well conditioned (≥ 120° robust), 30–60° usable, 10–30° marginal,
-< 10° degenerate. Below 60°, prefer a zero-pol (`leakage_zero_pol`) source from
-`leakage_cal_candidates` if the observation has one.
+result: >= 60 deg well conditioned (>= 120 deg robust), 30--60 deg usable
+(percent-level caveat), < 30 deg infeasible / degenerate (Stokes I only). Below
+60 deg, prefer a zero-pol (`leakage_zero_pol`) source from `leakage_cal_candidates`
+if the observation has one.
 
 ### Equatorial mounts (WSRT, some older arrays)
 

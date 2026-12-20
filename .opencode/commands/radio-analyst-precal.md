@@ -13,6 +13,7 @@ allowed-tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status,
                mcp__plugin_radio-analyst_ms-modify__ms_setjy,
                mcp__plugin_radio-analyst_ms-inspect__ms_pol_cal_conditions,
                mcp__plugin_radio-analyst_ms-inspect__ms_correlator_config,
+               mcp__plugin_radio-analyst_ms-inspect__ms_spectral_window_list,
                mcp__plugin_radio-analyst_ms-modify__ms_setjy_polcal,
                mcp__plugin_radio-analyst_ms-inspect__ms_verify_model,
                mcp__plugin_radio-analyst_ms-inspect__ms_verify_caltables,
@@ -26,7 +27,7 @@ allowed-tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status,
 
 Run pre-calibration on this MS: $ARGUMENTS
 Follow the bundle "Precal algorithm" (P1--P11) step by step; every rule and number is in its "Thresholds" table.
-Args: MS path, `workdir=<dir>`, `online_flags=<path>|none` (`none` = no ASDM flags, expected), optional `pol_scope: off`, `spw:`, `do_split: false`, `manual_flux:`, plus INSPECT HANDOFF lines (`intents_present`, `cal_fields`, `bp_field`, `bp_cal_min_elevation_deg`, `bp_field_centre_ghz`). STOP if `workdir` or `online_flags` is missing.
+Args: MS path, `workdir=<dir>`, `online_flags=<path>|none` (`none` = no ASDM flags, expected), optional `pol_scope: off` / `stokes=I` (explicit Stokes I only; omit to run `P6` polarization feasibility gate), `spw:`, `do_split: false`, `manual_flux:`, plus INSPECT HANDOFF lines (`intents_present`, `cal_fields`, `bp_field`, `bp_cal_min_elevation_deg`, `bp_field_centre_ghz`). STOP if `workdir` or `online_flags` is missing.
 
 If your task prompt contains `SKILL EXCERPT FILE:` lines, Read each named file once before starting and do not load the skill. Otherwise load `radio-interferometry` (`radio-analyst:radio-interferometry`) and Read only `bundles/precal.md`.
 

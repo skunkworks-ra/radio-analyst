@@ -95,7 +95,7 @@ They are used for:
    instrumental R-L phase offset, only a zero-pol calibrator (`leakage_zero_pol`)
    uses `poltype='Df'` without PA coverage; any polarized calibrator (including
    3C286/3C138) solved before `Xf` requires circular-basis `poltype='Df+QU'` with
-   `>= 3` scans and `pa_spread_deg >= 10 deg` (`09-polcal-execution.md`).
+   `>= 3` scans and `pa_spread_deg >= 30 deg` (`09-polcal-execution.md`).
 
 ### 3C48 at S-band (2–4 GHz)
 3C48 has low but usable linear polarisation at S-band and above, and is commonly
@@ -247,7 +247,7 @@ In a standard VLA L-band/S-band/C-band reduction:
 7. `gaincal(gaintype='KCROSS')` → cross-hand delay from angle cal
 8. `polcal(poltype='Df')` on a zero-pol leakage cal (`leakage_zero_pol`, no PA
    coverage needed), or circular-basis `poltype='Df+QU'` on a polarized or
-   unknown-pol source (`>= 3` scans, `pa_spread_deg >= 10 deg`)
+   unknown-pol source (`>= 3` scans, `pa_spread_deg >= 30 deg`)
 9. `polcal(poltype='Xf')` → absolute PA from 3C286 or 3C138 (or 3C48 at S-band)
 10. `applycal(parang=True)` → apply all tables with parallactic angle correction
 

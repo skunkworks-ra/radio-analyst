@@ -23,6 +23,7 @@ tools:
   ms-modify_ms_setjy: true
   ms-inspect_ms_pol_cal_conditions: true
   ms-inspect_ms_correlator_config: true
+  ms-inspect_ms_spectral_window_list: true
   ms-modify_ms_setjy_polcal: true
   ms-inspect_ms_verify_model: true
   ms-inspect_ms_verify_caltables: true
@@ -50,6 +51,7 @@ permission:
   ms-modify_ms_setjy: allow
   ms-inspect_ms_pol_cal_conditions: allow
   ms-inspect_ms_correlator_config: allow
+  ms-inspect_ms_spectral_window_list: allow
   ms-modify_ms_setjy_polcal: allow
   ms-inspect_ms_verify_model: allow
   ms-inspect_ms_verify_caltables: allow

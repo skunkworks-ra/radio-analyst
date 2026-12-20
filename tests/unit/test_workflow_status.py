@@ -405,7 +405,11 @@ def _dterms(workdir, poltype="Df"):
     _log(workdir, "polcal", product="/w/dterms.D", measurement={"poltype": poltype})
 
 
-def _pol_apply(workdir, ms, pol_types=("Kcross", "Df")):
+def _xf(workdir):
+    _log(workdir, "polcal", product="/w/polangle.X", measurement={"poltype": "Xf"})
+
+
+def _pol_apply(workdir, ms, pol_types=("Kcross", "Df", "Xf")):
     _log(
         workdir,
         "applycal",
@@ -534,11 +538,15 @@ def test_iquv_with_no_pol_solve_asks_for_polcal(fake_ms, monkeypatch):
     assert data["pol_applied_target"]["value"] is False
 
 
-def test_iquv_needs_both_kcross_and_dterms(fake_ms, monkeypatch):
+def test_iquv_needs_kcross_dterms_and_xf(fake_ms, monkeypatch):
     ms, workdir = fake_ms
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "polcal"
+    _dterms(workdir, "Df+QU")
+    data = _run(ms, workdir, "IQUV")["data"]
+    assert data["polcal_solves_completed"] == ["Kcross", "Df"]
+    assert data["next_recommended_step"] == "polcal"
 
 
 def test_iquv_with_solves_asks_for_the_pol_apply(fake_ms, monkeypatch):
@@ -546,8 +554,9 @@ def test_iquv_with_solves_asks_for_the_pol_apply(fake_ms, monkeypatch):
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir, "Df+QU")
+    _xf(workdir)
     data = _run(ms, workdir, "IQUV")["data"]
-    assert data["polcal_solves_completed"] == ["Kcross", "Df"]
+    assert data["polcal_solves_completed"] == ["Kcross", "Df", "Xf"]
     assert data["next_recommended_step"] == "applycal_pol_target"
 
 
@@ -556,6 +565,7 @@ def test_iquv_pol_apply_on_the_target_reaches_first_image(fake_ms, monkeypatch):
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
+    _xf(workdir)
     _pol_apply(workdir, ms)
     data = _run(ms, workdir, "IQUV")["data"]
     assert data["pol_applied_target"]["value"] is True
@@ -574,6 +584,7 @@ def test_iquv_pol_apply_on_calibrators_ms_does_not_count(fake_ms, monkeypatch):
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
+    _xf(workdir)
     _pol_apply(workdir, workdir / "calibrators.ms")
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
 
@@ -583,27 +594,31 @@ def test_iquv_pol_apply_matches_the_target_through_a_symlink(fake_ms, monkeypatc
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
+    _xf(workdir)
     link = tmp_path / "link.ms"
     link.symlink_to(ms)
     _pol_apply(workdir, link)
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "postcal_target_rfi"
 
 
-def test_iquv_apply_without_dterms_table_does_not_count(fake_ms, monkeypatch):
+def test_iquv_apply_without_dterms_or_xf_table_does_not_count(fake_ms, monkeypatch):
     ms, workdir = fake_ms
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
+    _xf(workdir)
     _pol_apply(workdir, ms, pol_types=("Kcross",))
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
+    _pol_apply(workdir, ms, pol_types=("Kcross", "Df"))
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
 
 
-def test_iquv_xf_is_reported_but_not_required(fake_ms, monkeypatch):
+def test_iquv_xf_is_required_in_solves_and_applycal(fake_ms, monkeypatch):
     ms, workdir = fake_ms
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
-    _log(workdir, "polcal", product="/w/polangle.X", measurement={"poltype": "Xf"})
+    _xf(workdir)
     _pol_apply(workdir, ms, pol_types=("Kcross", "Df", "Xf"))
     data = _run(ms, workdir, "IQUV")["data"]
     assert data["polcal_solves_completed"] == ["Kcross", "Df", "Xf"]
@@ -848,9 +863,10 @@ def test_iquv_pol_apply_on_calibrator_field_only_does_not_count(fake_ms, monkeyp
     _apply(workdir, ms, "T")
     _kcross(workdir)
     _dterms(workdir)
-    _apply(workdir, ms, "J1331+3030", pol_types=("Kcross", "Df"))
+    _xf(workdir)
+    _apply(workdir, ms, "J1331+3030", pol_types=("Kcross", "Df", "Xf"))
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
-    _apply(workdir, ms, "T", pol_types=("Kcross", "Df"))
+    _apply(workdir, ms, "T", pol_types=("Kcross", "Df", "Xf"))
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "postcal_target_rfi"
 
 

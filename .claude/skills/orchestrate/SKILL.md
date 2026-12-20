@@ -2,10 +2,12 @@
 name: orchestrate
 description: >
   Orchestrate a continuum reduction of one CASA Measurement Set (or raw ASDM/SDM),
-  Stokes I by default or IQUV on request: optional import, inspect, precal,
-  calibrate, polcal (IQUV only), pre-imaging target RFI triage / postcal, image,
-  each run by its own stage agent, each checked here before the next starts.
-  Invoke when asked to orchestrate a reduction, or to run the stages with stage agents.
+  using polarization feasibility as the gate (full-Stokes IQUV whenever calibrators
+  support it, else Stokes I; or explicit stokes=I / stokes=IQUV): optional import,
+  inspect, precal, calibrate, polcal (when feasible), pre-imaging target RFI triage
+  / postcal, image, each run by its own stage agent, each checked here before the
+  next starts. Invoke when asked to orchestrate a reduction, or to run the stages
+  with stage agents.
 allowed-tools: Agent,
                Read,
                mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status,
@@ -31,8 +33,10 @@ allowed-tools: Agent,
 
 ## Purpose
 
-Coordinate a continuum reduction of one CASA MS (or raw ASDM/SDM), `stokes=I`
-by default or `stokes=IQUV` on request. Stage subagents execute CASA scripts;
+Coordinate a continuum reduction of one CASA MS (or raw ASDM/SDM), using the
+`precal` polarization feasibility gate (`T.pol_scope`): run full-Stokes `IQUV`
+whenever the MS has the required calibrators, otherwise stay Stokes `I` (or
+honor explicit `stokes=I` / `stokes=IQUV`). Stage subagents execute CASA scripts;
 this orchestrator never runs CASA, Bash, or direct file writes -- its only write
 tools are `ms_record_stage_decision` (after every stage attempt) and `ms_report`
 (at the end). "Orchestrator algorithm" drives every transition; the tables below
@@ -51,7 +55,9 @@ values from a stage handoff on trust).
 O1.  Validate arguments and session context:
      - Require workdir= AND either (<ms_path> + online_flags=<path>|none) OR
        sdm_path=<asdm_dir>. If missing -> stop and ask.
-     - Set {STOKES} = explicit stokes= ('I' or 'IQUV'), default 'I'.
+     - Set {STOKES_REQ} = explicit stokes= ('I' or 'IQUV'), or 'auto' if
+       omitted (when 'auto', Stage 2 precal's feasibility gate T.pol_scope sets
+       {STOKES} = 'IQUV' if feasible else 'I'). Set {STOKES} = 'I' initially.
      - Record all explicit user constraints verbatim (field, spw, spw_mode,
        cell, imsize, deconvolver, pblimit, pbmask, nsigma, cube_width,
        free-form constraints) and find python: and run_step: once from session
@@ -78,13 +84,21 @@ O3.  Stage 1 -- inspect:
      - Call ms_record_stage_decision(seq+=1, stage="inspect", try=k, ...).
      - Fail (try < 5) -> retry O3 with named change; else -> O11 (stop_ask_user).
 
-O4.  Stage 2 -- precal:
+O4.  Stage 2 -- precal (and polarization feasibility gate):
      - Invoke radio-analyst:precal-stage (Stage table row 2 + {ri}/bundles/precal.md;
-       pass pol_scope: off when {STOKES} == 'I', omit when {STOKES} == 'IQUV').
-     - Run Section 2 check table. When {STOKES} == 'IQUV', also
-       Read({orch}/checks-polcal-iquv.md) and run its Stage 2 pol_scope check
-       (if pol_scope: off -> stop_ask_user asking whether Stokes I only is
-       acceptable).
+       pass pol_scope: off ONLY when {STOKES_REQ} == 'I'; omit when
+       {STOKES_REQ} in ('auto', 'IQUV') so precal evaluates T.pol_scope).
+     - Run Section 2 check table. When {STOKES_REQ} != 'I', also
+       Read({orch}/checks-polcal-iquv.md) and run its Stage 2 feasibility check
+       (verify handoff pol_scope/angle_cal against ms_pol_cal_conditions({cal})
+       and ms_spectral_window_list({cal})):
+       * Verified pol_scope: on (angle_cal != none) -> set {STOKES} = 'IQUV'.
+       * Verified pol_scope: off and {STOKES_REQ} == 'auto' -> set {STOKES} =
+         'I' (record missing calibrator prerequisite in reason and final
+         caveats; continue Stokes I without stopping).
+       * Verified pol_scope: off and {STOKES_REQ} == 'IQUV' -> stop_ask_user
+         asking whether a Stokes I only reduction is acceptable.
+       * Handoff contradicts measured T.pol_scope or line missing -> stop.
      - Call ms_record_stage_decision(seq+=1, stage="precal", try=k, ...).
      - Any Section 2 fail -> go to O11 (stop_ask_user; precal cannot re-run
        without undoing flags).
@@ -185,11 +199,13 @@ O10. Stage 6 -- image_iquv (ONLY when {STOKES} == 'IQUV'):
      - Invoke radio-analyst:image-stage (Stage table row 6 + {ri}/bundles/image.md;
        stokes: IQUV, imagename: {ACCEPTED_I_PREFIX}_iquv, spw: {EFFECTIVE_SPW},
        plus user constraints).
-     - Run Section 4 steps 1--3 & 5 (Stokes-I-only T.gates rows return
-       UNAVAILABLE on IQUV and do not apply; if a remaining non-input T.gates
-       row fails on Stage 6, stop_ask_user -- never re-enter Stage 4
-       noise-ladder.md or Stage 5 selfcal), then Read({orch}/checks-polcal-iquv.md)
-       and run its Stage 6 table + PNG review.
+     - Run Section 4 hygiene + input-geometry checks (converged == True,
+       stopcode in (2, 8), masked pass, edge_pb_max < 0.02, fov,
+       pixels_per_beam_minor >= 2.5 -- do NOT re-fail Stage 6 on Stokes-I
+       thermal/deconvolution residual gates already handled by Stage 4/5 or
+       wideband nterms=1 vs mtmfs; record Stokes-I residuals in caveats), then
+       Read({orch}/checks-polcal-iquv.md) and run its Stage 6 table (Q/U/V
+       residual RMS, flat-noise Stokes V leakage, PNG review).
      - Call ms_record_stage_decision(seq+=1, stage="image_iquv", try=k, ...).
      - Retryable hygiene/stopcode (1, 5, 6), ms_image_stats failure, or
        input-fix fail (try <= 3) -> retry O10 with named change; terminal fail
@@ -230,13 +246,13 @@ Invoke each stage with the `Agent` tool (`subagent_type` as named; in OpenCode, 
 |---|---|---|---|
 | 0 | import (when starting from `sdm_path`) | `radio-analyst:import-stage` | `sdm_path=<asdm_dir> workdir=<workdir>` (plus `ms_name:`, `spw:`, or `spw_mode: continuum\|all` if requested) |
 | 1 | inspect | `radio-analyst:inspect-stage` | `<ms_path>` |
-| 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` when `stokes=I` (omit when `stokes=IQUV` so precal decides), plus explicit user `spw:` if requested and NOT already split by Stage 0 `import-stage` (orchestrated runs always split `calibrators.ms`) |
+| 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` ONLY when user requested `stokes=I` (omit when `stokes` omitted or `stokes=IQUV` so precal checks `T.pol_scope` feasibility), plus explicit user `spw:` if requested and NOT already split by Stage 0 `import-stage` (orchestrated runs always split `calibrators.ms`) |
 | 3 | calibrate | `radio-analyst:calibrate-stage` | `<ms_path> workdir=<workdir>` (plus explicit user `spw:` if requested and NOT already split by Stage 0) |
 | 3b | polcal (`stokes=IQUV` only) | `radio-analyst:polcal-stage` | `<ms_path> workdir=<workdir>`, `angle_cal: <the precal handoff's angle_cal>` (plus any user `spw:` if not already split by Stage 0 / `constraints:`) |
 | 3c | postcal (pre-imaging, when Section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw (if not split in Stage 0) or "">`, `force_rflag: true` |
 | 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`, plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 | 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw (if not split in Stage 0) or "">`, `force_rflag: true` |
-| 5 | selfcal (when noise-ladder N7 routes here) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`; with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, and polangle.X if solved, full paths>` |
+| 5 | selfcal (when noise-ladder N7 routes here) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`; with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, polangle.X full paths>` |
 | 6 | image, IQUV continuum (`stokes=IQUV` only, last) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <accepted Stokes I prefix>_iquv` (`<prefix>_sc1_iquv` if Stage 5 improved DR without rollback, else `<Stage 4 delivered prefix>_iquv`), `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`, plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 
 ---
@@ -275,14 +291,14 @@ Extract `bp_field_centre_ghz` directly from `ms_field_list({ms})` (`observing_fr
 
 ### 2. precal (`10-precal-workflow.md` Precal algorithm & Thresholds)
 
-Precal cannot re-run on the same MS without undoing flags; any failing row stops. When `stokes=IQUV`, also `Read({orch}/checks-polcal-iquv.md)` Stage 2.
+Precal cannot re-run on the same MS without undoing flags; any failing row stops. Unless user explicitly requested `stokes=I`, also `Read({orch}/checks-polcal-iquv.md)` Stage 2 to verify the polarization feasibility gate and set `{STOKES}` (`'IQUV'` if feasible, else `'I'`).
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
 | `gain_curves.gc` valid (`T.priorcals`) | `ms_verify_priorcals({cal}, workdir)` `tables[].valid` | true | stop |
 | `opacities.opac` valid when `bp_field_centre_ghz >= 18` (`T.priorcals`) | same | true | stop |
 | Initial bandpass caltables present (`P9`) | `ms_verify_caltables({cal}, init_gain_table={workdir}/init_gain.g, bp_table={workdir}/BP0.b)` `caltables_valid` | true | stop |
-| Bandpass model not 1 Jy default (`T.model`) | `ms_verify_model({cal}, field=bp_field)` `per_field[].status` and `note`; with `pol_scope: on` and `angle_cal != none`, `field=<bp_field>,<angle_cal>` and `polcal_fields=<angle_cal>` | not default, or default with `ms_workflow_status({ms}, workdir)` `initial_rflag_mode == 'skipped_no_model'` (`P10`); when `angle_cal != none`, cross-hands present | stop |
+| Bandpass model not 1 Jy default (`T.model`) | `ms_verify_model({cal}, field=bp_field)` `per_field[].status` and `note`; with `pol_scope: on`, `field=<bp_field>,<angle_cal>` and `polcal_fields=<angle_cal>` | not default, or default with `ms_workflow_status({ms}, workdir)` `initial_rflag_mode == 'skipped_no_model'` (`P10`); when `pol_scope: on`, cross-hands present on `angle_cal` | stop |
 | Pre-calibration complete (`T.done`) | `ms_workflow_status({ms}, workdir)` `missing_precal_steps`, `next_recommended_step` | `[]` and `delay_bandpass_gain` | stop |
 
 ### 3. calibrate (`07-calibration-execution.md` `T.gate` / `T.ant_intersection`; `11-imaging.md` `Step 0.5` / `T.coherence`)
@@ -374,7 +390,7 @@ When verified, accept Stage 4's prefix (do **not** retry). With `stokes=IQUV`, a
 
 ### 6. image, IQUV continuum (`stokes=IQUV` only)
 
-Apply Section 4 steps 1--3 and 5 to Stage 6's delivered prefix (Stokes-I-only `T.gates` rows return `UNAVAILABLE` and do not apply; any other non-input `T.gates` failure -> `stop_ask_user`, never re-entering Stage 4 `noise-ladder.md` or Stage 5 `selfcal`), then `Read({orch}/checks-polcal-iquv.md)` Stage 6 table and PNG review.
+Apply Section 4 hygiene (`converged == True`, `stopcode in (2, 8)`, masked pass) and input-geometry (`edge_pb_max < 0.02`, `fov`, `pixels_per_beam_minor >= 2.5`) checks to Stage 6's delivered prefix (do **not** re-fail Stage 6 on Stokes-I `residual_*` thermal/deconvolution gates already settled in Stages 4--5 or affected by wideband `nterms=1` vs `mtmfs`; record Stokes-I residuals in caveats), then `Read({orch}/checks-polcal-iquv.md)` Stage 6 table (Q/U/V `residual_rms_jy`, flat-noise Stokes V leakage, PNG review).
 
 ---
 

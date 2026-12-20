@@ -387,9 +387,12 @@ def _per_plane_stats(
                         entry["peak_jy"] = round(peak_v, 9)
                         entry["dynamic_range"] = round(dr, 1) if dr is not None else None
                         entry["detection"] = _classify_detection(dr)
+                        entry["flat_noise_rms_jy"] = None
+                        entry["flat_noise_peak_jy"] = None
+                        entry["flat_noise_dynamic_range"] = None
                         planes_pb.append(entry)
-                    # Release primary image buffer before reading .residual so large
-                    # multi-Stokes cubes never hold img_pix and res_pix simultaneously.
+                    # Release primary image buffer before reading .residual / flat-noise .image
+                    # so large multi-Stokes cubes never hold two full cubes simultaneously.
                     plane_img = None
                     img_pix = None
                     if residual_path.exists():
@@ -419,11 +422,62 @@ def _per_plane_stats(
                                     f"Sibling residual shape {res_pix.shape} does not match "
                                     f"image shape {tuple(shape)}; skipping per-plane residual_rms_jy."
                                 )
+                            res_pix = None
                         except Exception as exc:
                             warnings.append(
                                 f"Could not read sibling residual ({residual_path.name}) for "
                                 f"per-plane residual_rms_jy: {exc}"
                             )
+                    flat_path = _sibling_flat_image(image_path)
+                    if flat_path is not None:
+                        try:
+                            with open_image(str(flat_path)) as ia_flat:
+                                flat_pix = np.asarray(ia_flat.getchunk(), dtype=float)
+                            if flat_pix.shape == tuple(shape):
+                                casa_calls.append(
+                                    f"ia.getchunk() on {flat_path.name} where "
+                                    f"{pb_path.name} >= {pb_level} [per-plane flat-noise]"
+                                )
+                                for entry, combo in zip(planes_pb, combos, strict=True):
+                                    sl = (slice(None), slice(None), *combo)
+                                    plane_flat = flat_pix[sl]
+                                    plane_pb = pb_bcast[sl]
+                                    fvals = plane_flat[
+                                        (plane_pb >= pb_level) & np.isfinite(plane_flat)
+                                    ]
+                                    if fvals.size > 0:
+                                        fmed = float(np.median(fvals))
+                                        frms = _MAD_TO_SIGMA * float(
+                                            np.median(np.abs(fvals - fmed))
+                                        )
+                                        fpeak = _select_peak(
+                                            float(np.max(fvals)),
+                                            float(np.min(fvals)),
+                                            entry.get("stokes"),
+                                        )
+                                        fdr = abs(fpeak) / frms if frms > 0 else None
+                                        entry["flat_noise_rms_jy"] = round(frms, 9)
+                                        entry["flat_noise_peak_jy"] = round(fpeak, 9)
+                                        entry["flat_noise_dynamic_range"] = (
+                                            round(fdr, 1) if fdr is not None else None
+                                        )
+                            else:
+                                warnings.append(
+                                    f"Sibling flat-noise image shape {flat_pix.shape} does not "
+                                    f"match image shape {tuple(shape)}; skipping per-plane "
+                                    "flat_noise stats."
+                                )
+                            flat_pix = None
+                        except Exception as exc:
+                            warnings.append(
+                                f"Could not read sibling flat-noise image ({flat_path.name}) for "
+                                f"per-plane flat_noise stats: {exc}"
+                            )
+                    else:
+                        for entry in planes_pb:
+                            entry["flat_noise_rms_jy"] = entry["rms_jy"]
+                            entry["flat_noise_peak_jy"] = entry["peak_jy"]
+                            entry["flat_noise_dynamic_range"] = entry["dynamic_range"]
                     return planes_pb
                 warnings.append(
                     f"Sibling PB shape {pb_pix.shape} incompatible with image shape "

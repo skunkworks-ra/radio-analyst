@@ -19,7 +19,7 @@ allowed-tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status,
 ---
 
 Run single-pass phase-only self-calibration on this MS: $ARGUMENTS
-Args: MS path, `workdir=<dir>`, `imagename=<prefix>` (its `tclean` entry is in `<workdir>/stage_log.jsonl`), optional `spw: <surviving_spws>`, optional `pol_tables: <kcross.K, dterms.D, and polangle.X if solved>`.
+Args: MS path, `workdir=<dir>`, `imagename=<prefix>` (its `tclean` entry is in `<workdir>/stage_log.jsonl`), optional `spw: <surviving_spws>`, optional `pol_tables: <kcross.K, dterms.D, polangle.X>`.
 
 If your task prompt contains `SKILL EXCERPT FILE:` lines, Read each named file once before starting and do not load the skill. Otherwise load `radio-interferometry` (`radio-analyst:radio-interferometry`) and Read only `bundles/selfcal.md`.
 

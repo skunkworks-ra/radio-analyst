@@ -63,8 +63,8 @@ S1.  Verify prerequisites and extract prior state (Step 1):
          [], {BASE_INTERP} = [], {BASE_SPWMAP} = [], {POL_TABLES} = [],
          {PARANG} = False.
        * Else: set {PARANG} = True. If pol_tables: arg is supplied, set
-         {POL_TABLES} to those paths in order [kcross.K, dterms.D, polangle.X
-         (if solved)]; else keep any pol tables already in {BASE_GAINTABLE}.
+         {POL_TABLES} to those paths in order [kcross.K, dterms.D, polangle.X];
+         else keep any pol tables already in {BASE_GAINTABLE}.
          Strip any existing pol tables (kcross.K / dterms.D / polangle.X) and
          their aligned gainfield / interp / spwmap entries from
          {BASE_GAINTABLE}, then append {POL_TABLES} once with gainfield='',
@@ -300,7 +300,7 @@ for `field`, `spw`, `refant`, `gaintable`, `gainfield`, `interp`, and
 | `{IS_PRECAL_SPLIT}`, `{PARANG}` | `S1` `stage_log.jsonl` | `{IS_PRECAL_SPLIT}` True on `DATA`-only split MS (`{PARANG} = False`); else False (`{PARANG} = True`) |
 | `{PRIORCALS}` | `ms_verify_priorcals({CAL_MS}, {WORKDIR})` | `priorcals_list` (`[]` on `{IS_PRECAL_SPLIT}`) |
 | `{BASE_GAINTABLE}`, `{BASE_GAINFIELD}`, `{BASE_INTERP}`, `{BASE_SPWMAP}`, `{BASE_POL_TYPES}` | `Read({WORKDIR}/stage_log.jsonl)` + `pol_tables:` arg | complete prior target calibration stack from the latest completed `applymode='calflag'` target `applycal` on `{VIS}` (`{PRIORCALS}` + `delay.K` + `bandpass.B` + `{FINAL_GAIN_TABLE}` + deduplicated `{POL_TABLES}`; `[]` on `{IS_PRECAL_SPLIT}`) |
-| `{POL_TABLES}` | `pol_tables:` arg or `{BASE_GAINTABLE}` | `[kcross.K, dterms.D]` (+ `polangle.X` if solved) when `stokes=IQUV`, else `[]` |
+| `{POL_TABLES}` | `pol_tables:` arg or `{BASE_GAINTABLE}` | `[kcross.K, dterms.D, polangle.X]` when `stokes=IQUV`, else `[]` |
 | `{REFANT}`, `{PRIOR_REFANT}`, `{PRIOR_DEAD_ANTS}` | `ms_refant({VIS}, field={TARGET_FIELD})` + `stage_log.jsonl` | healthy reference antenna (preferring `calibrate`'s refant) and set of antennas with `flag_score == 0.0` on `{TARGET_FIELD}` |
 
 ---

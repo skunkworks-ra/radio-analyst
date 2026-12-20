@@ -619,7 +619,7 @@ class PolcalInput(BaseModel):
         description=(
             "Calibrator field from ms_pol_cal_conditions: a verified candidate from "
             "leakage_cal_candidates for Df/Df+QU (leakage_zero_pol for 'Df', or "
-            "circular-basis >=3 scans and >=10 deg PA spread for 'Df+QU'), or "
+            "circular-basis >=3 scans and >=30 deg PA spread for 'Df+QU'), or "
             "pol_angle_calibrator for Xf (never guess from memory)."
         ),
         min_length=1,
@@ -630,7 +630,7 @@ class PolcalInput(BaseModel):
         ...,
         description=(
             "'Df' (strictly for effective_role_at_band=='leakage_zero_pol' before Xf), "
-            "'Df+QU' (circular basis, >=3 scans and >=10 deg PA spread for any polarized "
+            "'Df+QU' (circular basis, >=3 scans and >=30 deg PA spread for any polarized "
             "or unknown-pol candidate from leakage_cal_candidates before Xf), or 'Xf' "
             "(circular-basis position angle on pol_angle_calibrator)."
         ),
@@ -1564,7 +1564,7 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
     description=(
         "Polarization solve. Call ms_pol_cal_conditions first for field and poltype "
         "('Df' strictly on leakage_zero_pol, 'Df+QU' on circular-basis polarized/unknown-pol "
-        "candidates with >=3 scans and >=10 deg PA spread, 'Xf' on pol_angle_calibrator). "
+        "candidates with >=3 scans and >=30 deg PA spread, 'Xf' on pol_angle_calibrator). "
         "Xf requires ms_setjy_polcal first."
     ),
     annotations={
