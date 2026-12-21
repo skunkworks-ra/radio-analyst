@@ -240,8 +240,8 @@ S3.  Solve phase-only gains pcal1.g against MODEL_DATA (Step 3):
          retry ms_gaincal ONCE with minsnr=2.0 (same caltable pcal1.g) -> run
          -> re-run ms_calsol_stats (or clean stop if pcal1.g absent).
        * If overall_flagged_frac > 0.50 OR
-         len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > 3 -> clean stop (do NOT
-         apply broken pcal1.g).
+         len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > max(3, int(0.15 * n_antennas)) ->
+         clean stop (do NOT apply broken pcal1.g).
        * If phase_mean_abs_max_deg is not None AND
          phase_mean_abs_max_deg < 1.0 AND
          all((r is None or r < 1.0) for r in phase_rms_deg) -> clean stop
@@ -359,7 +359,7 @@ Side rules:
 |---|---|
 | `T.prereq` | Normal MS: `ms_workflow_status` `corrected_populated_target == True` and `next_recommended_step == 'selfcal_or_done'`; pre-calibrated split MS (`datacolumn='data'`): `'tclean' in stages_completed`. First-pass image exists, `{TCLEAN_PARAMS}.savemodel == 'modelcolumn'` with no later target `savemodel='modelcolumn'` pass. `ms_verify_model({VIS}, field={TARGET_FIELD})`: every target field present by name, no `'pinned at MODEL=1 Jy default'` note (`outside plausible band` alone is fine), `status != 'UNAVAILABLE'` on single pointing (or `>= 1` target field on a multi-pointing mosaic) |
 | `T.warrant` | First-pass `dynamic_range >= 30`; flat-noise `negative_to_peak_ratio <= 0.05`; `model_neg_to_pos_flux_ratio < 0.25`; when `CORRECTED_DATA` exists, `ms_residual_stats` across every target pointing and every in-scope SPW in `{SPW}` (with `median_amp > 0`): `p95_amp / median_amp <= 10.0` |
-| `T.pcal` | Initial `minsnr=3.0`; if `pcal1.g` is not created (zero solutions, `rc=1`) or `overall_flagged_frac > 0.30` -> retry once with `minsnr=2.0`; after retry, absent `pcal1.g`, `overall_flagged_frac > 0.50`, or `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > 3` -> clean stop (do NOT apply); if `phase_mean_abs_max_deg is not None and phase_mean_abs_max_deg < 1.0 and all((r is None or r < 1.0) for r in phase_rms_deg)` -> clean stop (near-zero phase error; do NOT apply or re-image) |
+| `T.pcal` | Initial `minsnr=3.0`; if `pcal1.g` is not created (zero solutions, `rc=1`) or `overall_flagged_frac > 0.30` -> retry once with `minsnr=2.0`; after retry, absent `pcal1.g`, `overall_flagged_frac > 0.50`, or `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > max(3, int(0.15 * n_antennas))` -> clean stop (do NOT apply); if `phase_mean_abs_max_deg is not None and phase_mean_abs_max_deg < 1.0 and all((r is None or r < 1.0) for r in phase_rms_deg)` -> clean stop (near-zero phase error; do NOT apply or re-image) |
 | `T.apply` | Full prior stack `{BASE_GAINTABLE}` (including `{POL_TABLES}` if `stokes=IQUV`, never duplicated) + `pcal1.g` (`gainfield=''`, `interp='nearest'`), `calwt=False`, `applymode='calflag'`, `parang={PARANG}`, `flagbackup=True`; `stage_log.jsonl` confirms `corrected_data == True` and expected `pol_types` |
 | `T.converge` | `{IMAGENAME}_sc1` `ms_tclean` has `converged == True` (`stopcode in (2, 8)`); else run Rollback |
 | `T.improve` | `dr_change_pct = 100 * (DR_after - DR_before) / DR_before`: `<= 0%` (or `negative_to_peak_ratio > 0.05` or `model_neg_to_pos_flux_ratio >= 0.25`) -> diverged / no gain (run Rollback, keep first-pass image); `0..10%` -> negligible (stop, no further selfcal recommended); `10..50%` -> moderate (recommend one more round to user, stop); `>= 50%` -> significant (strongly recommend full selfcal loop to user, stop) |

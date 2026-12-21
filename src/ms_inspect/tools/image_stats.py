@@ -511,6 +511,7 @@ def _per_plane_stats(
         )
         return None
 
+    is_pbcor_input = bool(image_path and ".pbcor" in Path(image_path).name)
     planes: list[dict] = []
     for lab, mad_v, max_v, min_v in zip(labels, mad, mx, mn, strict=True):
         rms_v = _MAD_TO_SIGMA * float(mad_v)
@@ -523,6 +524,9 @@ def _per_plane_stats(
         entry["peak_jy"] = round(peak_v, 9)
         entry["dynamic_range"] = round(dr, 1) if dr is not None else None
         entry["detection"] = _classify_detection(dr)
+        entry["flat_noise_rms_jy"] = None if is_pbcor_input else entry["rms_jy"]
+        entry["flat_noise_peak_jy"] = None if is_pbcor_input else entry["peak_jy"]
+        entry["flat_noise_dynamic_range"] = None if is_pbcor_input else entry["dynamic_range"]
         planes.append(entry)
     return planes
 

@@ -73,7 +73,7 @@ def test_orchestrator_mcp_schema_diet_under_quarter_of_full_surface():
         and not k.endswith("_*")
         and v is True
     ]
-    assert len(granted_keys) == 17
+    assert len(granted_keys) == 18
     assert all(not k.startswith("ms-modify_") for k in granted_keys)
 
     orch_bytes = sum(len(by_key[k].encode("utf-8")) for k in granted_keys)

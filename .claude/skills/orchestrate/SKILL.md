@@ -19,6 +19,7 @@ allowed-tools: Agent,
                mcp__plugin_radio-analyst_ms-inspect__ms_image_stats,
                mcp__plugin_radio-analyst_ms-inspect__ms_field_list,
                mcp__plugin_radio-analyst_ms-inspect__ms_spectral_window_list,
+               mcp__plugin_radio-analyst_ms-inspect__ms_refant,
                mcp__plugin_radio-analyst_ms-inspect__ms_casa_task_spec,
                mcp__plugin_radio-analyst_ms-inspect__ms_residual_stats,
                mcp__plugin_radio-analyst_ms-inspect__ms_spw_amp_severity,
@@ -295,7 +296,7 @@ Precal cannot re-run on the same MS without undoing flags; any failing row stops
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| `gain_curves.gc` valid (`T.priorcals`) | `ms_verify_priorcals({cal}, workdir)` `tables[].valid` | true when `telescope == 'VLA'` (`skipped` allowed on MeerKAT / uGMRT / ALMA, where `priorcals_list == []` is valid) | stop (VLA only) |
+| `gain_curves.gc` valid (`T.priorcals`) | `ms_verify_priorcals({cal}, workdir)` `telescope`, `tables[].valid` | true when `telescope == 'VLA'` (`skipped` allowed on MeerKAT / uGMRT / ALMA, where `priorcals_list == []` is valid) | stop (VLA only) |
 | `opacities.opac` valid when `telescope == 'VLA'` and `bp_field_centre_ghz >= 18` (`T.priorcals`) | same | true | stop |
 | Initial bandpass caltables present (`P9`) | `ms_verify_caltables({cal}, init_gain_table={workdir}/init_gain.g, bp_table={workdir}/BP0.b)` `caltables_valid` | true | stop |
 | Bandpass model not 1 Jy default (`T.model`) | `ms_verify_model({cal}, field=bp_field)` `per_field[].status` and `note`; with `pol_scope: on`, `field=<bp_field>,<angle_cal>` and `polcal_fields=<angle_cal>` | not default, or default with `ms_workflow_status({ms}, workdir)` `initial_rflag_mode == 'skipped_no_model'` (`P10`); when `pol_scope: on`, cross-hands present on `angle_cal` | stop |
@@ -307,9 +308,9 @@ Read phase calibrator fields (or primary flux cal on a single-cal MS) from `ms_f
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| BP flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/bandpass.B)` `overall_flagged_frac` | `< 0.20` | stop (needs precal RFI excision) |
-| Gain flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/gain.G)` `overall_flagged_frac` (and `{final_gain}` if distinct) | `< 0.15` | stop |
-| Antennas lost (`T.gate`) | `ms_calsol_stats` `antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, `gain.G` (and `{final_gain}` if distinct) | newly lost antennas `len(set(antennas_lost) - prior_dead_ants) <= max(3, int(0.15 * n_antennas))` each (`prior_dead_ants` = pre-solve 100%-flagged + `{UV_EXCLUDED_ANTS}`) | stop (`T.gate`) |
+| BP flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/bandpass.B)` `active_flagged_frac` (surviving non-lost antennas) | `< 0.20` | stop (needs precal RFI excision) |
+| Gain flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/gain.G)` `active_flagged_frac` (and `{final_gain}` if distinct) | `< 0.15` | stop |
+| Antennas lost (`T.gate`) | `ms_calsol_stats` `antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, `gain.G` (and `{final_gain}` if distinct) vs `ms_refant({cal})` `flag_score == 0.0` + `ms_field_list({cal})` `{UV_EXCLUDED_ANTS}` | newly lost antennas `len(set(antennas_lost) - prior_dead_ants) <= max(3, int(0.15 * n_antennas))` each (`prior_dead_ants` = pre-solve 100%-flagged from `ms_refant` / `P4b` + `{UV_EXCLUDED_ANTS}`) | stop (`T.gate`) |
 | Antenna-set intersection (`T.ant_intersection`) | `len(common) / n_antennas_in_main_table` across `delay.K`, `bandpass.B`, `{final_gain}` (`surviving = {ant_names[i] for f is not None and f < 1.0}`) | `>= 0.50` | stop (`T.ant_intersection`) |
 | Final solves complete (`T.done`) | `ms_workflow_status({ms}, workdir)` `fluxscale_required`, `final_solves_completed`, `next_recommended_step` | `next_recommended_step != "delay_bandpass_gain"` (`"fluxscale"` in `final_solves_completed` if required) | retry |
 | CORRECTED on target (`T.done`) | same, `corrected_populated_target` (and `{ms}` in `products_recorded.applycal`) | true | retry |

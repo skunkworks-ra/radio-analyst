@@ -899,3 +899,60 @@ class TestFparamPriorcalHandling:
         assert "FPARAM" in msg
         assert viscal.replace(" Jones", "") in msg
         assert "Available columns" in msg
+
+
+def test_active_flagged_frac_excludes_100pct_lost_antennas(tmp_path):
+    """active_flagged_frac averages only surviving (<100%-flagged) antennas,
+    so pre-existing offline pads do not inflate T.B / T.G flagging gates."""
+    tbl = tmp_path / "bandpass.B"
+    tbl.mkdir()
+    (tbl / "ANTENNA").mkdir()
+    (tbl / "FIELD").mkdir()
+    # 5 antennas: ant 0 is 100% flagged (lost), ants 1..4 are 5% flagged each (1 of 20 chans).
+    n_ant, n_chan = 5, 20
+    ant1 = np.arange(n_ant)
+    cparam = np.ones((2, n_chan, n_ant), dtype=np.complex128)
+    flag = np.zeros((2, n_chan, n_ant), dtype=bool)
+    flag[:, :, 0] = True  # lost antenna
+    flag[:, 0, 1:] = True  # 5% flagged on active antennas
+    snr = np.full((2, n_chan, n_ant), 50.0, dtype=float)
+
+    sub = _make_subtable(nrows=n_ant, ant1=ant1, cparam=cparam, flag=flag, snr=snr)
+    tb = _make_tb(
+        keywords={"VisCal": "B Jones"},
+        getcol_side={
+            "SPECTRAL_WINDOW_ID": np.zeros(n_ant, dtype=int),
+            "FIELD_ID": np.zeros(n_ant, dtype=int),
+        },
+        nrows=n_ant,
+        query_result=sub,
+    )
+    tb.colnames.return_value = [
+        "TIME",
+        "FIELD_ID",
+        "SPECTRAL_WINDOW_ID",
+        "ANTENNA1",
+        "CPARAM",
+        "FLAG",
+        "SNR",
+    ]
+    ant_tb = _make_tb(getcol_side={"NAME": np.array([f"ea0{i + 1}" for i in range(n_ant)])})
+    fld_tb = _make_tb(getcol_side={"NAME": np.array(["3C286"])})
+
+    def _open(path, **kw):
+        p = str(path)
+        if p.endswith("/ANTENNA"):
+            return ant_tb
+        if p.endswith("/FIELD"):
+            return fld_tb
+        return tb
+
+    for verbosity in ("compact", "full"):
+        with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=_open):
+            data = calsol_stats.run(str(tbl), verbosity=verbosity)["data"]
+
+        # Overall mean across 5 ants = (1.0 + 4*0.05) / 5 = 0.24 (>= 0.20!)
+        assert data["overall_flagged_frac"]["value"] == pytest.approx(0.24)
+        # Active mean across 4 surviving ants = 0.05 (clean!)
+        assert data["active_flagged_frac"]["value"] == pytest.approx(0.05)
+        assert data["antennas_lost"]["value"] == ["ea01"]

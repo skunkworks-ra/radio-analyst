@@ -57,7 +57,7 @@ and allow RM synthesis.
 |---|---|---|---|
 | Per-Stokes measures | `ms_image_stats(<delivered>.image.pbcor, psf_path, pb_level)` (where `<delivered>` is Stage 6's delivered prefix, e.g. `<prefix>_iquv_multiscale` or `_rN`) | status ok, `planes` present | rerun with a named change (section 4) |
 | Q, U, V thermal noise | same, `planes` for `Q`, `U`, `V`: `residual_rms_jy` vs Stage 4 `thermal_rms_jy` (skip ratio if `thermal_rms_jy` is `UNAVAILABLE`) | `<= 2 * thermal_rms_jy` (report per-plane `residual_rms_jy`) | `> 2 * thermal_rms_jy` on Q/U/V: record in caveats (and stop only if severe leakage / uncalibrated pol) |
-| Stokes V near the noise (flat-noise) | same, `planes` for `V`: `flat_noise_dynamic_range` (measured on sibling flat-noise `.image`, NOT `1/PB`-amplified `.image.pbcor`) | `<= 5` (report `flat_noise_peak_jy`, `flat_noise_rms_jy`, `flat_noise_dynamic_range`) | `flat_noise_dynamic_range > 5`: stop and ask (`11-imaging.md` leakage check) |
+| Stokes V noise floor (flat-noise diagnostic) | same, `planes` for `V`: `flat_noise_rms_jy`, `residual_rms_jy`, `flat_noise_peak_jy`, `flat_noise_dynamic_range` (on sibling flat-noise `.image`, NOT `1/PB`-amplified `.image.pbcor`) | report as the empirical thermal noise measure (and `abs(V.flat_noise_peak_jy) / abs(I.flat_noise_peak_jy)` when bright); note elevated localized V in caveats (beam squint, residual leakage, or intrinsic circular pol) | none (diagnostic only -- never `stop_ask_user` on Stokes V alone) |
 | Q and U present | same, Q and U `peak_jy` and `flat_noise_dynamic_range` | report it | none |
 
 Read `<delivered>.png` and record `png_reviewed` as in section 4.

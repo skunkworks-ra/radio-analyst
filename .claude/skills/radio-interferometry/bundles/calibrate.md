@@ -214,17 +214,17 @@ C6.  Bandpass B (Step 3):
      C6a. median(non-null phase_rms_deg) > 30 -> delay failed: inspect
           delay.K / switch to next {REFANT} (or flag offending data) and
           re-run C4 -> C5 -> C6 at most ONCE; still > 30 -> hard stop.
-     C6b. overall_flagged_frac >= 0.20 OR len(set(B.antennas_lost) -
+     C6b. active_flagged_frac >= 0.20 OR len(set(B.antennas_lost) -
           {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS} -> hard stop.
      C6c. outliers.low_snr or outliers.amp_outliers non-empty -> inspect
           with ms_calsol_stats_detail(npz_path=...).
      C6d. Run ms_flag_caltable('{WORKDIR}/bandpass.B', workdir={WORKDIR},
           sigma=5.0, execute=True) (auto tfcrop), then re-run
           ms_calsol_stats('{WORKDIR}/bandpass.B', workdir={WORKDIR}).
-          Check T.calflag: flagged_frac_after >= 0.20 (or post-flag
-          overall_flagged_frac >= 0.20 or len(set(B.antennas_lost) -
-          {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS}) -> hard stop (upstream
-          RFI excision needed; do not loosen sigma first).
+          Check T.calflag: post-flag active_flagged_frac >= 0.20 or
+          len(set(B.antennas_lost) - {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS}
+          -> hard stop (upstream RFI excision needed; do not loosen sigma
+          first).
 
 C7.  Gain G, all calibrators in ONE call (Step 4):
      ms_gaincal(G) -> run; ms_calsol_stats('{WORKDIR}/gain.G',
@@ -243,7 +243,7 @@ C8.  Gain post-flight, outlier handling, and caltable flag (Step 4b):
           Read 07b-gaincal-recovery.md (or ../07b-gaincal-recovery.md
           from bundles/calibrate.md), and run the named Recovery Tree.
      C8b. Check T.G:
-          - overall_flagged_frac >= 0.15 OR len(set(G.antennas_lost) -
+          - active_flagged_frac >= 0.15 OR len(set(G.antennas_lost) -
             {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS} -> hard stop.
           - Localized per-antenna / single-scan outlier confirmed in
             outliers.amp_outliers or ms_calsol_stats_detail (especially
@@ -256,7 +256,7 @@ C8.  Gain post-flight, outlier handling, and caltable flag (Step 4b):
           sigma=5.0, execute=True) (auto rflag):
           - Succeeds -> re-run ms_calsol_stats('{WORKDIR}/gain.G',
             workdir={WORKDIR}); check T.calflag (post-flag
-            overall_flagged_frac >= 0.15 or len(set(G.antennas_lost) -
+            active_flagged_frac >= 0.15 or len(set(G.antennas_lost) -
             {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS} -> stop).
           - Raises ComputationError (< 10 median solution intervals) ->
             do NOT force mode='rflag'; rely on C8b.
@@ -392,12 +392,12 @@ Side rules:
 | `T.G0` | `phase_rms_deg < 60` on `>= 50%` of active antennas; `overall_flagged_frac < 0.15` (hard stop `>= 0.50`) |
 | `T.K` | `delay_abs_max_ns`: `< 30` normal, `> 50` note, `> 200` hard stop; `overall_flagged_frac < 0.10` (hard stop `>= 0.50`); per-baseband SPW outlier: `(|m_i - med_m| * bw_ghz > 0.25 AND |m_i - med_m| > 5 * mad_m)` OR `(|r_i - med_r| * bw_ghz > 0.25 AND |r_i - med_r| > 5 * mad_r)` |
 | `T.dead_ant` | `len((set(G0.antennas_lost) & set(K.antennas_lost)) - {PRIOR_DEAD_ANTS})`: `1..{MAX_NEW_LOST_ANTS}` flag on `{BP_FIELD}` only (no re-solve); `> {MAX_NEW_LOST_ANTS}` hard stop (`{MAX_NEW_LOST_ANTS} = max(3, int(0.15 * {N_ANT}))`) |
-| `T.B` | `overall_flagged_frac`: `< 0.10` clean, `0.10..<0.20` note, `>= 0.20` hard stop; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` (more -> hard stop); `median(non-null phase_rms_deg)`: `< 10` clean, `10..30` warn, `> 30` retry delay once (`C6a`) |
-| `T.calflag` | Post-`ms_flag_caltable(..., sigma=5.0, execute=True)`: `bandpass.B` `flagged_frac_after < 0.20`; `gain.G` `flagged_frac_after < 0.15` (auto-route requires `>= 10` median intervals); higher -> hard stop (upstream RFI excision needed) |
+| `T.B` | `active_flagged_frac` (surviving non-lost antennas): `< 0.10` clean, `0.10..<0.20` note, `>= 0.20` hard stop; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` (more -> hard stop); `median(non-null phase_rms_deg)`: `< 10` clean, `10..30` warn, `> 30` retry delay once (`C6a`) |
+| `T.calflag` | Post-`ms_flag_caltable(..., sigma=5.0, execute=True)`: `bandpass.B` post-flag `active_flagged_frac < 0.20`; `gain.G` post-flag `active_flagged_frac < 0.15` (auto-route requires `>= 10` median intervals); higher -> hard stop (upstream RFI excision needed) |
 | `T.G_postflight` | Missing/empty or `n_antennas_lost >= {N_ANT}` or `overall_flagged_frac == 1.0` (Tree 1); `overall_flagged_frac >= 0.50` (Tree 4); `median(non-null snr_mean) < 3.0` or `outliers.low_snr_n_antennas > 0.20 * {N_ANT}` (Tree 2); `{REFANT}` in `outliers.amp_outliers_by_antenna` with `count >= 2` (Tree 1) |
-| `T.G` | `overall_flagged_frac`: `< 0.08` clean, `0.08..<0.15` note, `>= 0.15` hard stop; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` (more -> hard stop); localized `outliers.amp_outliers` on `{FLUX_FIELD}` -> flag data & re-solve (`<= 2` retries) |
+| `T.G` | `active_flagged_frac` (surviving non-lost antennas): `< 0.08` clean, `0.08..<0.15` note, `>= 0.15` hard stop; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` (more -> hard stop); localized `outliers.amp_outliers` on `{FLUX_FIELD}` -> flag data & re-solve (`<= 2` retries) |
 | `T.fluxscale` | 1-Jy transfer cals only: `> 20%` diff -> verify priorcals/flux model & note; `~10x` low -> hard stop (`usescratch` collision). Pre-modeled cals: ratio `~1.0` expected |
-| `T.gate` | `bandpass.B` `overall_flagged_frac < 0.20`; `gain.G` and `{FINAL_GAIN_TABLE}` `overall_flagged_frac < 0.15`; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` on each of `G0`, `K`, `B`, `G`, `{FINAL_GAIN_TABLE}`; dead ants flagged on `{BP_FIELD}`; `{FINAL_GAIN_TABLE}` exists |
+| `T.gate` | `bandpass.B` `active_flagged_frac < 0.20`; `gain.G` and `{FINAL_GAIN_TABLE}` `active_flagged_frac < 0.15`; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` on each of `G0`, `K`, `B`, `G`, `{FINAL_GAIN_TABLE}`; dead ants flagged on `{BP_FIELD}`; `{FINAL_GAIN_TABLE}` exists |
 | `T.ant_intersection` | `len(common) / {N_ANT} >= 0.50` across `delay.K`, `bandpass.B`, `{FINAL_GAIN_TABLE}` (never priorcals; zero-row `None` antennas excluded from `surviving`) |
 | `T.flag_jump` | Per-field `flag_fraction` delta (`after - before`) on `{FULL_MS}`: `< 0.15` (`15` pp) proceed; `>= 0.15` -> run `C13r` (restore pre-applycal flag version first, optional `calonly` inspection, flag by hand, re-solve, re-apply; cap `<= 1`, else restore and hard stop) |
 | `T.done` | `ms_workflow_status({FULL_MS}, workdir)`: `corrected_populated_target == True`; `target_applied_all_fields == True`; `next_recommended_step not in ("delay_bandpass_gain", "applycal_target")` (multi-cal requires `"fluxscale"` in `final_solves_completed`; single-cal has `fluxscale_required == False`) |
