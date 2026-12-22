@@ -1342,10 +1342,11 @@ class GaincalInput(BaseModel):
     )
     uvrange: str = Field(
         default="",
-        description=(
-            "UV range for the solve (e.g. '<40klambda'); '' uses all baselines. For a resolved "
-            "calibrator, the uvrange in its ms_field_list warning."
-        ),
+        description="UV range for all fields; '' = all baselines.",
+    )
+    uvrange_by_field: dict[str, str] = Field(
+        default_factory=dict,
+        description="{field: uvrange} (ms_field_list warnings); others: all baselines.",
     )
     execute: bool = Field(
         default=False,
@@ -1389,8 +1390,8 @@ class BandpassInput(BaseModel):
     uvrange: str = Field(
         default="",
         description=(
-            "UV range for the solve (e.g. '<40klambda'); '' uses all baselines. For a resolved "
-            "calibrator, the uvrange in its ms_field_list warning."
+            "UV range; '' = all baselines. Resolved calibrator: the uvrange in its "
+            "ms_field_list warning."
         ),
     )
     execute: bool = Field(
@@ -1542,6 +1543,7 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
         params.gaintable:    Prior caltables to apply on-the-fly.
         params.interp:       Interpolation mode per gaintable.
         params.uvrange:      UV range for the solve (empty = all baselines).
+        params.uvrange_by_field: UV range per field name; other fields use all baselines.
         params.execute:      Generate script only (False) or run in-process (True).
 
     Returns:
@@ -1571,6 +1573,7 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
         params.execute,
         gainfield=params.gainfield or None,
         uvrange=params.uvrange,
+        uvrange_by_field=params.uvrange_by_field or None,
         debug=params.debug,
         debug_params=params.debug_params,
     )

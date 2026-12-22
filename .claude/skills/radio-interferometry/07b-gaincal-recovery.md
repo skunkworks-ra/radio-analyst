@@ -87,8 +87,8 @@ on `{FULL_MS}` by `>= 0.15`.
 3. **Check whether the source is resolved:**
    Inspect `ms_field_list({CAL_MS})` `resolved_source` / `warnings`.
    - Its warning gives a `uvrange` (e.g. `'<40klambda'`) and the solves did not
-     use it -> re-solve `C3`--`C8` with `{BP_UVRANGE}` / `{G_UVRANGE}` (`C2a`)
-     passed as `uvrange` to `ms_gaincal` and `ms_bandpass`.
+     use it -> re-solve `C3`--`C8` with `{BP_UVRANGE}` (`uvrange`,
+     G0, K, B) and `{G_UVRANGE_BY_FIELD}` (`uvrange_by_field`, G) from `C2a`.
 4. **Check per-antenna flag distribution on `{FULL_MS}`:**
    `ms_flag_summary(ms_path={FULL_MS}, field=<affected field>, spw={ALL_SPW})`.
    - Concentrated in 1--2 antennas -> flag the bad visibilities by hand with

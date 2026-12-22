@@ -51,7 +51,7 @@ If `ms_baseline_lengths` shows the maximum baseline exceeds the safe range,
 
 **When you see this warning:**
 1. Always run `ms_setjy(ms_path=..., workdir=..., usescratch=True, execute=False)` without passing `standard=` or `model=` -- `ms_setjy` automatically applies CASA's bundled component model and standard for catalogued sources (`10-precal-workflow.md` `P7`), or flags `skipped_no_standard` / `skipped_fields` when `manual_flux` is needed.
-2. Pass the `uvrange` from the `ms_field_list` warning to every solve on that field: `ms_initial_bandpass` (`10-precal-workflow.md` `P8a`), then `ms_gaincal` and `ms_bandpass` (`07-calibration-execution.md` `C2a`).
+2. Pass the `uvrange` from the `ms_field_list` warning to every solve on that field: `ms_initial_bandpass` (`10-precal-workflow.md` `P8a`), then `ms_gaincal` and `ms_bandpass` (`07-calibration-execution.md` `C2a`). When a solve has several calibrators, pass it as `uvrange_by_field` so the others keep all baselines.
 3. Never call raw CASA `setjy` in bash (Tool Authority).
 
 ### Source-specific resolved calibrator notes

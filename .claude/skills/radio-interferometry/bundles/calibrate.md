@@ -140,11 +140,11 @@ C2.  Placeholders:
             uvrange warnings as {UV_EXCLUDED_ANTS}.
           - {BP_UVRANGE} = the uvrange='...' string in {BP_FIELD}'s
             ms_field_list warning, else ''. Pass it to G0, K and B.
-          - {G_UVRANGE} = '' if no field in {CAL_FIELDS} has a uvrange
-            warning; the string if there is one distinct string; else the
-            overlap (largest lower limit, smallest upper limit). No overlap
-            -> hard stop. Pass it to G (one call, so it limits every
-            calibrator in that call).
+          - {G_UVRANGE_BY_FIELD} = {<cal>: '<its own uvrange string>'} for
+            each field in {CAL_FIELDS} whose own warning gives a uvrange;
+            {} when there is none. A field with no uvrange warning (a point
+            source) is never listed: it is solved on all baselines. Pass it
+            to G.
      C2b. ms_spectral_window_list({CAL_MS}) -> filter to SPWs with
           non-null correlations (and to explicit user spw: if given) to
           set {ALL_SPW}, {CENTER_CHANNELS}, {WIDE_CHANNELS}; record
@@ -157,13 +157,18 @@ C2.  Placeholders:
           {MAX_NEW_LOST_ANTS} = max(3, int(0.15 * {N_ANT})).
           Record {PRIOR_DEAD_ANTS} = pre-solve 100%-flagged antennas (from
           precal P4b flag_data entries in stage_log.jsonl or online-flagged
-          antennas with flag_score == 0.0 in C2e) plus {UV_EXCLUDED_ANTS}
-          (for flux-cal uvrange-constrained solves).
-          {UV_JUMP} = 0 if {UV_EXCLUDED_ANTS} is empty, else (python -c)
+          antennas with flag_score == 0.0 in C2e) plus the antennas named
+          in {BP_FIELD}'s own uvrange warning (its limit is in G0, K and B).
+          Never add an antenna excluded only by another calibrator's limit:
+          it must still solve on {BP_FIELD}.
+          {UV_JUMP}, one value per applied field = (python -c)
           (1 - before) * (1 - (A-M)*(A-M-1) / (A*(A-1))), with
-          M = len({UV_EXCLUDED_ANTS}), A = {N_ANT} minus the 100%-flagged
-          antennas, before = the field's flag fraction before applycal: the
-          flags applycal must add for antennas with no solution.
+          M = number of distinct antennas named in the uvrange warnings of
+          {BP_FIELD} (its limit is in K and B) and of the field whose gains
+          are applied (a calibrator: itself; a target: its gain calibrator),
+          A = {N_ANT} minus the 100%-flagged antennas, before = the applied
+          field's flag fraction before applycal: the flags applycal must add
+          for antennas with no solution. M == 0 -> 0.
      C2d. ms_verify_priorcals({CAL_MS}, workdir) -> {PRIORCALS}
           (priorcals_list).
      C2e. ms_refant({CAL_MS}, field=<cal>) for each distinct calibrator
@@ -389,8 +394,10 @@ Side rules:
   `selection_flagged_after > 0`) and re-solve affected + downstream tables.
   Pass `execute=True` to `ms_flag_caltable`; reserve `mode='manual'` for last
   resort or single-SPW `delay.K` RFI outliers (C4c).
-- `ms_gaincal` has no `append`: a second call to the same `caltable` archives
-  the first. Keep all calibrators in ONE `gain.G` call (C7).
+- Keep all calibrators in ONE `gain.G` call (C7): a second call to the same
+  `caltable` archives the first. `uvrange_by_field` gives each resolved
+  calibrator its own limit inside that call.
+- Never pass a `uvrange` for a field that has no uvrange warning.
 - Never import or run `casatasks` or `casatools` directly in bash. Run every
   generated script via `run-step.sh --wait 240` until `status=done` (`rc=0`).
 - Before every modifying call, record a one-line Pre-Call Provenance Gate check
@@ -434,8 +441,9 @@ Side rules:
 | `{TARGET_FIELD}` | `ms_field_list({FULL_MS})` | science target field name(s); mosaic: comma-separated `mosaic_groups[].field_names` (never `group_name`) |
 | `{SOLVE_CHECK_FIELDS}` | C2a | `{TARGET_FIELD}` when `{CAL_MS} == {FULL_MS}`, else `",".join({TRANSFER_CALS})` (or `{FLUX_FIELD}` if `{TRANSFER_CALS}` is empty) |
 | `{UV_EXCLUDED_ANTS}` | C2a (`ms_field_list`) | antennas named with `< 4` baselines in `uvrange` warnings |
-| `{BP_UVRANGE}`, `{G_UVRANGE}` | C2a (`ms_field_list`) | `uvrange` from the `{BP_FIELD}` warning (G0, K, B); overlap of the warnings of all `{CAL_FIELDS}` (G); `''` when there is none |
-| `{UV_JUMP}` | C2c | flag fraction `applycal` must add for `{UV_EXCLUDED_ANTS}`; `0` when empty |
+| `{BP_UVRANGE}` | C2a (`ms_field_list`) | `uvrange` from the `{BP_FIELD}` warning (G0, K, B); `''` when there is none |
+| `{G_UVRANGE_BY_FIELD}` | C2a (`ms_field_list`) | dict of calibrator name to the `uvrange` in its own warning (G); `{}` when there is none |
+| `{UV_JUMP}` | C2c | per applied field: flag fraction `applycal` must add for antennas excluded by the `{BP_FIELD}` limit or by the limit of the field whose gains are applied; `0` when none |
 | `{ALL_SPW}` | C2b (`ms_spectral_window_list`) | `suggested.all_spw_string` filtered to non-null `correlations` (and user `spw:` if given) |
 | `{CENTER_CHANNELS}` | C2b (`ms_spectral_window_list`) | `suggested.center_channels_string` filtered as `{ALL_SPW}` |
 | `{WIDE_CHANNELS}` | C2b (`ms_spectral_window_list`) | `suggested.wide_channels_string` filtered as `{ALL_SPW}` |
@@ -529,7 +537,7 @@ ms_gaincal(
     field         = {CAL_FIELDS},
     target_fields = {SOLVE_CHECK_FIELDS},
     spw           = {WIDE_CHANNELS},
-    uvrange       = {G_UVRANGE},
+    uvrange_by_field = {G_UVRANGE_BY_FIELD},
     caltable      = '{WORKDIR}/gain.G',
     gaintype      = 'G',
     calmode       = 'ap',
