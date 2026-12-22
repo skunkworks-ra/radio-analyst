@@ -124,6 +124,7 @@ def run(
     timecutoff: float = 4.0,
     freqcutoff: float = 4.0,
     execute: bool = False,
+    skip_no_model: bool = False,
     debug: bool = False,
     debug_params: dict | None = None,
 ) -> dict:
@@ -146,6 +147,11 @@ def run(
         freqcutoff:   tfcrop frequency deviation threshold (default 4.0).
         execute:      If False (default), write the script and return.
                       If True, run the two flagdata passes in-process.
+        skip_no_model: If True, flag nothing and record the stage as skipped
+                      (``mode: skipped_no_model``). For a bandpass calibrator
+                      with no physical model: its residual against the 1 Jy
+                      default is the sky, not RFI. The caller decides; the
+                      record says what was done.
 
     Returns:
         Standard response envelope. Always includes script_path.
@@ -165,6 +171,35 @@ def run(
         )
 
     script_path = str(workdir_path / "initial_rflag.py")
+
+    if skip_no_model:
+        if not field or not str(field).strip():
+            from ms_inspect.exceptions import ComputationError
+
+            raise ComputationError("field is required.", ms_path=ms_path)
+        if debug or debug_params:
+            warnings.append("debug and debug_params are ignored with skip_no_model=True.")
+        record_stage(
+            str(workdir_path),
+            "initial_rflag",
+            ms_str,
+            {"mode": "skipped_no_model", "field": field, "flagged_fraction": None},
+        )
+        warnings.append(
+            f"Residual rflag skipped on {field!r} (skip_no_model=True): nothing flagged,"
+            " stage recorded as skipped_no_model."
+        )
+        return response_envelope(
+            tool_name=TOOL_NAME,
+            ms_path=ms_path,
+            data={
+                "field": fmt_field(field),
+                "mode": "skipped_no_model",
+                "flags_applied": fmt_field(False),
+            },
+            warnings=warnings,
+            casa_calls=casa_calls,
+        )
 
     if not field or not str(field).strip():
         from ms_inspect.exceptions import ComputationError

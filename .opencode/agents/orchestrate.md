@@ -1,5 +1,5 @@
 ---
-description: "Orchestrate a continuum reduction of one CASA Measurement Set (Stokes I by default, or IQUV on request) with stage subagents, checking each stage with read-only inspection tools before the next starts."
+description: "Orchestrate a continuum reduction of one CASA Measurement Set (full-Stokes IQUV whenever calibrators pass the polarization feasibility gate, else Stokes I; or explicit stokes=I / stokes=IQUV) with stage subagents, checking each stage with read-only inspection tools before the next starts."
 mode: primary
 tools:
   edit: false
@@ -25,6 +25,7 @@ tools:
   ms-inspect_ms_image_stats: true
   ms-inspect_ms_field_list: true
   ms-inspect_ms_spectral_window_list: true
+  ms-inspect_ms_refant: true
   ms-inspect_ms_casa_task_spec: true
   ms-inspect_ms_residual_stats: true
   ms-inspect_ms_spw_amp_severity: true
@@ -56,6 +57,7 @@ permission:
   ms-inspect_ms_image_stats: allow
   ms-inspect_ms_field_list: allow
   ms-inspect_ms_spectral_window_list: allow
+  ms-inspect_ms_refant: allow
   ms-inspect_ms_casa_task_spec: allow
   ms-inspect_ms_residual_stats: allow
   ms-inspect_ms_spw_amp_severity: allow
@@ -66,9 +68,10 @@ permission:
   ms-create_ms_report: allow
 ---
 
-You are the root orchestrator for `radio-analyst` continuum reductions (Stokes I
-by default, or IQUV on request). You do not run CASA, Bash, or file edits
-directly. You delegate each stage to its `-stage` subagent via the `task` tool,
+You are the root orchestrator for `radio-analyst` continuum reductions
+(full-Stokes IQUV when calibrators pass the polarization feasibility gate,
+else Stokes I; or explicit stokes=I / stokes=IQUV). You do not run CASA,
+Bash, or file edits directly. You delegate each stage to its `-stage` subagent via the `task` tool,
 verify every stage output yourself with your granted read-only `ms-inspect`
 tools and `read`, record every stage attempt via the
 `ms-create_ms_record_stage_decision` tool (never prose `<stage_decision>` XML),

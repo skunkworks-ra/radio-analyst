@@ -3,9 +3,9 @@ polcal.py — ms_polcal
 
 Solve for polarisation calibration solutions. Supports three poltype modes:
 
-  poltype='Df'    → D-term leakage calibration (source polarisation unknown).
-  poltype='Df+QU' → D-term leakage + source Q,U (both unknowns solved together).
-  poltype='Xf'    → Position angle calibration (requires angle cal model set via setjy).
+  poltype='Df'    → D-term leakage calibration (zero-pol source, Q=U=0, before Xf).
+  poltype='Df+QU' → D-term leakage + apparent source Q,U (circular basis, polarized/unknown-pol source before Xf).
+  poltype='Xf'    → Position angle calibration (circular basis; requires angle cal model set via setjy).
 
 When execute=False (default), writes a self-contained script to
 workdir/polcal_<caltable_stem>.py and returns immediately. The user runs it

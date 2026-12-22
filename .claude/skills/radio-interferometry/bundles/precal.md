@@ -45,7 +45,7 @@ and report the unresolved gate with its exact measured numbers.
 
 Every `"status": "ok"` tool response returns:
 - `data`: bare JSON values directly at each key (for example `data["n_antennas"] == 27`, never `.value` wrappers).
-- `completeness_summary`: worst-case flag across all fields (`COMPLETE`, `INFERRED`, `SUSPECT`, or `UNAVAILABLE`).
+- `completeness_summary`: worst-case flag across all fields (`COMPLETE`, `INFERRED`, `PARTIAL`, `SUSPECT`, or `UNAVAILABLE`).
 - `field_flags`: sparse map of non-`COMPLETE` or annotated dotted paths (`{"path": {"flag": "...", "note": "..."}}`); `COMPLETE` fields with no note are omitted.
 - `warnings`: human-readable operational advisories.
 
@@ -74,7 +74,7 @@ bash <plugin_or_repo>/scripts/plugin/run-step.sh <python> <script> --wait 240
 `<script>` is the absolute `script_path` the tool returned; `<python>` is the
 interpreter above. On first call for a script (when neither `<script>.rc` nor a
 live `<script>.pid` exists), `run-step.sh` launches `<python> <script>` detached
-under `setsid` writing `<script>.log` and `<script>.pid`, then waits up to 240 s
+in its own session (`setsid`, or `os.setsid()` where there is no `setsid` binary) writing `<script>.log` and `<script>.pid`, then waits up to 240 s
 (returning before the 5-minute prompt-cache TTL expires):
 
 - `status=done rc=0`: step succeeded; verify the expected output products exist
@@ -102,284 +102,353 @@ script path without regenerating it.
 
 ---
 
-## Mandatory completion checklist
+## Precal algorithm
 
-**Pre-calibration is NOT complete after `ms_setjy`.** Do **not** confuse
-`ms_apply_preflag` (`tfcrop` on raw uncalibrated `DATA`) with residual
-statistical RFI flagging (`ms_apply_initial_rflag` on `CORRECTED - MODEL` after
-`ms_initial_bandpass`). Even if a request summarizes pre-calibration as
-"statistical flagging, calibrator split, and flux model population", stopping
-after `ms_setjy` leaves statistical RFI on `calibrators.ms` unflagged and
-leaves `BP0.b` / `init_gain.g` unwritten. Pre-calibration is complete **only**
-when every step below has executed (`rc=0`) on `calibrators.ms` and passed its
-check:
+Threshold names (`T.x`) are rows of "Thresholds" below.
 
-1. `ms_set_intents` (if intents are missing)
-2. `ms_apply_preflag` -> splits `calibrators.ms` (or pass `do_split=False` when asked not to split `input.ms`, in which case `<cal_ms>` in steps 3--8 below is `ms_path` in place)
-3. `ms_generate_priorcals` on `<cal_ms>` -> verified with `ms_verify_priorcals`
-4. `ms_setjy` on `<cal_ms>` (and `ms_setjy_polcal` when `pol_scope: on`)
-5. `ms_refant(<cal_ms>, field=bp_field)`
-6. **`ms_initial_bandpass` on `<cal_ms>` -> run** (solves `init_gain.g` and `BP0.b` once on `bp_field` and populates `CORRECTED_DATA` on `bp_field` only; do NOT run `ms_initial_bandpass` or `ms_apply_initial_rflag` on a distinct `angle_cal` in `precal`, see Step 8)
-7. `ms_verify_model(<cal_ms>, field=bp_field)`
-8. **`ms_apply_initial_rflag` on `<cal_ms>` -> run** (flags statistical RFI on `CORRECTED - MODEL` residuals strictly on `bp_field`)
-9. Final `ms_workflow_status(ms_path, workdir)` confirms `missing_precal_steps == []` and `next_recommended_step == 'delay_bandpass_gain'`. **Never conclude or summarize pre-calibration while `missing_precal_steps` is non-empty or `next_recommended_step` is earlier than `'delay_bandpass_gain'`.**
+```
+P1.  ms_workflow_status(ms_path, workdir).
+     Stop if ms_valid == False, next_recommended_step starts with
+     "probe_failed_", or missing_precal_steps == [].
+     If INSPECT HANDOFF lines are absent from args: call
+     ms_field_list(ms_path) for {CAL_FIELDS}, {BP_FIELD},
+     {BP_CENTRE_GHZ} and ms_elevation_vs_time(ms_path, workdir=workdir)
+     for {BP_MIN_EL}.
+
+P2.  Online flags (Step 1):
+     - online_flags=<path> -> ms_verify_import(ms_path, online_flag_file).
+       Check T.import -> fail: hard stop.
+     - online_flags=none -> skip verify; {ONLINE_FLAG_FILE} = "".
+     - online_flags omitted -> stop and ask.
+
+P3.  Intents:
+     - "set_intents" not in stages_completed AND
+       (intents_populated == False or intents_present == no) ->
+       ms_set_intents(ms_path, workdir, execute=True) once (no preview);
+       replace {CAL_FIELDS} with CALIBRATE_* fields from field_intent_map.
+     - "set_intents" in stages_completed (retry) -> skip ms_set_intents;
+       refresh {CAL_FIELDS} from ms_field_list(ms_path).
+
+P4.  Preflag, split, and dead-antenna check (Step 2):
+     P4a. ms_apply_preflag(ms_path, workdir,
+          cal_fields={CAL_FIELDS} (or "" if do_split=False),
+          online_flag_file={ONLINE_FLAG_FILE},
+          spw={USER_SPW_WHOLE} (or "" if do_split=False),
+          do_split={DO_SPLIT}, execute=False) -> run.
+          Set {CAL_MS} = {WORKDIR}/calibrators.ms if do_split=True, else {VIS}.
+     P4b. Call ms_antenna_amp_stats({CAL_MS}, field=<cal>,
+          spw={USER_SPW_WHOLE}, datacolumn='DATA') once per distinct
+          calibrator <cal> in {CAL_FIELDS} (do NOT pool calibrators of
+          different flux densities).
+          Collect dead = antennas matching T.dead_ant:
+          1. On <best_cal> (the highest-array_median_amp calibrator where
+             the antenna has n_unflagged_samples > 0), ratio_to_array_median
+             != null AND ratio_to_array_median <= 0.05 AND near_zero_fraction
+             != null AND near_zero_fraction >= 0.95; AND
+          2. No other calibrator where the antenna has n_unflagged_samples > 0
+             shows it healthy (ratio_to_array_median >= 0.50 AND
+             amp_median > 2 * amp_median(<best_cal>)).
+          - len(dead) > max(3, int(0.15 * n_total_antennas)) -> hard stop and
+            report (do not flag).
+          - 1 <= len(dead) <= max(3, int(0.15 * n_total_antennas)) -> for each
+            antenna in dead, call
+            ms_flag_data(ms_path=<each>, workdir={WORKDIR}, antenna=<name>,
+            reason="<name> dead unflagged antenna (T.dead_ant in precal P4b)",
+            execute=True) on {VIS} and {CAL_MS} (one call if {CAL_MS} == {VIS}).
+
+P5.  Priorcals (Step 3):
+     ms_generate_priorcals({CAL_MS}, workdir, execute=False) -> run;
+     ms_verify_priorcals({CAL_MS}, workdir).
+     Check T.priorcals -> fail: hard stop.
+     Record {PRIORCALS} = priorcals_list.
+
+P6.  Polarization feasibility gate:
+     P6a. Explicit Stokes I override (pol_scope: off or stokes=I in args) ->
+          pol_scope = off ("user requested Stokes I only"), {ANGLE_CAL} = none.
+          Go to P7.
+     P6b. ms_correlator_config({CAL_MS}), ms_spectral_window_list({CAL_MS}),
+          and ms_pol_cal_conditions({CAL_MS}).
+          - full_stokes == False OR no in-scope ({USER_SPW_WHOLE} if given,
+            else all science SPWs) 4-correlation SPW in
+            ms_spectral_window_list -> pol_scope = off ("no in-scope
+            full_stokes SPWs"), {ANGLE_CAL} = none. Go to P7.
+          - polarization_basis != 'circular' -> pol_scope = off
+            ("non-circular feeds; linear-feed polcal not yet supported"),
+            {ANGLE_CAL} = none. Go to P7.
+     P6c. EVPA angle + KCROSS calibrator (REQUIRED for feasibility):
+          Require pol_angle_calibrator.available == True AND
+          pol_angle_calibrator.category == 'A' AND
+          pol_angle_calibrator.pol_angle_deg != null (not UNAVAILABLE in
+          field_flags) AND pol_angle_calibrator.field_name in {CAL_FIELDS}.
+          - Fails -> pol_scope = off ("no valid Category A EVPA angle
+            calibrator at observing band"), {ANGLE_CAL} = none. Go to P7.
+          - Passes -> {ANGLE_CAL} = pol_angle_calibrator.field_name; continue
+            to P6d.
+     P6d. Leakage D-term calibrator (REQUIRED for feasibility; check
+          leakage_cal_candidates with name in {CAL_FIELDS}, T.pol_scope):
+          1. Zero-pol leakage cal: candidate with effective_role_at_band ==
+             'leakage_zero_pol' AND n_scans >= 1 -> pol_scope = on (Df).
+          2. Polarized / unknown-pol Df+QU cal (circular feeds): candidate
+             with n_scans >= 3 AND pa_spread_deg >= 30.0 -> pol_scope = on
+             (Df+QU; note percent-level caveat if pa_spread_deg < 60.0).
+          3. None matched -> pol_scope = off (quote best candidate
+             pa_spread_deg / n_scans and absence of a zero-pol leakage cal),
+             {ANGLE_CAL} = none.
+
+P7.  Flux and polarization models (Step 4):
+     - pol_scope == off ->
+       ms_setjy({CAL_MS}, workdir, usescratch=True,
+       manual_flux={MANUAL_FLUX} (if given), execute=False).
+       flux_fields == [] -> hard stop (report skipped_no_standard /
+       skipped_fields). Else -> run.
+     - pol_scope == on (implies {ANGLE_CAL} != none) ->
+       ms_setjy({CAL_MS}, workdir, usescratch=True,
+       exclude_fields={ANGLE_CAL}, manual_flux={MANUAL_FLUX} (if given),
+       execute=False) -> run ONLY if flux_fields is non-empty;
+       ms_setjy_polcal({CAL_MS}, field={ANGLE_CAL}, workdir=workdir,
+       spw={USER_SPW}, execute=False) -> run;
+       ms_verify_model({CAL_MS}, field={CAL_FIELDS},
+       polcal_fields={ANGLE_CAL}) -> cross-hands missing/zero on
+       {ANGLE_CAL} (for do_split=False + {USER_SPW}, check SPWs inside
+       {USER_SPW} only): hard stop.
+     Note ms_setjy warnings (3C138 K/Ka/Q flare, 3C48 < 4 GHz,
+     n_range_checked == 0 solar-system models, skipped_no_standard).
+
+P8.  UV limits and refant (Step 5):
+     P8a. Default {UVRANGE} = "", {UV_EXCLUDED_ANTS} = [].
+          ms_field_list({CAL_MS}) -> inspect {BP_FIELD} resolved_source
+          and warnings (ordered):
+          1. warning "configuration of this MS is unknown" -> check
+             ms_observation_info({CAL_MS}) array_config (or proposal/SDM
+             config); if grade X in that config -> apply P8a.2; else
+             continue to P8a.2--P8a.5.
+          2. warning "do not use this field as a calibrator" -> switch
+             {BP_FIELD} to another bandpass cal, refresh {BP_CENTRE_GHZ}
+             and {BP_MIN_EL} via ms_elevation_vs_time({CAL_MS},
+             workdir=workdir), and re-run P8a on the new {BP_FIELD}; or
+             stop if none available.
+          3. resolved_source == null (UNAVAILABLE in field_flags) -> do
+             not invent a uvrange; interactive: ask user; hands-off:
+             apply P8a.2.
+          4. warning "pass uvrange='...'" -> set {UVRANGE} to that
+             string; record any antennas named with < 4 baselines as
+             {UV_EXCLUDED_ANTS}.
+          5. resolved_source == True (COMPLETE) or ms_setjy warning
+             "is resolved on long baselines" with no valid uvrange ->
+             use CASA's built-in standard model (never pass model=);
+             switch {BP_FIELD} (and refresh/re-run P8a as in P8a.2) if
+             an unresolved cal exists, else note or stop if baselines
+             exceed safe UV limit.
+     P8b. ms_refant({CAL_MS}, field={BP_FIELD}) -> check T.refant
+          (exclude flag_score ~ 0 and {UV_EXCLUDED_ANTS}; flag_score null =
+          not measured, never dead: rank on geo_score and note the tool
+          warning); record top 3.
+
+P9.  Initial bandpass (Step 6):
+     ms_initial_bandpass({CAL_MS}, bp_field={BP_FIELD},
+     applycal_field={BP_FIELD}, ref_ant={REFANT}, workdir=workdir,
+     priorcals={PRIORCALS}, all_spw={USER_SPW}, uvrange={UVRANGE},
+     target_fields={IBP_TARGET_FIELDS}, execute=False) -> run.
+     Verify with ms_verify_caltables({CAL_MS},
+     init_gain_table={WORKDIR}/init_gain.g, bp_table={WORKDIR}/BP0.b).
+     Non-zero rc OR caltables_valid == False -> verify {BP_FIELD} and
+     {PRIORCALS}, regenerate and retry ONCE with rank-2 refant (explicit
+     exception to the non-zero rc stop rule); still failing -> hard stop.
+
+P10. Model check and initial residual rflag (Step 7):
+     ms_verify_model({CAL_MS}, field={BP_FIELD}). Check T.model:
+     - Real model -> ms_apply_initial_rflag({CAL_MS}, workdir,
+       field={BP_FIELD}, timedevscale/freqdevscale per T.rflag,
+       execute=False) -> run.
+     - 1 Jy default AND {BP_FIELD} in ms_setjy skipped_fields ->
+       ms_apply_initial_rflag({CAL_MS}, workdir, field={BP_FIELD},
+       skip_no_model=True).
+     - 1 Jy default AND {BP_FIELD} NOT in skipped_fields -> hard stop.
+
+P11. Completion gate: ms_workflow_status(ms_path, workdir).
+     Check T.done -> fail: hard stop.
+     Done: report per-step outcomes, warnings, workdir, pol_scope,
+     angle_cal.
+```
+
+Side rules:
+- Pre-calibration is NOT complete after `ms_setjy` (P7). P8--P11 are mandatory.
+- Never run `ms_initial_bandpass` or `ms_apply_initial_rflag` on a distinct
+  `angle_cal`, on a phase calibrator, or on target fields (`applycal_field`
+  and `field` are strictly `{BP_FIELD}`).
+- Never iterate `ms_initial_bandpass` once `init_gain.g` and `BP0.b` are valid.
+  To reset a corrupted FLAG state, restore the flag backup or re-split `{CAL_MS}`.
+- Never import or run `casatasks` or `casatools` directly in bash. Run every
+  generated script as written via `run-step.sh --wait 240` until `status=done`
+  (`rc=0`); do not Read the script first.
+- Before every modifying call, record a one-line Pre-Call Provenance Gate check
+  (`parameter | tool_name -> exact_returned_value | value_to_pass`).
 
 ---
 
-## Step 1 -- Online flags
+## Thresholds
 
-`ms_apply_preflag` applies the online flags as-is -- do not edit them. They are
-deterministic hardware records.
-
----
-
-## Step 2 -- Pre-calibration flagging and calibrator split
-
-`ms_apply_preflag` applies its flagging steps in a single `flagdata(mode='list')`
-pass (online, quack, shadow, zero-clip, tfcrop, polarization extension) and
-splits calibrators to `calibrators.ms` when `do_split=True` (default). It quacks
-the first 5 s of every scan (`quack_interval_s`): the first integrations read 4
-to 17 % low. When the request asks not to split `ms_path`, pass `do_split=False`
-to flag `ms_path` in place without creating `calibrators.ms` (`cal_fields` is
-optional when `do_split=False`), and run Steps 3--8 against `ms_path` directly.
-
-**Always generate the script first (`execute=False`).** `preflag_cmds.txt` is
-the audit record of what is flagged. Record the Pre-Call Provenance Gate line
-(`parameter | tool_name -> exact_returned_value | value_to_pass`) before each
-modifying call (`ms_set_intents`, `ms_apply_preflag`, `ms_setjy`,
-`ms_setjy_polcal`, `ms_initial_bandpass`, `ms_apply_initial_rflag`).
-
----
-
-## Step 3 -- Prior calibration tables
-
-`ms_generate_priorcals` generates four deterministic tables. After running,
-verify with `ms_verify_priorcals`:
-
-| Table | Required | If missing |
-|-------|----------|-----------|
-| `gain_curves.gc` | Yes -- hard stop | Data cannot be calibrated without elevation gain curves |
-| `opacities.opac` | K-band and above (`bp_field_centre_ghz` >= 18) | Empty table: hard stop at K-band and above; note and continue below K-band |
-| `requantizer.rq` | VLA WIDAR data; it matters for 3-bit samplers | Pass it whenever gencal writes it. On 8-bit data the solutions are the same value over and over, which is harmless. It is skipped when the MS has no SYSPOWER rows (e.g. a split copy). Do not infer the data's era from the skip, and do not skip by observation date. Nothing to do when the tool reports it skipped; record the reason as reported |
-| `antpos.ap` | No | Skip silently if gencal returns empty; note if returned with rows |
-
-A missing `gain_curves.gc` (any band), or a missing `opacities.opac` at K-band
-and above, means `gencal` could not access the telescope correction database.
-Do not proceed -- escalate. Below K-band a missing `opacities.opac` is expected.
-
----
-
-## Step 4 -- Flux density model (setjy)
-
-`ms_setjy` sets Stokes I flux models for the flux calibrators it finds,
-resolving the standard PER FIELD from that field's observing frequency. Do not
-pass `standard` -- see "Flux standards" in `07-calibration-execution.md` for why
-it is an override that skips the frequency check.
-
-Pass `usescratch=True`. `ms_verify_model` reads the physical MODEL_DATA column
-before the residual rflag, and a virtual model writes no column.
-
-**Check the warnings field in the response:**
-
-| Warning | Action |
-|---------|--------|
-| `CALIBRATOR_RESOLVED_WARNING` | Use the component model listed in the warning, not a point source model |
-| Bandpass calibrator has a UV limit | See "UV limits on the bandpass calibrator" at the end of Step 5 |
-| 3C138 present at K/Ka/Q | Source was in flare in early 2025 -- note in summary; flux scale may be affected |
-| 3C48 present below 4 GHz | PA is unstable at these frequencies -- viable for Stokes I only |
-
-The returned `flux_fields` list confirms which fields received a model. A flux
-calibrator missing from it is one of two different problems, and the response
-separates them:
-
-- In `skipped_fields` -- the name did not match a catalogued flux calibrator.
-  Check the spelling against `ms_field_list`.
-- In `skipped_no_standard` -- the source WAS found, but no standard applies at
-  its observing frequency. **This is not a naming problem and re-running will
-  not fix it.** The reason names the model's validity range and the observed
-  span. You need a different flux calibrator for this band. On ALMA that is
-  normally a solar-system body; a 3C source at Band 6 is far outside
-  Perley-Butler 2017's 50 GHz ceiling.
-
-Also read `n_range_checked`. A solar-system body modelled at a constant
-brightness temperature is scaled without any frequency check, because CASA
-codes no range for it. That is expected, not a defect -- but it means the model
-is unverified at your band, so treat a surprising flux scale as plausible
-rather than impossible.
-
-**Polarisation is in scope when `ms_pol_cal_conditions` reports both
-`pol_angle_calibrator.available` and `leakage_calibrator.available`, the angle
-cal's `pol_angle_deg` is not UNAVAILABLE at the band, and `ms_correlator_config`
-reports `full_stokes`. Decide this before any `ms_setjy` call; then set every model here, once, before the
-initial bandpass:**
-
-1. `ms_pol_cal_conditions` → the angle calibrator (`pol_angle_calibrator`).
-2. `ms_setjy(usescratch=True, exclude_fields=<angle cal>)`. `usescratch` cannot
-   be mixed within one MS without corrupting the flux scale, and
-   `ms_setjy_polcal` always uses `True`.
-3. `ms_setjy_polcal` on the angle cal (skill 09 Step 1 has the detail).
-4. `ms_verify_model(field=<all cals>, polcal_fields=<angle cal>)`.
-
-The angle cal is usually also the flux and bandpass cal. Done this way it carries
-its full Stokes model through the initial bandpass, the residual rflag, the gain
-solve and fluxscale. Excluding it from `ms_setjy` and deferring `ms_setjy_polcal`
-to the polcal stage would leave it at the 1 Jy default for all of those. Skill
-09 Step 1 is then already done; do not re-run it.
-
-A zero-polarisation leakage calibrator (3C84, 3C147 at low frequency) needs no
-model of its own: a `Df` solve assumes unit Stokes I and zero Q, U and solves
-for the leakage.
-
----
-
-## Step 5 -- Reference antenna selection
-
-**Score the refant on every calibrator it must serve, not just the bandpass
-calibrator.** `ms_refant`'s flag heuristic is computed only over the `field` you
-pass it. An antenna can rank top on the bandpass cal yet be heavily flagged on
-the phase cal -- different scans, elevation, and RFI -- and scoring on the BP field
-alone is blind to that. The same refant is used for all solves (G0, K, B, and the
-gain solve over flux+phase cals), so it must be well populated on all of them. The
-phase cal especially: the science target inherits its gain solutions, so a refant
-weak on the phase cal corrupts the target even when the bandpass looks perfect.
-
-In precal the initial bandpass solves on the bandpass calibrator alone, so run
-`ms_refant(calibrators.ms, field=bp_field)` once. The calibrate stage runs
-`ms_refant` once per calibrator field and chooses the antenna that ranks well on
-**all** of them, before the full solve.
-
-A `flag_score` near 0 means the antenna is fully flagged on that field -- never
-pick it, however high it ranks on another. Prefer the highest-ranked antenna with
-a healthy `flag_score` in every list over the top pick of any single list.
-
-| Condition | Action |
-|-----------|--------|
-| Candidate `flag_score` near 0 on *any* calibrator field | Disqualify -- dead on that field; drop to the next antenna healthy on all fields |
-| Top-ranked antenna has `flag_score` ≫ `geo_score` (periphery of array) | Note this -- peripheral refants can cause phase-wrapping on long baselines at high freq |
-| Only one heuristic used (completeness flag `INFERRED`) | Accept result but note lower confidence |
-| Fewer than 3 antennas scored (`n_antennas` < 3) | Escalate -- array is too sparse for reliable refant selection |
-
-Record the top 3 cross-field candidates. If a solve fails or a gain solve flags
-heavily, first check whether the refant is weak on that solve's field, then try
-the next cross-field candidate before changing other parameters.
-
-**UV limits on the bandpass calibrator.** Read the bandpass field's
-`resolved_source` and warnings in `ms_field_list`. For a field outside the
-bundled catalogue, the tool takes them from the VLA calibrator list at the
-band of the field's centre frequency. The limits are band-specific: 3C84 has
-`uvmin 12 klambda` at L-band and no limit at C-band. The tool projects the
-baselines with data toward the field at the start, middle and end of each of
-its scans, and counts, per antenna, the baselines inside the `uvrange`. The
-field is usable only if at least 70% of the antennas keep 4 baselines at every
-one of those times. The note gives the time with the fewest. Without scan
-times the tool counts physical lengths, an upper limit, and the note says so.
-
-| `ms_field_list` for the bandpass field | Action |
+| Name | Limit |
 |---|---|
-| warning says `pass uvrange='...'` | Pass that `uvrange` to `ms_initial_bandpass` and the later bandpass and gain solves on this field, whatever refant you chose |
-| warning also names antennas with fewer than 4 baselines | Those antennas get no solution on this field at one or more scan times. Pass the `uvrange` anyway. Name them in the summary; do not pick one as refant |
-| warning says `do not use this field as a calibrator` | The list grades it X in every configuration, or X in this MS's configuration (`ms_observation_info` `array_config`), or the `uvrange` leaves fewer than 70% of the antennas with 4 baselines at one or more scan times. Pick another bandpass calibrator or stop and report |
-| warning says `configuration of this MS is unknown` | The list grades it X in the named configurations. Check the configuration from the observation's proposal or the SDM `configName`. If it is one of them, treat it as the row above |
-| `true`, COMPLETE | Bundled-catalogue source. Follow `CALIBRATOR_RESOLVED_WARNING` |
-| `false`, no warning | No `uvrange` |
-| UNAVAILABLE | Unknown structure; the note says why. Say so in the summary. Do not invent a `uvrange`: in interactive mode ask the user; hands-off, pick another bandpass calibrator or stop and report |
+| `T.import` | `ms_verify_import`: `ready_for_preflag == True` (`ms_valid`, `flag_file_exists`, `flag_file_n_commands > 0`) |
+| `T.dead_ant` | Per-calibrator `ms_antenna_amp_stats({CAL_MS}, field=<cal>, spw={USER_SPW_WHOLE}, datacolumn='DATA')`: dead when on `<best_cal>` (highest-`array_median_amp` cal with `n_unflagged_samples > 0`) `ratio_to_array_median <= 0.05` and `near_zero_fraction >= 0.95`, and no other cal with `n_unflagged_samples > 0` has `ratio_to_array_median >= 0.50` and `amp_median > 2 * amp_median(<best_cal>)` (`1..max(3, int(0.15 * N_ANT))` flag across all fields on `{VIS}` and `{CAL_MS}`, one call if equal; more -> hard stop) |
+| `T.priorcals` | `tables[]`: `gain_curves.gc` `valid == True` when `telescope == 'VLA'` (all bands; `skipped` allowed on MeerKAT / uGMRT / ALMA, where `priorcals_list == []` is valid); `opacities.opac` `valid == True` when `telescope == 'VLA'` and `{BP_CENTRE_GHZ} >= 18` (optional below 18 GHz); `requantizer.rq` pass when valid (skipped if no `SYSPOWER`); `antpos.ap` optional |
+| `T.pol_scope` | Feasible (`pol_scope = on`) iff ALL hold (unless overridden by `pol_scope: off` / `stokes=I`): `full_stokes == True` and `>= 1` in-scope (`{USER_SPW_WHOLE}` if given) 4-correlation circular SPW in `ms_spectral_window_list`; `polarization_basis == 'circular'`; Category A EVPA angle calibrator in `{CAL_FIELDS}` (`pol_angle_calibrator.available == True`, `category == 'A'`, `pol_angle_deg != null`, not `UNAVAILABLE` in `field_flags`); AND a D-term leakage calibrator in `{CAL_FIELDS}`: `leakage_zero_pol` `>= 1` scan (`Df`), OR any calibrator with `n_scans >= 3` and `pa_spread_deg >= 30.0` (`Df+QU`; `30..60` usable with caveat, `>= 60` clean). Missing any prerequisite -> `pol_scope = off` (Stokes I only) |
+| `T.refant` | `n_antennas >= 3` (else escalate); exclude `flag_score` near 0 (`null` = not measured, keep) and `{UV_EXCLUDED_ANTS}`; note `flag_score >> geo_score` (peripheral) or `INFERRED` |
+| `T.model` | `{BP_FIELD}`: `pinned at MODEL=1 Jy default` allowed only if in `ms_setjy.skipped_fields` (`skip_no_model=True`); `{ANGLE_CAL}` (`pol_scope == on`): cross-hands non-zero |
+| `T.rflag` | `{BP_MIN_EL} < 30` -> `timedevscale=7.0, freqdevscale=7.0`; else `5.0, 5.0`; `timecutoff=4.0, freqcutoff=4.0` |
+| `T.done` | `missing_precal_steps == []` AND `next_recommended_step == 'delay_bandpass_gain'` |
 
 ---
 
-## Step 6 -- Initial bandpass
+## Placeholder reference
 
-`ms_initial_bandpass` runs three CASA tasks in sequence (gaincal → bandpass → applycal)
-and populates the CORRECTED column.
-
-**This tool runs casatasks -- it can take several minutes on large MSs.**
-
-**Set `applycal_field` to the bandpass calibrator field at this stage.** It is a
-required argument with no default. Gains are solved on the bandpass calibrator
-only (`bp_field`), so it is the only field with a valid solution. The Step 3
-applycal must be restricted to that field -- applying to other fields under the
-default `applymode='calflagstrict'` flags them for lack of a matching solution
-and silently corrupts the FLAG state of every non-BP calibrator (observed in
-practice). There is no flagversions rollback in this build, so the only recovery
-is to re-split `calibrators.ms`. Pass `applycal_field=bp_field` here; reserve
-`applycal_field=''` (all fields) for stages where all fields genuinely have
-solutions.
-
-**Never re-run `ms_initial_bandpass` before the final gain/pol solves.** It is a
-one-shot bootstrap to populate CORRECTED for residual rflag on the BP cal -- not
-something to iterate. If you need a clean FLAG state for the final solves,
-re-split `calibrators.ms` rather than re-running this tool.
-
-If the script reports either caltable missing, do not proceed to rflag. Diagnose:
-1. Was `bp_field` correct? Cross-check against `ms_field_list` intents.
-2. Was the refant heavily flagged on the bandpass calibrator scans? Try rank-2.
-3. Were prior caltables passed in `priorcals`? If `opacities.opac` was missing earlier, this will fail silently.
+| Placeholder | Source tool / arg | What to extract |
+|---|---|---|
+| `{VIS}` | provided | full MS path |
+| `{WORKDIR}` | provided | output directory |
+| `{ONLINE_FLAG_FILE}` | arg `online_flags` | `.flagonline.txt` path, or `""` when `online_flags=none` |
+| `{DO_SPLIT}` | arg (default `True`) | `False` only when asked not to split `{VIS}` |
+| `{CAL_MS}` | P4 | `{WORKDIR}/calibrators.ms` if `do_split=True`, else `{VIS}` |
+| `{CAL_FIELDS}` | inspect / `ms_set_intents` / `ms_field_list` | comma-separated calibrator field names |
+| `{BP_FIELD}` | inspect / `ms_field_list` | bandpass calibrator field name |
+| `{BP_MIN_EL}` | inspect / `ms_elevation_vs_time` | `fields_summary[].el_min_deg` for `{BP_FIELD}` |
+| `{BP_CENTRE_GHZ}` | inspect / `ms_field_list` | `fields[].observing_frequency.centre_ghz` for `{BP_FIELD}` |
+| `{USER_SPW}` | arg `spw` (default `""`) | explicit user SPW selection if given |
+| `{USER_SPW_WHOLE}` | P4 | `{USER_SPW}` stripped to whole-SPW IDs/ranges only (no `:chan` suffix) |
+| `{PRIORCALS}` | `ms_verify_priorcals` | `priorcals_list` |
+| `{MANUAL_FLUX}` | arg `manual_flux` (optional) | per-field flux dict for sources CASA cannot model |
+| `{ANGLE_CAL}` | P6c (`ms_pol_cal_conditions`) | `pol_angle_calibrator.field_name` (or `none`) |
+| `{UVRANGE}` | P8a.4 (`ms_field_list`) | `uvrange` string from `{BP_FIELD}` warning, else `""` |
+| `{UV_EXCLUDED_ANTS}` | P8a.4 (`ms_field_list`) | antennas named with `< 4` baselines inside `{UVRANGE}` |
+| `{REFANT}` | P8b (`ms_refant`) | top valid candidate on `{BP_FIELD}` |
+| `{IBP_TARGET_FIELDS}` | P9 | `""` when `{CAL_MS}` has a separate `CALIBRATE_PHASE` field; else `{BP_FIELD}` (or remaining `{CAL_FIELDS}`) |
 
 ---
 
-## Step 8 -- Initial RFI flagging on residuals
+## Step 1 -- Online flags (P2)
 
-**`ms_apply_initial_rflag` requires a `field` argument -- there is no all-field
-default, by design.** Residual rflag is only meaningful on a field whose
-CORRECTED column is genuinely calibrated at the point you call it.
-
-**At this stage that field is strictly the bandpass calibrator
-(`field={BP_FIELD}`).** `ms_initial_bandpass(bp_field=bp_field,
-applycal_field=bp_field)` solves `init_gain.g` and `BP0.b` once on `{BP_FIELD}`
-and populates calibrated `CORRECTED_DATA` on `{BP_FIELD}` alone. Run
-`ms_verify_model(calibrators.ms, field=bp_field)` first (a residual against the
-1 Jy default model is the sky, not RFI; skip residual flagging if `bp_field` has
-no physical `setjy` / `setjy_polcal` model), then run
-`ms_apply_initial_rflag(calibrators.ms, workdir, field=bp_field, execute=False)`
--> run.
-
-**WARNING -- distinct polarization-angle calibrator (`pol_scope: on` and
-`angle_cal != bp_field`):**
-- Do **NOT** run `ms_apply_initial_rflag(field=angle_cal)` in `precal`:
-  `angle_cal`'s `CORRECTED_DATA` is uncalibrated in `precal` (`CORRECTED - MODEL`
-  would be uncorrected gain/bandpass error and flag ~90% of `angle_cal`).
-- Do **NOT** run an independent per-channel `ms_initial_bandpass(bp_field=angle_cal)`
-  in `precal`: faint or high-frequency polarization calibrators often lack
-  per-channel SNR for an unaveraged bandpass solve (causing `applymode='calflag'`
-  to wipe out `angle_cal`), and `precal` does not hold gaincal / applycal tool
-  grants for a separate `BP0.b` transfer.
-- Instead, keep `precal` Steps 6 and 8 strictly on `{BP_FIELD}` (matching
-  `precal.md`). A distinct `angle_cal` receives calibrated `CORRECTED_DATA` in
-  `calibrate` Step 7b via `{BP_FIELD}`'s `bandpass.B` + `gain.fluxscaled` (with
-  `gainfield=angle_cal`), and any narrowband RFI-corrupted SPW on `angle_cal`
-  is handled in `polcal` Step 2 (caltable flagging on `kcross.K` or SPW
-  exclusion) and `13-postcal-rfi-flagging.md` Step 1.
-
-On every other field (such as the phase calibrator or any field without
-calibrated `CORRECTED_DATA`), `CORRECTED - MODEL` is dominated by uncorrected
-gain/phase error or a 1 Jy default model -- not RFI -- so a residual pass there
-flags almost the entire field, recoverable only by re-splitting the calibrators.
-
-Residual flagging never runs on the phase calibrator or the target: neither has
-a true model. Later residual flagging on the primaries (flux and polarization
-calibrators) is 13-postcal-rfi-flagging.md Step 1, with the threshold set at
-N × the thermal floor from clean SpWs.
-
-`ms_apply_initial_rflag` runs rflag + tfcrop on the residual column in a single
-flagdata list-mode pass. `flagbackup=True` saves a versioned backup automatically.
-
-If the bandpass calibrator minimum elevation during its scans (`bp_cal_min_elevation_deg`
-from orientation) is < 30 deg, use `timedevscale=7, freqdevscale=7` instead of the
-defaults (5, 5). Elevated system temperature at low elevations inflates scatter
-and causes false positives at tighter thresholds.
+Raw ASDM/SDM ingestion is handled upstream in `00b-import.md`. Never edit
+`.flagonline.txt`. Pass `online_flag_file` straight to `ms_apply_preflag` (or
+`""` only when the user explicitly states `online_flags=none`; a missing flag
+file without that statement is a hard stop in `P2`).
 
 ---
 
-## Decision gate -- proceed to full calibration solve?
+## Step 2 -- Preflag, calibrator split, and dead-antenna flagging (P4)
 
-After Step 8, make a go/no-go decision:
+```
+ms_apply_preflag(
+    ms_path          = {VIS},
+    workdir          = {WORKDIR},
+    cal_fields       = {CAL_FIELDS},        # "" when do_split=False
+    online_flag_file = {ONLINE_FLAG_FILE},
+    spw              = {USER_SPW_WHOLE},    # "" when do_split=False; whole SPW IDs only
+    quack_interval_s = 5.0,
+    do_split         = {DO_SPLIT},
+    execute          = False,
+)  # -> run
+# One call per distinct calibrator <cal> in {CAL_FIELDS} (never pool fields):
+ms_antenna_amp_stats(
+    ms_path    = {CAL_MS},
+    field      = <cal>,
+    spw        = {USER_SPW_WHOLE},
+    datacolumn = 'DATA',
+)
+# If 1..max(3, int(0.15 * N_ANT)) antennas match T.dead_ant, flag each on {VIS} and {CAL_MS} (all fields; one call if {CAL_MS} == {VIS}):
+ms_flag_data(
+    ms_path = <{VIS} and {CAL_MS}>,
+    workdir = {WORKDIR},
+    antenna = <dead antenna name>,
+    reason  = '<name> dead unflagged antenna (T.dead_ant in precal P4b)',
+    execute = True,
+)
+```
+Applies online, quack, shadow, zero-clip, `tfcrop`, and polarization extension
+in one `flagdata(mode='list')` pass (`preflag_cmds.txt` is the audit record),
+then flags unflagged dead noise-floor antennas that `clipzeros=True` misses.
+With `do_split=True` and non-empty `{USER_SPW_WHOLE}`, `mstransform(reindex=False)`
+preserves original SPW IDs (channel slices `:` are rejected).
 
-| Condition | Decision |
-|-----------|----------|
-| `gain_curves.gc` missing | Hard stop -- do not proceed |
-| `opacities.opac` missing at K-band and above | Hard stop -- do not proceed |
-| Initial bandpass caltables missing | Hard stop -- diagnose before proceeding |
-| Bandpass calibrator model is the 1 Jy default | Hard stop -- re-run setjy before proceeding |
-| None of the above | Proceed to calibration solve |
+---
 
-Pass `workdir` forward to the calibration solve. Calibrate re-derives refant,
-priorcals and bp_field itself.
+## Step 3 -- Prior calibration tables (P5)
+
+```
+ms_generate_priorcals(ms_path={CAL_MS}, workdir={WORKDIR}, execute=False)  # -> run
+ms_verify_priorcals(ms_path={CAL_MS}, workdir={WORKDIR})
+```
+Record `priorcals_list` as `{PRIORCALS}`. Do not infer data era or skip
+`requantizer.rq` by date; record the tool's skip reason if `SYSPOWER` is absent.
+
+---
+
+## Step 4 -- Flux and polarization models (P6--P7)
+
+```
+ms_setjy(
+    ms_path        = {CAL_MS},
+    workdir        = {WORKDIR},
+    usescratch     = True,
+    exclude_fields = {ANGLE_CAL},   # "" when pol_scope == off; {ANGLE_CAL} when pol_scope == on
+    manual_flux    = {MANUAL_FLUX}, # omit unless given in args
+    execute        = False,
+)
+```
+Never pass `standard` (resolved per field from observing frequency). When
+`pol_scope == on`, also run:
+```
+ms_setjy_polcal(ms_path={CAL_MS}, field={ANGLE_CAL}, workdir={WORKDIR}, spw={USER_SPW}, execute=False)  # -> run
+ms_verify_model(ms_path={CAL_MS}, field={CAL_FIELDS}, polcal_fields={ANGLE_CAL})
+```
+`09-polcal-execution.md` `L3` is then done; do not re-run `ms_setjy_polcal`. Zero-pol leakage calibrators
+(3C84, 3C147 at low frequency) need no model of their own.
+
+---
+
+## Step 5 -- UV limits and reference antenna (P8)
+
+```
+ms_field_list(ms_path={CAL_MS})
+ms_refant(ms_path={CAL_MS}, field={BP_FIELD})
+```
+Apply P8a--P8b. Call `ms_observation_info({CAL_MS})` only if P8a.1 triggers.
+Calibrate (skill 07) re-scores `ms_refant` across all calibrator fields later.
+
+---
+
+## Step 6 -- Initial bandpass (P9)
+
+```
+ms_initial_bandpass(
+    ms_path        = {CAL_MS},
+    bp_field       = {BP_FIELD},
+    applycal_field = {BP_FIELD},          # required; strictly {BP_FIELD}
+    ref_ant        = {REFANT},
+    workdir        = {WORKDIR},
+    priorcals      = {PRIORCALS},
+    all_spw        = {USER_SPW},
+    uvrange        = {UVRANGE},
+    target_fields  = {IBP_TARGET_FIELDS}, # "" unless no separate CALIBRATE_PHASE field
+    execute        = False,
+)  # -> run
+ms_verify_caltables(ms_path={CAL_MS}, init_gain_table='{WORKDIR}/init_gain.g', bp_table='{WORKDIR}/BP0.b')
+```
+
+---
+
+## Step 7 -- Model check and initial residual rflag (P10)
+
+```
+ms_verify_model(ms_path={CAL_MS}, field={BP_FIELD})
+ms_apply_initial_rflag(
+    ms_path       = {CAL_MS},
+    workdir       = {WORKDIR},
+    field         = {BP_FIELD},
+    timedevscale  = 7.0 if {BP_MIN_EL} < 30 else 5.0,
+    freqdevscale  = 7.0 if {BP_MIN_EL} < 30 else 5.0,
+    skip_no_model = False,   # True (writes no script; skip run-step.sh) when P10 non-flux branch holds
+    execute       = False,
+)  # -> run (skip run when skip_no_model=True)
+```
+Finish with P11 (`ms_workflow_status(ms_path, workdir)`).

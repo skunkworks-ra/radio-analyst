@@ -50,6 +50,14 @@ class TestScriptGeneration:
         assert script_path.exists()
         assert "field='3C147'" in script_path.read_text()
 
+    def test_uvrange_written_only_when_given(self, real_ms_raw, tmp_path):
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+        run(real_ms_raw, "3C147", "", str(workdir / "a.B"), str(workdir), uvrange="<40klambda")
+        run(real_ms_raw, "3C147", "", str(workdir / "b.B"), str(workdir))
+        assert "    uvrange='<40klambda'," in (workdir / "bandpass_a_B.py").read_text()
+        assert "uvrange=" not in (workdir / "bandpass_b_B.py").read_text()
+
 
 class TestSpwCoverageWiring:
     def test_warning_surfaces_when_solve_field_misses_a_spw(self, real_ms_raw, tmp_path):

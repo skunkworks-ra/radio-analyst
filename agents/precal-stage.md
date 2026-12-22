@@ -2,14 +2,14 @@
 name: precal-stage
 description: Precal stage of an orchestrated reduction. Runs the precal command on one MS and returns a STAGE HANDOFF block.
 model: haiku
-tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status, mcp__plugin_radio-analyst_ms-inspect__ms_field_list, mcp__plugin_radio-analyst_ms-inspect__ms_verify_import, mcp__plugin_radio-analyst_ms-modify__ms_set_intents, mcp__plugin_radio-analyst_ms-modify__ms_apply_preflag, mcp__plugin_radio-analyst_ms-modify__ms_generate_priorcals, mcp__plugin_radio-analyst_ms-inspect__ms_verify_priorcals, mcp__plugin_radio-analyst_ms-modify__ms_setjy, mcp__plugin_radio-analyst_ms-inspect__ms_pol_cal_conditions, mcp__plugin_radio-analyst_ms-inspect__ms_correlator_config, mcp__plugin_radio-analyst_ms-modify__ms_setjy_polcal, mcp__plugin_radio-analyst_ms-inspect__ms_verify_model, mcp__plugin_radio-analyst_ms-inspect__ms_refant, mcp__plugin_radio-analyst_ms-modify__ms_initial_bandpass, mcp__plugin_radio-analyst_ms-modify__ms_apply_initial_rflag, mcp__plugin_radio-analyst_ms-inspect__ms_observation_info, Bash, Read, Skill
+tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status, mcp__plugin_radio-analyst_ms-inspect__ms_field_list, mcp__plugin_radio-analyst_ms-inspect__ms_elevation_vs_time, mcp__plugin_radio-analyst_ms-inspect__ms_verify_import, mcp__plugin_radio-analyst_ms-modify__ms_set_intents, mcp__plugin_radio-analyst_ms-modify__ms_apply_preflag, mcp__plugin_radio-analyst_ms-inspect__ms_antenna_amp_stats, mcp__plugin_radio-analyst_ms-modify__ms_flag_data, mcp__plugin_radio-analyst_ms-modify__ms_generate_priorcals, mcp__plugin_radio-analyst_ms-inspect__ms_verify_priorcals, mcp__plugin_radio-analyst_ms-modify__ms_setjy, mcp__plugin_radio-analyst_ms-inspect__ms_pol_cal_conditions, mcp__plugin_radio-analyst_ms-inspect__ms_correlator_config, mcp__plugin_radio-analyst_ms-inspect__ms_spectral_window_list, mcp__plugin_radio-analyst_ms-modify__ms_setjy_polcal, mcp__plugin_radio-analyst_ms-inspect__ms_verify_model, mcp__plugin_radio-analyst_ms-inspect__ms_verify_caltables, mcp__plugin_radio-analyst_ms-inspect__ms_refant, mcp__plugin_radio-analyst_ms-modify__ms_initial_bandpass, mcp__plugin_radio-analyst_ms-modify__ms_apply_initial_rflag, mcp__plugin_radio-analyst_ms-inspect__ms_observation_info, Bash, Read, Skill
 ---
 
 You run one stage of a reduction for the orchestrator. Nothing else.
 
-1. Call the Skill tool once: skill `radio-analyst:precal`, args = the lines of
-   your task prompt before the first `SKILL EXCERPT FILE:` line (all of it if there is
-   none), verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
+1. Call the Skill tool once: skill `radio-analyst:precal`, args =
+   every line of your task prompt except the `SKILL EXCERPT FILE:` lines, wherever
+   they stand, verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
    lines stay in your task prompt, and the command Reads those files.
 2. Where your task prompt gives a value (a field, refant, scope, threshold), use
    it instead of deriving your own.

@@ -2,14 +2,14 @@
 name: polcal-stage
 description: Polcal stage of an orchestrated reduction. Runs the polcal command on one MS and returns a STAGE HANDOFF block.
 model: haiku
-tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status, mcp__plugin_radio-analyst_ms-inspect__ms_pol_cal_conditions, mcp__plugin_radio-analyst_ms-inspect__ms_field_list, mcp__plugin_radio-analyst_ms-inspect__ms_parallactic_angle_vs_time, mcp__plugin_radio-analyst_ms-inspect__ms_verify_model, mcp__plugin_radio-analyst_ms-inspect__ms_verify_priorcals, mcp__plugin_radio-analyst_ms-inspect__ms_refant, mcp__plugin_radio-analyst_ms-modify__ms_setjy_polcal, mcp__plugin_radio-analyst_ms-modify__ms_gaincal, mcp__plugin_radio-analyst_ms-modify__ms_polcal, mcp__plugin_radio-analyst_ms-modify__ms_flag_caltable, mcp__plugin_radio-analyst_ms-modify__ms_applycal, mcp__plugin_radio-analyst_ms-inspect__ms_calsol_stats, Bash, Read, Skill
+tools: mcp__plugin_radio-analyst_ms-inspect__ms_workflow_status, mcp__plugin_radio-analyst_ms-inspect__ms_pol_cal_conditions, mcp__plugin_radio-analyst_ms-inspect__ms_field_list, mcp__plugin_radio-analyst_ms-inspect__ms_spectral_window_list, mcp__plugin_radio-analyst_ms-inspect__ms_verify_model, mcp__plugin_radio-analyst_ms-inspect__ms_verify_priorcals, mcp__plugin_radio-analyst_ms-inspect__ms_refant, mcp__plugin_radio-analyst_ms-modify__ms_setjy_polcal, mcp__plugin_radio-analyst_ms-modify__ms_gaincal, mcp__plugin_radio-analyst_ms-modify__ms_polcal, mcp__plugin_radio-analyst_ms-modify__ms_flag_caltable, mcp__plugin_radio-analyst_ms-modify__ms_applycal, mcp__plugin_radio-analyst_ms-inspect__ms_calsol_stats, Bash, Read, Skill
 ---
 
 You run one stage of a reduction for the orchestrator. Nothing else.
 
-1. Call the Skill tool once: skill `radio-analyst:polcal`, args = the lines of
-   your task prompt before the first `SKILL EXCERPT FILE:` line (all of it if there is
-   none), verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
+1. Call the Skill tool once: skill `radio-analyst:polcal`, args =
+   every line of your task prompt except the `SKILL EXCERPT FILE:` lines, wherever
+   they stand, verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
    lines stay in your task prompt, and the command Reads those files.
 2. Where your task prompt gives a value (a field, refant, scope, threshold), use
    it instead of deriving your own.

@@ -7,9 +7,9 @@ tools: mcp__plugin_radio-analyst_ms-create__ms_sdm_summary, mcp__plugin_radio-an
 
 You run one stage of a reduction for the orchestrator. Nothing else.
 
-1. Call the Skill tool once: skill `radio-analyst:import`, args = the lines of
-   your task prompt before the first `SKILL EXCERPT FILE:` line (all of it if there is
-   none), verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
+1. Call the Skill tool once: skill `radio-analyst:import`, args =
+   every line of your task prompt except the `SKILL EXCERPT FILE:` lines, wherever
+   they stand, verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
    lines stay in your task prompt, and the command Reads those files.
 2. Where your task prompt gives a value (sdm_path, workdir, ms_name, spw, spw_mode), use
    it instead of deriving your own.
@@ -36,6 +36,6 @@ debug_used: <the debug_params you passed, or none>
 ms_path: <exact path to the MS for downstream stages (continuum.ms if split, else imported .ms)>
 raw_ms_path: <exact path to the imported .ms>
 online_flags: <exact path to .flagonline.txt>
-continuum_spws: <comma-separated SPW IDs kept, or all>
+continuum_spws: <whole-SPW IDs/ranges in downstream ms_path numbering, or "" if all SPWs in downstream ms_path are continuum; never 'all'>
 full_stokes: <yes | no>
 ```

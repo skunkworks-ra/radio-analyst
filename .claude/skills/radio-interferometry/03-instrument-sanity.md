@@ -85,18 +85,21 @@ as the source moves. This rotation allows:
 2. **Cross-hand phase calibration:** rotation of the parallactic angle
    modulates the cross-hand visibilities.
 
-Without PA coverage, D-terms are degenerate with the source polarisation *when
-that polarisation is unknown*. A leakage calibrator of known or zero
-polarisation (`poltype='Df'`) breaks the degeneracy by its model, and needs no
-coverage. So does the position-angle solve (`Xf`).
+Without PA coverage, D-terms are degenerate with the source polarisation
+(and with the uncalibrated instrumental R-L phase offset before `Xf`) on any
+polarized or unknown-pol calibrator. A zero-pol leakage calibrator
+(`leakage_zero_pol`, `poltype='Df'`) has `Q = U = 0`, so it needs no PA coverage.
+So does the position-angle solve (`Xf`).
 
 ### Coverage (sky-frame PA range), for a `Df+QU` solve only
 
-Coverage is a continuum, not a pass mark. `09-polcal-execution.md` "PA coverage
-for a Df+QU solve" gives what each range supports and what to say about the
-result: ≥ 60° well conditioned (≥ 120° robust), 30–60° usable, 10–30° marginal,
-< 10° degenerate. Below 60°, prefer a known- or zero-pol source from
-`leakage_cal_candidates` if the observation has one.
+Coverage is a continuum, not a pass mark, but below 30 deg the D-term / source-QU
+separation becomes strongly degenerate. `09-polcal-execution.md` `T.pa_coverage`
+(under "Thresholds") gives what each range supports and what to say about the
+result: >= 60 deg well conditioned (>= 120 deg robust), 30--60 deg usable
+(percent-level caveat), < 30 deg infeasible / degenerate (Stokes I only). Below
+60 deg, prefer a zero-pol (`leakage_zero_pol`) source from `leakage_cal_candidates`
+if the observation has one.
 
 ### Equatorial mounts (WSRT, some older arrays)
 
@@ -117,8 +120,7 @@ that the feed-frame values are pending validation.
 
 ### Preflight before reading FLAG data
 
-Always call `ms_flag_preflight` before `ms_antenna_flag_fraction`. The probe completes in
-seconds and returns:
+On large MSs (`> 50 GB`) or when checking runtime, call `ms_flag_preflight` before `ms_antenna_flag_fraction` (routine small/medium MSs can call `ms_antenna_flag_fraction` directly per `01b-workflow-phase2.md` `I12`). The probe completes in seconds and returns:
 
 | Field | How to use |
 |-------|-----------|

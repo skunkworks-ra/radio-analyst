@@ -705,6 +705,16 @@ def run(
     lost_mask = np.all(flagged_frac_arr == 1.0, axis=(1, 2))  # [n_ant]
     antennas_lost = [ant_names[i] for i in range(n_ant) if lost_mask[i]]
     n_antennas_lost = len(antennas_lost)
+    # Flagged fraction restricted to active (non-100%-lost) antennas, so
+    # pre-existing offline pads or uvrange-excluded outer antennas do not
+    # inflate solution-quality flagging gates.
+    with _pywarnings.catch_warnings():
+        _pywarnings.simplefilter("ignore", category=RuntimeWarning)
+        if np.any(~lost_mask):
+            active_val = float(np.nanmean(flagged_frac_arr[~lost_mask]))
+            active_flagged_frac = active_val if math.isfinite(active_val) else 1.0
+        else:
+            active_flagged_frac = 1.0
 
     delay_rms_arr: np.ndarray | None = None
     delay_rms_ns: list[list[float | None]] | None = None
@@ -762,6 +772,7 @@ def run(
         "flagged_frac": fmt_field(flagged_frac_arr.tolist(), flag=_flag(flagged_frac_arr)),
         "snr_mean": fmt_field(snr_mean_arr.tolist(), flag=_flag(snr_mean_arr)),
         "overall_flagged_frac": fmt_field(overall_flagged_frac),
+        "active_flagged_frac": fmt_field(active_flagged_frac),
         "n_antennas_lost": fmt_field(n_antennas_lost),
         "antennas_lost": fmt_field(antennas_lost),
     }
@@ -954,6 +965,7 @@ def run(
             "field_ids": data["field_ids"],
             "field_names": data["field_names"],
             "overall_flagged_frac": fmt_field(round(overall_flagged_frac, 4)),
+            "active_flagged_frac": fmt_field(round(active_flagged_frac, 4)),
             "n_antennas_lost": data["n_antennas_lost"],
             "antennas_lost": data["antennas_lost"],
             "flagged_frac": fmt_field(_per_ant(flagged_frac_arr), flag=_flag(flagged_frac_arr)),

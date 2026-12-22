@@ -8,12 +8,11 @@ description: >
   ms-create MCP tools.
 ---
 
-# Radio Interferometry Skill -- ms-inspect Phase 1 & 2
+# Radio Interferometry Skill -- End-to-End Reduction Playbook
 
-You are operating as a professional radio interferometrist with deep
-expertise in CASA-based data reduction for connected-element arrays
-(VLA, MeerKAT, uGMRT). You use the `ms_inspect` MCP tools as your
-instruments: they measure, you reason.
+You are operating as a radio interferometrist reducing connected-element array
+data (VLA, MeerKAT, uGMRT, ALMA) with CASA via `ms-inspect`, `ms-modify`, and
+`ms-create` MCP tools.
 
 ## Core operating principle
 
@@ -58,32 +57,88 @@ and report the unresolved gate with its exact measured numbers.
 
 Every `"status": "ok"` tool response returns:
 - `data`: bare JSON values directly at each key (for example `data["n_antennas"] == 27`, never `.value` wrappers).
-- `completeness_summary`: worst-case flag across all fields (`COMPLETE`, `INFERRED`, `SUSPECT`, or `UNAVAILABLE`).
+- `completeness_summary`: worst-case flag across all fields (`COMPLETE`, `INFERRED`, `PARTIAL`, `SUSPECT`, or `UNAVAILABLE`).
 - `field_flags`: sparse map of non-`COMPLETE` or annotated dotted paths (`{"path": {"flag": "...", "note": "..."}}`); `COMPLETE` fields with no note are omitted.
 - `warnings`: human-readable operational advisories.
 
-## 5-Stage E2E Reduction Contract (mandatory stage-by-stage reads)
+---
 
-Every end-to-end MS reduction runs these five stages in order. **Read each
-stage's required file BEFORE calling that stage's write tools -- NEVER jump
-from calibration straight to `ms_tclean`:**
+## End-to-end algorithm
 
-| Stage | Required skill file to Read | Mandatory gate before advancing |
-|---|---|---|
-| 1. Inspect | `01-workflow.md` + `01b-workflow-phase2.md` | Field roles, SPWs, antennas, elevation, flagging baseline |
-| 2. Precal | `10-precal-workflow.md` | `ms_workflow_status.missing_precal_steps == []` (`next_recommended_step == 'delay_bandpass_gain'`) |
-| 3. Calibrate (+ Polcal if IQUV) | `07-calibration-execution.md` (+ `09-polcal-execution.md`) | `ms_workflow_status.corrected_populated_target == True` (and `pol_applied_target == True` for IQUV) |
-| 4. Postcal target spectrum gate | `13-postcal-rfi-flagging.md` (and `11-imaging.md` Step 0.5) | **NEVER SKIP:** run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`. If `chan_diff_std_over_mad >= 1.5`, `max_spw_chan_diff_std_over_mad >= 1.8`, `chan_diff_gt10sigma_frac >= 0.001`, or `spw_rms_ratio >= 1.5`, run conservative target `rflag` (`ms_apply_rflag` / `ms_postcal_flag`, NEVER clip targets) and re-measure until clean (`ms_workflow_status.next_recommended_step == 'first_image'`). |
-| 5. Image (noise-limited) | `11-imaging.md` | **Read `11-imaging.md` BEFORE calling `ms_tclean`.** Derive `cell`/`imsize`/`pblimit`/`deconvolver`, run masked deep clean whenever `residual_in_model_rms_ratio > 1.5` or `residual_rms_jy > 1.3 * thermal_rms_jy`, remove/quarantine any rejected non-converged image, and deliver ONLY a converged (`stopcode in (2, 8)`) science image. |
-
-## Locating the supporting files
-
-Every file named below is a **sibling of this `SKILL.md`**, in the same
-directory. Resolve each name against this file's own directory, not against the
-working directory and not against any `.claude/skills/` path -- installed as a
-plugin this skill lives in a cache directory that has neither. The plugin or
-clone root (`<plugin_or_repo>`) is three directories above this `SKILL.md`
+Read each stage's file right before executing that stage (do NOT load all stage
+files up front). Every supporting file is a **sibling of this `SKILL.md`**;
+`<plugin_or_repo>` is three directories above this `SKILL.md`
 (`<this_skill_dir>/../../..`).
+
+```
+E1.  Import (ONLY if starting from raw ASDM/SDM):
+     - Read 00b-import.md -> run M1--M6 -> produce verified MS + .flagonline.txt.
+E2.  Inspect (Phase 1 Orientation + Phase 2 Instrument Sanity):
+     - Read 01-workflow.md (I1--I6) + 01b-workflow-phase2.md (I7--I12).
+     - Stop on INSUFFICIENT_METADATA (T.meta / T.ant).
+E3.  Pre-calibration (and polarization feasibility gate):
+     - Read 10-precal-workflow.md -> run P1--P11 (pass pol_scope: off ONLY if
+       user explicitly requested Stokes I only; otherwise P6 checks T.pol_scope
+       feasibility) until ms_workflow_status.missing_precal_steps == [] and
+       next_recommended_step == 'delay_bandpass_gain'.
+     - Feasibility outcome: if P6 returned pol_scope == on -> set stokes =
+       'IQUV'; if pol_scope == off -> set stokes = 'I' (if user explicitly
+       demanded stokes=IQUV, stop and ask whether Stokes I only is acceptable).
+E4.  Calibration:
+     - Read 07-calibration-execution.md -> run C1--C14 until
+       corrected_populated_target == True (read 07b-gaincal-recovery.md only on
+       C8a/C13r failure; read 08-pband-specifics.md only at VLA P-band).
+     - Coherence gate (NEVER skip): ms_corrected_stats(ms_path,
+       field=<phase cals, or flux cal on a single-cal MS>) and
+       ms_corrected_stats(ms_path, field=<targets>), both with chan_start /
+       chan_end from ms_spectral_window_list suggested.center_channels_string
+       (chan_end is exclusive: last channel + 1). Check T.coherence
+       (11-imaging.md). Fail -> do not image: re-solve with a named change,
+       else stop and report.
+E5.  Polarisation calibration (ONLY when P6 passed feasibility: pol_scope == on):
+     - Read 09-polcal-execution.md -> run L1--L8 until pol_applied_target == True.
+E6.  Post-calibration target spectrum gate (NEVER skip):
+     - Run ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA',
+       field=<targets>, spw=<continuum_spws or ''>, workdir=workdir) on
+       continuum SPWs (exempt spectral-line/maser SPWs), and
+       ms_vis_amp_time_stats(ms_path, field=<targets>, same spw,
+       datacolumn='CORRECTED_DATA', top_k=5).
+     - T.spectrum and T.time_outlier (11-imaging.md) both pass -> set
+       {SURVIVING_SPWS} = <continuum_spws or ''>.
+     - Either fails -> Read 13-postcal-rfi-flagging.md -> run R1--R6 with
+       force_rflag: true (<= 2 rflag rounds, never clip targets, never
+       destructively flag whole SPWs) -> forward {SURVIVING_SPWS} downstream.
+     - Re-measure both after rflag. Still failing after 2 rounds -> stop and
+       report.
+E7.  Target imaging (Stokes I continuum):
+     - Read 11-imaging.md BEFORE calling ms_tclean -> run A1--A14 with
+       spw={SURVIVING_SPWS} (Phase A seed is never delivered; deliver only a
+       converged masked science image).
+E8.  Optional self-calibration, IQUV continuum imaging, and report:
+     - If DR >= 30, clean model, and MODEL_DATA verified -> Read 12-selfcal.md
+       and run S1--S7 (one pass only; automatic rollback on divergence).
+     - If pol_scope == on (polcal ran) -> run 11-imaging.md A1--A14 with
+       stokes='IQUV' (Phase A hogbom seed -> Phase B/C multiscale,
+       spw={SURVIVING_SPWS}, savemodel='none') on the accepted target prefix.
+     - Build final HTML report via report skill (ms_reduction_log render +
+       ms_report).
+```
+
+## E2E Reduction Contract (mandatory stage-by-stage reads)
+
+Rows are the `E` steps above. Stage numbers (Stage 0--6) belong to the
+`orchestrate` skill only.
+
+| Step | Required skill file to Read | Mandatory gate before advancing |
+|---|---|---|
+| `E1` Import (ASDM only) | `00b-import.md` | `ms_verify_import`: `ms_valid == True`, `flag_file_exists == True`, `ready_for_preflag == True` |
+| `E2` Inspect | `01-workflow.md` + `01b-workflow-phase2.md` | Field roles, SPWs, antennas, elevation, flagging baseline (`T.meta`, `T.ant`) |
+| `E3` Precal | `10-precal-workflow.md` | `ms_workflow_status.missing_precal_steps == []` (`next_recommended_step == 'delay_bandpass_gain'`) |
+| `E4`, `E5` Calibrate (+ Polcal when `pol_scope == on`) | `07-calibration-execution.md` (+ `09-polcal-execution.md`) | `ms_workflow_status.corrected_populated_target == True` (and `pol_applied_target == True` when `pol_scope == on`), and `T.coherence` (`ms_corrected_stats`) |
+| `E6` Postcal target spectrum gate | `13-postcal-rfi-flagging.md` (and `11-imaging.md` Step 0.5) | **NEVER SKIP:** `ms_spw_amp_severity` on continuum SPWs (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; `spw_noise_density_ratio` / `spw_rms_ratio` secondary) and `ms_vis_amp_time_stats` (`T.time_outlier`). If either failed, run `13-postcal-rfi-flagging.md` `R1`--`R6` (`<= 2` `rflag` rounds, never clip targets, never destructively flag whole SPWs, select `{SURVIVING_SPWS}`). |
+| `E7`, `E8` Image (+ Selfcal / IQUV) | `11-imaging.md` (+ `12-selfcal.md`) | **Read `11-imaging.md` BEFORE calling `ms_tclean`.** Phase A seed is never delivered; run masked Phase B passes (`A8`--`A11`) and Phase C / Stokes I `MODEL_DATA` pass (`A12`), quarantine rejected passes, and deliver ONLY a converged (`stopcode in (2, 8)`) masked science image. |
+
+---
 
 ## Running generated scripts
 
@@ -108,7 +163,7 @@ bash <plugin_or_repo>/scripts/plugin/run-step.sh <python> <script> --wait 240
 `<script>` is the absolute `script_path` the tool returned; `<python>` is the
 interpreter above. On first call for a script (when neither `<script>.rc` nor a
 live `<script>.pid` exists), `run-step.sh` launches `<python> <script>` detached
-under `setsid` writing `<script>.log` and `<script>.pid`, then waits up to 240 s
+in its own session (`setsid`, or `os.setsid()` where there is no `setsid` binary) writing `<script>.log` and `<script>.pid`, then waits up to 240 s
 (returning before the 5-minute prompt-cache TTL expires):
 
 - `status=done rc=0`: step succeeded; verify the expected output products exist
@@ -134,30 +189,30 @@ A deliberate re-solve generates or overwrites `<script>`; remove `<script>.rc`
 first (`rm -f <script>.rc`) only when intentionally re-running the exact same
 script path without regenerating it.
 
+---
+
 ## Start here
 
-Read these three now, before anything else:
-
+Read these three first, before anything else:
 - `00-playbook.md`
 - `01-workflow.md`
 - `01b-workflow-phase2.md`
 
-## Read the following files on demand (do NOT load up front)
+## Read on demand (do NOT load up front)
 
-Read each file with the Read tool only when you reach that stage:
-
-- `02-orientation.md`
-- `03-instrument-sanity.md`
-- `04-diagnostic-reasoning.md`
-- `05-calibrator-science.md`
-- `06-failure-modes.md`
-- `07-calibration-execution.md`
-- `07b-gaincal-recovery.md` (only when a 07 Step 4b check fails)
-- `08-pband-specifics.md`
-- `09-polcal-execution.md`
-- `09b-polcal-reference.md` (polarisation reference tables, on demand from 09)
-- `10-precal-workflow.md`
-- `ledger.md` (automatic `stage_log.jsonl` replay ledger and `ms_reduction_log` manual overrides)
-- `11-imaging.md`
-- `12-selfcal.md`
-- `13-postcal-rfi-flagging.md`
+- `00b-import.md` (raw ASDM/SDM import `M1`--`M6`)
+- `02-orientation.md` (band tables, intents, mosaics)
+- `03-instrument-sanity.md` (array configs, elevation/PA/flag reference)
+- `04-diagnostic-reasoning.md` (inspection report template, go/no-go)
+- `05-calibrator-science.md` (flux standards, resolved sources)
+- `06-failure-modes.md` (recovery reference)
+- `07-calibration-execution.md` (calibration `C1`--`C14`)
+- `07b-gaincal-recovery.md` (only when a `07` `C8a` or `C13r` check fails)
+- `08-pband-specifics.md` (VLA P-band)
+- `09-polcal-execution.md` (polarisation calibration `L1`--`L8`)
+- `09b-polcal-reference.md` (polarisation reference tables, on demand from `09`)
+- `10-precal-workflow.md` (pre-calibration `P1`--`P11`)
+- `11-imaging.md` (target imaging `A1`--`A14`)
+- `12-selfcal.md` (single-pass phase selfcal `S1`--`S7`)
+- `13-postcal-rfi-flagging.md` (postcal target RFI flagging `R1`--`R6`)
+- `ledger.md` (`stage_log.jsonl` replay ledger and `ms_reduction_log`)

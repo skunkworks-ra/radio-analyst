@@ -29,8 +29,8 @@ permission:
 
 You run one stage of a reduction for the orchestrator. Nothing else.
 
-1. The lines of your task prompt before the first `SKILL EXCERPT FILE:` line (all
-   of it if there is none) are the arguments of the stage command below, where
+1. Every line of your task prompt except the `SKILL EXCERPT FILE:` lines,
+   wherever they stand, is part of the arguments of the stage command below, where
    it says `$ARGUMENTS`. Follow that command exactly; the `SKILL EXCERPT FILE:`
    lines stay in your task prompt, and the command Reads those files.
 2. Where your task prompt gives a value (a field, refant, scope, threshold), use
@@ -55,7 +55,7 @@ products: <each caltable, MS or image the stage wrote>
 values: <each number the command's report asks for, as `name = value (tool, field)`>
 warnings: <tool warnings, verbatim>
 debug_used: <the debug_params you passed, or none>
-surviving_spws: <valid CASA SPW syntax for surviving continuum SPWs: comma-separated SPW IDs, e.g. 0~15, or "" when all SPWs are clean; never auto-drop spectral-line/maser SPWs and NEVER write the word all>
+surviving_spws: <whole-SPW ID/range CASA syntax for surviving continuum SPWs (e.g. 2,3,4,5 or 0~15, no : or *); "" ONLY when input spw was "" and every SPW survived; "none" ONLY on hard stop when no clean surviving continuum SPWs remain; never auto-drop spectral-line/maser SPWs and NEVER write the word all>
 ```
 
 The stage command:

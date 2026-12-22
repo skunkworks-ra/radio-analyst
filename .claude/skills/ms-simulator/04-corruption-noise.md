@@ -1,24 +1,56 @@
-# 04 — Noise and Calibration Error Models
+# 04 -- Noise and Calibration Error Models
 
-## Thermal noise
+Thermal noise and optional calibration corruptions (`SIM7`).
+
+## Corruption algorithm
+
+```
+C1  Select preset from user request (Presets table below). If Clean -> skip SIM7.
+C2  If bandpass corruption is requested (apply BEFORE thermal noise so additive noise is not scaled by B1*conj(B2)):
+      - Do NOT call sm.setbandpass() -- disabled in CASA 6.7 (returns False with SEVERE exception).
+      - Inject per-antenna, per-channel complex bandpass B[ant, chan, receptor] directly onto DATA via casatools.table.
+C3  Reopen MS with sm.openfromms(msname) (NEVER sm.open -- that destroys the MS).
+C4  Configure all desired CASA simulator corruptions BEFORE calling sm.corrupt() ONCE:
+      1. Thermal noise (sm.setnoise):
+           - Quick / homogeneous test -> mode="simplenoise", simplenoise="<sigma>Jy"
+             (estimate sigma = SEFD / sqrt(2 * delta_nu * t_int) from SEFD table).
+           - Physical / heterogeneous -> mode="tsys-atm" with QUANTITY STRINGS for pwv and altitude
+             (e.g., pwv="5.0mm", altitude="2124.0m"; bare float pwv=5.0 fails as 5000 mm!).
+      2. Optional time-variable gains -> sm.setgain(mode="fbm", table="", amplitude=[0.05]).
+      3. Optional D-term leakage (full-pol only) -> sm.setleakage(mode="constant", table="", amplitude=[0.02]).
+      4. Optional tropospheric screen (> 8 GHz) -> sm.settrop(mode="screen", table="", pwv=3.0, deltapwv=0.3, ...)
+         (note: sm.settrop expects bare float pwv in mm, unlike sm.setnoise).
+      Call sm.corrupt() ONCE, then sm.close().
+C5  If heterogeneous array AND not using tsys-atm:
+      - Do NOT call sm.setnoise(mode="simplenoise"); inject per-baseline noise with
+        sigma_bl = sigma_ref * (D_ref^2)/(D1 * D2) via casatools.ms (adddefaultsortcolumns=False),
+        and update SIGMA = sigma_bl and WEIGHT = 1/sigma_bl^2 alongside DATA.
+```
+
+## Realism presets
+
+| Preset | Noise | Calibration errors | When to use |
+|---|---|---|---|
+| Clean | None | None | Geometry, UV-coverage, or noiseless imaging checks |
+| Simple noise (default) | `simplenoise` (`SEFD / sqrt(2*dnu*dt)`) | None | General testing and fast simulation |
+| Realistic | `tsys-atm` | `sm.setgain` (`5%` fBM drift) | End-to-end calibration tests |
+| Full corruption | `tsys-atm` | `setgain` (`5%`) + `setleakage` (`2%`, full-pol) + `settrop` (`3 mm` PWV, `> 8 GHz`) + table bandpass (`2%`) | Polarization or full calibration stress tests |
+
+## Thermal noise recipes
 
 ### Simple noise (flat per-visibility sigma)
 
-Fast, good for quick tests. Adds Gaussian noise with constant sigma to all
-visibilities regardless of baseline or frequency.
-
 ```python
-sm.openfromms(msname)  # NOT sm.open() — that wipes an already-built MS
+sm.openfromms(msname)
 sm.setnoise(mode="simplenoise", simplenoise="0.1Jy")
 sm.corrupt()
 sm.close()
 ```
 
-**Choosing a noise level:** For a rough estimate, use the VLA radiometer:
-`sigma = SEFD / sqrt(2 * delta_nu * t_int)` where SEFD depends on band.
+Radiometer estimate: `sigma = SEFD / sqrt(2 * delta_nu * t_int)`.
 
 | Telescope | Band | Approx SEFD (Jy) |
-|-----------|------|------------------|
+|---|---|---|
 | VLA | L | 420 |
 | VLA | S | 370 |
 | VLA | C | 310 |
@@ -28,158 +60,115 @@ sm.close()
 | uGMRT | Band-5 | 500 |
 | uGMRT | Band-4 | 670 |
 
-### Physically-motivated noise (tsys-atm)
+### Physically motivated noise (`tsys-atm`)
 
-Uses atmospheric model for realistic frequency-dependent noise. Accounts for
-dish size, antenna/spillover/correlator efficiency, receiver temperature.
+Accounts for dish diameter (`~ 1/D^2`), atmospheric opacity, spillover, and receiver temperature. **Always pass quantity strings for `pwv` and `altitude`** (bare floats default to meters and fail `pwv`).
 
 ```python
-sm.openfromms(msname)  # NOT sm.open() — that wipes an already-built MS
+sm.openfromms(msname)
 sm.setnoise(
     mode="tsys-atm",
-    pwv=5.0,              # precipitable water vapour in mm
-    tatmos=250.0,         # atmospheric temperature K
-    tground=270.0,        # ground temperature K
-    altitude=2124.0,      # observatory altitude in m (VLA = 2124)
+    pwv="5.0mm",           # MUST include unit ("mm")
+    altitude="2124.0m",    # MUST include unit ("m")
+    tatmos=250.0,
+    tground=270.0,
     antefficiency=0.8,
     spillefficiency=0.85,
     correfficiency=0.88,
-    trx=30.0,             # receiver temperature K
+    trx=30.0,
 )
 sm.corrupt()
 sm.close()
 ```
 
-**Observatory altitudes:**
-- VLA: 2124 m
-- MeerKAT: 1054 m
-- uGMRT: 588 m
+| Telescope | Altitude | Typical `trx` |
+|---|---|---|
+| VLA | `"2124.0m"` | `30 K` (L), `25 K` (S), `20 K` (C/X) |
+| MeerKAT | `"1054.0m"` | `18 K` (L) |
+| uGMRT | `"588.0m"` | `50 K` (Band-5) |
 
-**Typical Trx values:**
-- VLA L-band: 30 K
-- VLA S-band: 25 K
-- VLA C/X-band: 20 K
-- MeerKAT L-band: 18 K
-- uGMRT Band-5: 50 K
-
-### Heterogeneous array noise
-
-For arrays with mixed dish sizes, `sm.setnoise` applies uniform noise per
-visibility. Instead, inject noise per-baseline scaled by dish area:
+### Heterogeneous dish noise (when not using `tsys-atm`)
 
 ```python
 from casatools import ms as mstool
 import numpy as np
 
+rng = np.random.default_rng(42)
 myms = mstool()
 myms.open(msname, nomodify=False)
 myms.msselect({"baseline": "***"})
 
-# Reference noise for D_ref x D_ref baseline
-sigma_ref = 0.1  # Jy
+sigma_ref = 0.1  # Jy on D_ref x D_ref baseline
 D_ref = 25.0     # m
 
-myms.iterinit(columns=["ANTENNA1", "ANTENNA2"])
+myms.iterinit(columns=["ANTENNA1", "ANTENNA2"], adddefaultsortcolumns=False)
 myms.iterorigin()
 while True:
-    rec = myms.getdata(["data", "antenna1", "antenna2"])
-    a1, a2 = rec["antenna1"][0], rec["antenna2"][0]
-    D1, D2 = dish_diameters[a1], dish_diameters[a2]
-    scale = (D_ref * D_ref) / (D1 * D2)
-    noise = sigma_ref * scale * (
-        np.random.normal(size=rec["data"].shape)
-        + 1j * np.random.normal(size=rec["data"].shape)
-    ) / np.sqrt(2)
-    rec["data"] += noise
-    myms.putdata(rec)
+    rec = myms.getdata(["data", "sigma", "weight", "antenna1", "antenna2"])
+    a1, a2 = int(rec["antenna1"][0]), int(rec["antenna2"][0])
+    if a1 != a2:
+        sigma_bl = sigma_ref * (D_ref * D_ref) / (dish_diameters[a1] * dish_diameters[a2])
+        # Matches CASA simplenoise convention: std(Re) = std(Im) = sigma_bl
+        noise = sigma_bl * (
+            rng.normal(size=rec["data"].shape) + 1j * rng.normal(size=rec["data"].shape)
+        )
+        myms.putdata({
+            "data": rec["data"] + noise,
+            "sigma": np.full_like(rec["sigma"], sigma_bl),
+            "weight": np.full_like(rec["weight"], 1.0 / (sigma_bl * sigma_bl)),
+        })
     if not myms.iternext():
         break
 myms.close()
 ```
 
-## Calibration errors (optional)
+## Calibration error recipes
 
-Only add these when the user requests a "realistic" simulation or explicitly
-asks for calibration effects.
-
-### Time-variable gains
-
-Simulates slow antenna-based gain drift (amplitude and phase).
+Configure all CASA-supported corruptions inside one `sm.openfromms(msname)` block, then call `sm.corrupt()` **once**:
 
 ```python
-sm.openfromms(msname)  # NOT sm.open() — that wipes an already-built MS
-sm.setgain(
-    mode="fbm",           # fractional Brownian motion
-    table="",             # no cal table output
-    amplitude=[0.05],     # 5% amplitude variation
-    # phase variation added automatically
-)
+sm.openfromms(msname)
+sm.setnoise(mode="tsys-atm", pwv="5.0mm", altitude="2124.0m", trx=30.0)
+sm.setgain(mode="fbm", table="", amplitude=[0.05])          # 5% complex RMS fBM drift
+# Full-pol only:
+# sm.setleakage(mode="constant", table="", amplitude=[0.02]) # 2% D-term leakage
+# High frequency (> 8 GHz) only:
+# sm.settrop(mode="screen", table="", pwv=3.0, deltapwv=0.3, beta=1.1, windspeed=15.0)
 sm.corrupt()
 sm.close()
 ```
 
-### Bandpass errors
+### Bandpass corruption (CASA 6.7 table workaround)
 
-Frequency-dependent gain variations.
-
-```python
-sm.setbandpass(
-    mode="calculate",
-    table="",
-    amplitude=[0.05, 0.02],  # [mean, variation] per channel
-)
-```
-
-### Polarization leakage (D-terms)
-
-Adds instrumental polarization. Only relevant for full-pol simulations.
+`sm.setbandpass()` is disabled in CASA 6.7 (`Corruption by simulated errors temporarily disabled`, returns `False`). Apply smooth antenna-based channel gains directly to `DATA` (before thermal noise, or after prediction):
 
 ```python
-sm.setleakage(
-    mode="constant",
-    table="",
-    amplitude=[0.02],     # 2% leakage
-)
+import numpy as np
+from casatools import table
+
+rng = np.random.default_rng(42)
+tb = table()
+tb.open(msname, nomodify=False)
+data = tb.getcol("DATA")        # shape: [n_pol, n_chan, n_row]
+a1 = tb.getcol("ANTENNA1")
+a2 = tb.getcol("ANTENNA2")
+n_pol, n_chan, _ = data.shape
+n_ant = int(max(a1.max(), a2.max())) + 1
+
+# Smooth 2% amplitude + 5 deg phase ripple per antenna & receptor (0=R/X, 1=L/Y)
+ch = np.linspace(-1.0, 1.0, n_chan)
+bp = np.ones((n_ant, n_chan, 2), dtype=np.complex128)
+for ant in range(n_ant):
+    for rec_idx in range(2):
+        amp = 1.0 + 0.02 * rng.normal() * ch + 0.01 * np.cos(np.pi * ch + rng.uniform(0, 2 * np.pi))
+        ph = np.radians(5.0) * rng.normal() * ch
+        bp[ant, :, rec_idx] = amp * np.exp(1j * ph)
+
+# Exact receptor-pair mapping for both dual-pol (RR/LL, XX/YY) and full-pol (RR/RL/LR/LL, XX/XY/YX/YY)
+pairs = [(0, 0), (1, 1)] if n_pol == 2 else [(0, 0), (0, 1), (1, 0), (1, 1)]
+for p, (r1, r2) in enumerate(pairs):
+    data[p] *= bp[a1, :, r1].T * np.conj(bp[a2, :, r2].T)
+
+tb.putcol("DATA", data)
+tb.close()
 ```
-
-### Tropospheric phase
-
-Adds a turbulent phase screen. Mostly relevant at high frequencies (>8 GHz).
-
-```python
-sm.settrop(
-    mode="screen",
-    table="",
-    pwv=3.0,              # mm
-    deltapwv=0.3,         # mm variation
-    beta=1.1,             # Kolmogorov exponent
-    windspeed=15.0,       # m/s
-)
-```
-
-## Corruption order
-
-When combining multiple corruption effects, the order matters:
-
-1. `sm.setnoise(...)` — always first (adds to DATA directly)
-2. `sm.setgain(...)` — antenna-based multiplicative
-3. `sm.setbandpass(...)` — frequency-dependent multiplicative
-4. `sm.setleakage(...)` — polarization mixing
-5. `sm.settrop(...)` — phase-only, additive in phase
-6. `sm.corrupt()` — applies ALL configured effects in one call
-
-Only call `sm.corrupt()` once after configuring all desired effects.
-
-## Quick presets
-
-Use these when the user asks for a certain "level" of realism:
-
-**Clean (no corruption):** Just stages 1-3, no noise or errors.
-
-**Simple noise:** Stage 4 with `simplenoise`. Good default for testing.
-
-**Realistic:** `tsys-atm` noise + 5% gain drift. No leakage or troposphere.
-
-**Full corruption:** All effects. Leakage at 2%, troposphere at 3mm PWV,
-gain drift at 5%, bandpass ripple at 2%. Only for polarization or
-calibration-testing simulations.

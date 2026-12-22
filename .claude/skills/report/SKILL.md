@@ -27,7 +27,7 @@ measure anything new for the report.
    the current replay script.
 2. Write the three sections so a reviewer can scan them and find each choice
    in the code. One item per line, no paragraphs:
-   - `## <stage>` lines as subheadings: inspect, precal, calibrate, image.
+   - `## <stage>` lines as subheadings: import (if SDM), inspect, precal, calibrate, polcal (if IQUV), postcal (if run), image, selfcal (if run).
    - `- ` lines as items, one fact or one decision each.
    - Every parameter as `` `name = value` ``, e.g. `` `refant = eaNN` ``,
      `` `pblimit = -0.1` ``.

@@ -1,202 +1,435 @@
-# 13 — Post-Calibration RFI Flagging & Channel Triage
+# 13 -- Post-Calibration Target RFI Flagging & Channel Triage
 
 ## Purpose
 
-After the final applycal, remove residual RFI from the phase calibrator and the
-science target, and decide which **channels** are RFI-dominated (flag) versus
-clean (keep). The decision is made per channel and per half-SpW, never per SpW
-from a band-wide median: a SpW whose median looks bad can still hold clean
-channels, and a SpW whose median looks fine can hide a few channels that stripe
-the image.
+Remove residual continuum RFI from the science target's `CORRECTED_DATA` after
+calibration (`applycal`) using bounded `rflag` (no amplitude clipping, no
+destructive whole-SPW flagging), and emit the clean `{SURVIVING_SPWS}` selection
+for imaging, self-calibration, and IQUV continuum imaging. "Postcal algorithm"
+decides every step. "Thresholds" holds every limit, once. The Step sections
+after them are recipes: how to call each tool. Interactive primary-calibrator
+residual clipping and manual per-channel triage live after "Next stage" and are
+not part of the automated `postcal` stage bundle.
 
 ---
 
-## Core principles
+## Postcal algorithm
 
-**The tools measure. This skill decides the cut.** Every cutoff is read off this
-dataset's own numbers; the values quoted below are starting points from one
-L-band run, not constants.
-
-**Amplitude clipping only against a known model.** A clip on |CORRECTED| of a
-field with real sky clips the sky, and a threshold pooled across fields is set by
-the brightest one. So:
-
-| Field type | Has a model? | Allowed amplitude flagging |
-|---|---|---|
-| Primary flux / polarization calibrators (3C147, 3C138, 3C286, 3C48 …) | Yes — setjy / setjy_polcal | Residual clip (CORRECTED − MODEL) at N × thermal floor |
-| Phase calibrator | No (MODEL is the 1 Jy default) | None. tfcrop / rflag only, if needed |
-| Science target | No | None. Channel decisions from per-channel noise (Step 3); tfcrop / rflag only, if needed |
-
-`ms_postcal_flag` enforces this: any `clip_sigma` / `clipmax` requires
-`datacolumn='residual'` and a real MODEL on every selected field, and raises
-otherwise.
-
----
-
-## Prerequisites
-
-| Requirement | Why |
-|---|---|
-| Final applycal complete on all fields | Residuals and per-channel noise are measured on CORRECTED |
-| setjy / setjy_polcal models on the primaries (`usescratch=True`) | The residual clip needs a physical MODEL_DATA column |
-| `ms_verify_model` on the primaries | Confirms the models are not the 1 Jy default |
-
----
-
-## Step 1 — Residual clip on the primary calibrators
-
-Calibrate the primaries robustly before clipping their residuals: per-integration
-**phase** plus per-scan **amplitude**, not per-integration amplitude+phase. Heavy
-flags starve per-integration amplitude solves, the failed solves leave data badly
-calibrated, its residual explodes, and the next clip flags it — a runaway
-(observed in practice: flagged fraction climbed every round while the residual
-sigma in the dirty SpWs got *worse*).
+Threshold names (`T.x`) are rows of "Thresholds" below. Placeholders (`{X}`)
+are rows of "Placeholder reference" below. Scope strictly to continuum SPWs on
+verified science target fields (`T.scope`).
 
 ```
-ms_postcal_flag(
-    ms_path    = calibrators.ms,
-    field      = '<flux cal>,<pol angle cal>',     # primaries only
-    datacolumn = 'residual',
-    clip_sigma = N,                                 # starting value: 7
-    floor_spw  = '<clean SpWs>',                    # thermal floor from known-clean windows
-    keep_spw   = '<all candidate SpWs>',
+R1.  Validate inputs and scope (Step 1):
+     - If field: argument is missing -> hard stop (never run target rflag
+       without an explicit target field list).
+     - Call ms_field_list({VIS}). Verify every name in {TARGET_FIELD} exists
+       in fields[].name, has no calibrator role in field_role (only ["target"]
+       or null allowed), and has calibrator_match and pol_calibrator null or
+       omitted (slimmed >= 3-pointing mosaic entries omit those keys after
+       verifying they are null; mosaic callers must pass
+       mosaic_groups[].field_names, never group_name). If any check fails ->
+       hard stop.
+     - Set {INPUT_SPW} = explicit continuum spw: argument if given (whole-SPW
+       ID / range syntax only, e.g. '2,3,4,5' or '0~15', no ':' slices, no '*',
+       no names), else ''. (Exempt spectral-line / maser SPWs and
+       rest-frequency line windows by passing only continuum SPWs in
+       {INPUT_SPW}.)
+     - Set {R1_TIME} / {R1_FREQ} = retry-specified timedevscale / freqdevscale
+       if supplied, else T.rflag Round 1 defaults (5.0 / 5.0).
+     - Set {FORCE_RFLAG} = True if force_rflag: true or retry thresholds were
+       supplied, else False.
+     - Set {MAX_ROUNDS} = explicit max_rounds: argument (1 or 2) if supplied,
+       else 2 (never > 2).
+
+R2.  Measure baseline before flagging (Step 2):
+     - ms_flag_summary({VIS}, field={TARGET_FIELD}, spw={INPUT_SPW}) -> record
+       {FLAG_BEFORE_OVERALL} (total_flag_fraction), per_field[].flag_fraction,
+       and per_spw[].flag_fraction.
+     - ms_spw_amp_severity({VIS}, datacolumn='CORRECTED_DATA',
+       field={TARGET_FIELD}, spw={INPUT_SPW}, workdir={WORKDIR}) -> record
+       before-flagging global and per_spw[] metrics (including which SPWs
+       already pass per-SPW T.spectrum for T.flag_warn).
+     - If ms_spw_amp_severity errors OR every SPW in per_spw[] has
+       unflagged_fraction < 0.05 (or band_floor == null, e.g. uncalibrated
+       all-zero CORRECTED_DATA) -> hard stop immediately before R3
+       (surviving_spws: none).
+     - If global T.spectrum passes AND {FORCE_RFLAG} == False:
+       * {ROUNDS_RUN} = 0, {FLAG_VER_1} = 'none', {FLAG_VER_2} = 'none',
+         {FLAG_AFTER_OVERALL} = {FLAG_BEFORE_OVERALL}.
+       * If any SPW in per_spw[] meets T.drop_spw (e.g. unflagged_fraction <
+         0.05) -> go to R5 to exclude it into {SURVIVING_SPWS}.
+       * Else -> {SURVIVING_SPWS} = {INPUT_SPW}; go to R6 (R2 already recorded
+         the spw_amp_severity stage_log marker).
+
+R3.  Round 1 rflag on continuum target CORRECTED_DATA (Step 3):
+     - ms_apply_rflag({VIS}, workdir={WORKDIR}, field={TARGET_FIELD},
+       spw={INPUT_SPW}, datacolumn='corrected', timedevscale={R1_TIME},
+       freqdevscale={R1_FREQ}, execute=False) -> run via run-step.sh.
+       Read {VIS}.flagversions/FLAG_VERSION_LIST to record the new flag backup
+       version name ({FLAG_VER_1}).
+     - {ROUNDS_RUN} = 1.
+     - Re-measure: ms_spw_amp_severity({VIS}, datacolumn='CORRECTED_DATA',
+       field={TARGET_FIELD}, spw={INPUT_SPW}, workdir={WORKDIR}).
+     - Inspect global and per_spw[] against T.spectrum and T.drop_spw:
+       * Global T.spectrum passes AND no SPW in per_spw[] meets T.drop_spw ->
+         {SURVIVING_SPWS} = {INPUT_SPW}; go to R5.
+       * Otherwise, classify per_spw[] into:
+         - drop candidates: SPWs already meeting T.drop_spw after Round 1
+           (unflagged_fraction < 0.05; null chan_diff_std_over_mad on
+           n_channels >= 2 with chan_diff_std != 0; discontinuous uniform
+           noise/absorption outlier; or estimated_discardable_frac >= 0.50
+           with chan_diff_std_over_mad >= 1.8 or chan_diff_gt10sigma_frac >=
+           0.001).
+         - cleanable candidates: remaining SPWs (unflagged_fraction >= 0.05,
+           not a drop candidate) that have chan_diff_std_over_mad >= 1.8 OR
+           chan_diff_gt10sigma_frac >= 0.001, OR chan_diff_std_over_mad >= 1.5
+           whenever global chan_diff_std_over_mad >= 1.5 (including single-SPW
+           datasets).
+       * If cleanable candidates is non-empty AND {ROUNDS_RUN} < {MAX_ROUNDS}
+         -> set {R2_SPW} to the cleanable candidate SPW IDs (whole-SPW ID /
+         range syntax, or {INPUT_SPW} if all continuum SPWs are candidates);
+         go to R4.
+       * Else -> go to R5.
+
+R4.  Round 2 rflag (at most ONE stricter pass; HARD CAP T.rflag <= 2 rounds;
+     Step 3):
+     - ms_apply_rflag({VIS}, workdir={WORKDIR}, field={TARGET_FIELD},
+       spw={R2_SPW}, datacolumn='corrected', timedevscale=4.0,
+       freqdevscale=4.0, execute=False) -> run via run-step.sh.
+       Read {VIS}.flagversions/FLAG_VERSION_LIST to record the new flag backup
+       version name ({FLAG_VER_2}).
+     - {ROUNDS_RUN} = 2.
+     - Re-measure full continuum scope: ms_spw_amp_severity({VIS},
+       datacolumn='CORRECTED_DATA', field={TARGET_FIELD}, spw={INPUT_SPW},
+       workdir={WORKDIR}).
+     - Go to R5. (Never run a 3rd rflag round.)
+
+R5.  Per-SPW triage, surviving SPW verification, and after-flag summary
+     (Step 4):
+     - If {ROUNDS_RUN} > 0:
+       * Call ms_flag_summary({VIS}, field={TARGET_FIELD}, spw={INPUT_SPW}) ->
+         record {FLAG_AFTER_OVERALL}, per_field[].flag_fraction,
+         per_spw[].flag_fraction, and deltas vs R2.
+       * Check T.flag_warn: if {FLAG_AFTER_OVERALL} >= 0.90 OR any SPW that
+         passed per-SPW T.spectrum in R2 increased flag_fraction by > 0.50 ->
+         record a prominent warning citing {FLAG_VER_1}.
+     - Build {SURVIVING_SPWS} from the latest per_spw[] (continuum SPWs only):
+       * Keep every SPW NOT meeting T.drop_spw (evaluating clause (d) whenever
+         {ROUNDS_RUN} >= {MAX_ROUNDS}, or after Round 1 when
+         estimated_discardable_frac >= 0.50).
+       * If ZERO continuum SPWs survive -> hard stop (report all per_spw[]
+         metrics and `surviving_spws: none`; never emit '' when 0 SPWs pass).
+       * If ALL SPWs in {INPUT_SPW} survive -> {SURVIVING_SPWS} = {INPUT_SPW}
+         ('' ONLY when {INPUT_SPW} == ''; NEVER the literal word 'all').
+       * If a strict subset survives -> format surviving SPW IDs in whole-SPW
+         ID / range CASA syntax (e.g. '2,3,4,5' or '0~3,5~7'; no ':' or '*';
+         NEVER 'all').
+     - Verification call:
+       * If {SURVIVING_SPWS} != {INPUT_SPW} (SPWs were excluded by selection)
+         -> call ms_spw_amp_severity({VIS}, datacolumn='CORRECTED_DATA',
+         field={TARGET_FIELD}, spw={SURVIVING_SPWS}, workdir={WORKDIR}) to
+         verify the surviving subset and record its stage_log marker.
+       * Else ({SURVIVING_SPWS} == {INPUT_SPW}) -> the latest post-rflag (or
+         R2 when {ROUNDS_RUN} == 0) ms_spw_amp_severity call already verified
+         {SURVIVING_SPWS}.
+     - Check global T.spectrum on {SURVIVING_SPWS}:
+       * Passes -> go to R6.
+       * Fails AND {ROUNDS_RUN} == 0 AND {MAX_ROUNDS} >= 1 -> set
+         {INPUT_SPW} = {SURVIVING_SPWS}; go to R3 (run Round 1 on
+         {SURVIVING_SPWS}).
+       * Fails AND {ROUNDS_RUN} == 1 AND {MAX_ROUNDS} == 2 -> set
+         {R2_SPW} = {SURVIVING_SPWS}; go to R4 (run Round 2 once on
+         {SURVIVING_SPWS}, then return to R5).
+       * Fails AND {ROUNDS_RUN} >= {MAX_ROUNDS} -> hard stop (report global
+         and per_spw[] numbers and `surviving_spws: none`; never run a 3rd
+         round and never destructively flag whole SPWs).
+
+R6.  Done (T.done). Emit the postcal handoff with:
+     - before/after target flag fractions (overall, per-field, and per-SPW)
+       and deltas,
+     - {ROUNDS_RUN} (0, 1, or 2), timedevscale/freqdevscale per round, and
+       flag backup version names ({FLAG_VER_1}, {FLAG_VER_2}),
+     - before/after ms_spw_amp_severity metrics (full continuum scope and
+       {SURVIVING_SPWS} subset, including spw_noise_density_ratio and
+       spw_rms_ratio as secondary smoothness diagnostics),
+     - dropped continuum SPW IDs and per-SPW reasons (or 'none'),
+     - explicit `surviving_spws: <whole-SPW CASA syntax, or "" only if input
+       spw was "" and all SPWs survived, or "none" on hard stop when no clean
+       surviving continuum SPWs remain -- NEVER the word all>`.
+```
+
+Side rules:
+- **Never amplitude-clip targets** (`CORRECTED_DATA` has no a-priori sky model;
+  clipping clips real sky emission).
+- **Never run `freqdev` `rflag` or drop `surviving_spws` on spectral-line /
+  maser SPWs or rest-frequency line windows** (exempt them via `{INPUT_SPW}`).
+- **Never destructively flag whole SPWs in `postcal`** -- exclude unusable
+  continuum SPWs via `{SURVIVING_SPWS}` selection only.
+- **Hard cap `<= 2` `rflag` rounds** total across any `postcal` run + retry.
+  Never spin 3+ rounds on persistently RFI-saturated or
+  atmospheric-absorption-dominated SPWs.
+- **Tool authority:** never import or run `casatasks` or `casatools` directly
+  in bash (not even read-only or diagnostics). Run every generated script via
+  `run-step.sh --wait 240` until `status=done` (`rc=0`).
+
+---
+
+## Thresholds
+
+| Name | Limit |
+|---|---|
+| `T.scope` | `field` non-empty, every name exists in `ms_field_list`, has no calibrator role in `field_role` (`["target"]` or `null`), and has `calibrator_match` and `pol_calibrator` `null` or omitted on slimmed mosaic entries; continuum SPWs only (`spw={INPUT_SPW}`, whole-SPW ID/range syntax, exempting spectral-line / maser SPWs); `datacolumn='corrected'` (`'CORRECTED_DATA'` for `ms_spw_amp_severity`); no amplitude clipping; no destructive whole-SPW flagging |
+| `T.spectrum` | Global `chan_diff_std_over_mad < 1.5` AND `max_spw_chan_diff_std_over_mad < 1.8` AND `chan_diff_gt10sigma_frac < 0.001` (`< 0.1%`), all three non-null (`COMPLETE`) except on a 1-channel continuum SPW (`n_channels == 1`) where `chan_diff_*` is structurally `UNAVAILABLE`. Secondary smoothness diagnostic only (NOT a hard gate): `spw_noise_density_ratio` (`chan_diff_rms * sqrt(chan_width_hz)`) and `spw_rms_ratio` |
+| `T.rflag` | Round 1: `timedevscale=5.0, freqdevscale=5.0` (or retry-supplied thresholds). Round 2 (optional, only if cleanable continuum SPWs still fail `T.spectrum`): `timedevscale=4.0, freqdevscale=4.0`. Hard cap: `<= {MAX_ROUNDS}` (`<= 2`) rounds total |
+| `T.drop_spw` | Exclude a continuum SPW from `{SURVIVING_SPWS}` (by selection only, never destructive flagging) when: (a) `unflagged_fraction < 0.05` (`> 95%` flagged), OR (b) `n_channels >= 2` and `chan_diff_std_over_mad == null` while `(chan_diff_std == null or chan_diff_std > 0)` (no usable unflagged adjacent channel pairs), OR (c) discontinuous uniform noise / atmospheric absorption outlier (`n_spw >= 2`): `chan_diff_noise_density >= 3.0 * median(chan_diff_noise_density)` (fallback `chan_diff_rms` if `chan_width_hz == null`) AND `>= 2.0 *` nearest non-outlier (`< 3.0 * median`) frequency-neighbor SPW's `chan_diff_noise_density` (protecting smooth physical `T_sys(nu)` gradients while catching multi-SPW saturation blocks), OR (d) after the final allowed round (`{ROUNDS_RUN} >= {MAX_ROUNDS}`, i.e. after Round 2 or after Round 1 when `{MAX_ROUNDS} == 1`), or after Round 1 (`{ROUNDS_RUN} == 1 < {MAX_ROUNDS}`) when `estimated_discardable_frac >= 0.50`: `chan_diff_std_over_mad >= 1.8` OR `chan_diff_gt10sigma_frac >= 0.001`. Never drop spectral-line / maser SPWs |
+| `T.flag_warn` | Warn prominently (citing `{FLAG_VER_1}`) if after-rflag `total_flag_fraction >= 0.90` OR any SPW in `per_spw[]` that passed per-SPW `T.spectrum` in `R2` (`chan_diff_std_over_mad < 1.8` and `chan_diff_gt10sigma_frac < 0.001`) has `flag_fraction_after - flag_fraction_before > 0.50` |
+| `T.done` | All executed `rflag` scripts `rc=0`; `0 <= {ROUNDS_RUN} <= {MAX_ROUNDS}` (`0` allowed only when `R2` already passed `T.spectrum` and `{FORCE_RFLAG} == False`); `>= 1` surviving continuum SPW; `{SURVIVING_SPWS}` in whole-SPW ID/range CASA syntax (never `'all'`, never `''` when a subset was dropped or `{INPUT_SPW}` was non-empty); `T.spectrum` passes on `{SURVIVING_SPWS}` |
+
+---
+
+## Placeholder reference
+
+Before every `ms_apply_rflag` call, write a one-line provenance check
+(`parameter | tool_name -> exact_returned_value | value_to_pass`) for `field`,
+`spw`, `datacolumn`, `timedevscale`, and `freqdevscale`.
+
+| Placeholder | Source tool / arg | What to extract |
+|---|---|---|
+| `{VIS}` | provided | full calibrated MS path (`CORRECTED_DATA` populated on targets) |
+| `{WORKDIR}` | provided | working directory for generated scripts and `stage_log.jsonl` |
+| `{TARGET_FIELD}` | `field:` arg, verified via `ms_field_list` | comma-separated target field names (never numeric IDs, never calibrators, never mosaic `group_name`) |
+| `{INPUT_SPW}` | `spw:` arg (optional) | continuum SPW selection in whole-SPW ID/range CASA syntax (`'2,3,4,5'` or `'0~15'`; no `:` or `*`), or `''` when all SPWs are continuum |
+| `{FORCE_RFLAG}` | `force_rflag:` or retry arg | `True` when caller requests Round 1 regardless of `R2` `T.spectrum` (e.g. time-domain burst); default `False` |
+| `{MAX_ROUNDS}` | `max_rounds:` arg (optional) | `1` or `2` (default `2`; never `> 2`) |
+| `{R1_TIME}`, `{R1_FREQ}` | `T.rflag` or retry arg | Round 1 `timedevscale`, `freqdevscale` (default `5.0`, `5.0`) |
+| `{R2_SPW}` | `R3` / `R5` triage of `per_spw[]` | failing cleanable continuum SPW IDs for Round 2 (whole-SPW ID/range syntax, or `{INPUT_SPW}`) |
+| `{ROUNDS_RUN}` | `R2` / `R3` / `R4` counter | number of `ms_apply_rflag` rounds executed (`0`, `1`, or `2`) |
+| `{FLAG_BEFORE_OVERALL}` | `R2` `ms_flag_summary` | `total_flag_fraction` on `{TARGET_FIELD}` / `{INPUT_SPW}` before flagging |
+| `{FLAG_AFTER_OVERALL}` | `R5` `ms_flag_summary` | `total_flag_fraction` on `{TARGET_FIELD}` / `{INPUT_SPW}` after flagging |
+| `{FLAG_VER_1}`, `{FLAG_VER_2}` | `Read({VIS}.flagversions/FLAG_VERSION_LIST)` | new auto-saved flagmanager version name written by each `apply_rflag` script (or `'none'`) |
+| `{SURVIVING_SPWS}` | `R5` triage of `per_spw[]` | clean surviving continuum SPW selection (whole-SPW ID/range CASA syntax; `''` ONLY when `{INPUT_SPW} == ''` and all SPWs pass; `'none'` ONLY on hard stop when no clean surviving continuum SPWs remain; never `'all'`) |
+
+---
+
+## Step 1 -- Validate target fields and continuum SPW scope (R1)
+
+```python
+ms_field_list(ms_path={VIS})
+```
+
+Verify every name in `{TARGET_FIELD}` exists in `fields[].name` with no
+calibrator role (`field_role` is `["target"]` or `null`, and
+`calibrator_match` / `pol_calibrator` are `null` or omitted on slimmed mosaic
+entries). Set `{INPUT_SPW}` from `spw:` (whole-SPW ID/range syntax only, or
+`''` if all SPWs are continuum), `{FORCE_RFLAG}` from `force_rflag:` / retry
+args, and `{MAX_ROUNDS}` from `max_rounds:` (`<= 2`).
+
+---
+
+## Step 2 -- Measure baseline flags and spectrum before rflag (R2)
+
+```python
+ms_flag_summary(
+    ms_path = {VIS},
+    field   = {TARGET_FIELD},
+    spw     = {INPUT_SPW},
+)
+
+ms_spw_amp_severity(
+    ms_path    = {VIS},
+    datacolumn = 'CORRECTED_DATA',
+    field      = {TARGET_FIELD},
+    spw        = {INPUT_SPW},
+    workdir    = {WORKDIR},
 )
 ```
 
-Why `floor_spw`: the SpW's own robust sigma inflates once RFI occupies most of the
-SpW (observed: 8–15 Jy in the worst SpWs against a 0.2 Jy floor), so a clip at
-N × its own sigma removes nothing. The floor from the clean SpWs equals the
-thermal noise there — check that it does (3C147: 0.19–0.21 Jy against ~0.19 Jy
-predicted).
-
-**Iterate from the base flags, not cumulatively.** Re-solve on the clipped flags,
-apply with `applymode='calonly'` (an interim apply: `calflag` would add solution
-flags to the base, and the next round would compound them), restore the pre-clip
-flag version, clip again with the better solutions. The final apply after the
-loop uses `calflag` (skill 07 Step 7). Stop when
-per-SpW flag fractions change by less than ~1 %. Between rounds, compare the
-bandpass and gain flag fractions per SpW: a jump means solves are failing (often
-a single refant flagged in those channels) — keep the previous round's flags and
-pass a refant list.
-
-**Read the result per channel**, from `flagdata(mode='summary', spwchan=True)` on
-the primaries:
-
-| Pattern across a SpW | Meaning |
-|---|---|
-| Spikes on a low floor | Channel-localized RFI. Those channels go. |
-| Flat plateau (every channel ~ the same fraction) | Time / antenna structure (lost scans, failed solves). **Not** channel RFI — do not transfer it. |
-| Every channel ≳ 90 % | SpW unusable on the primaries → no bandpass → drop it everywhere. |
+Record `total_flag_fraction`, `per_field[].flag_fraction`, and
+`per_spw[].flag_fraction` from `ms_flag_summary`, plus global and `per_spw[]`
+metrics from `ms_spw_amp_severity`. Passing `workdir={WORKDIR}` with
+`datacolumn='CORRECTED_DATA'` records a non-mutating `spw_amp_severity` marker
+in `{WORKDIR}/stage_log.jsonl`.
 
 ---
 
-## Step 2 — Re-solve and apply
+## Step 3 -- Bounded rflag on continuum target CORRECTED_DATA (R3, R4)
 
-Re-run the full solve chain on the cleaned primaries (skill 07 / 09), apply to all
-fields. SpWs with no bandpass solutions are flagged by applycal on every field;
-that is the only whole-SpW drop this skill makes.
+Round 1 (`timedevscale={R1_TIME}`, `freqdevscale={R1_FREQ}`; default `5.0 / 5.0`):
+
+```python
+ms_apply_rflag(
+    ms_path      = {VIS},
+    workdir      = {WORKDIR},
+    field        = {TARGET_FIELD},
+    spw          = {INPUT_SPW},
+    datacolumn   = 'corrected',
+    timedevscale = {R1_TIME},
+    freqdevscale = {R1_FREQ},
+    execute      = False,
+)
+```
+
+Run the generated script via `run-step.sh --wait 240` until `status=done`
+(`rc=0`). Then `Read({VIS}.flagversions/FLAG_VERSION_LIST)` to record the newly
+saved `{FLAG_VER_1}` version name. Re-measure immediately:
+
+```python
+ms_spw_amp_severity(
+    ms_path    = {VIS},
+    datacolumn = 'CORRECTED_DATA',
+    field      = {TARGET_FIELD},
+    spw        = {INPUT_SPW},
+    workdir    = {WORKDIR},
+)
+```
+
+Round 2 (optional, ONLY when `R3` or `R5` routes to `R4` and `{ROUNDS_RUN} <
+{MAX_ROUNDS}`; hard cap `<= 2` rounds total): call `ms_apply_rflag` with
+`spw={R2_SPW}`, `timedevscale=4.0`, `freqdevscale=4.0`, `execute=False`, run
+via `run-step.sh`, `Read({VIS}.flagversions/FLAG_VERSION_LIST)` for
+`{FLAG_VER_2}`, and re-run `ms_spw_amp_severity` with `spw={INPUT_SPW}` and
+`workdir={WORKDIR}`.
 
 ---
 
-## Step 3 -- Continuum target spectrum check, bounded `postcal` rflag & SPW triage (no clip)
+## Step 4 -- After-flag summary and surviving SPW verification (R5)
 
-**Scope strictly to continuum SPWs (`specmode='mfs'`):** automatic `postcal`
-`freqdev` `rflag` and `surviving_spws` dropping apply **only to continuum SPWs**.
-Explicitly **exempt spectral-line / maser SPWs and rest-frequency line windows**,
-where genuine narrow astronomical lines have steep adjacent-channel sky
-derivatives that trigger `chan_diff_*` and would be destroyed by `freqdev`
-`rflag` or dropped from `surviving_spws`.
+When `{ROUNDS_RUN} > 0`:
 
-Before imaging continuum science targets, run `ms_spw_amp_severity(ms_path,
-datacolumn='CORRECTED_DATA', field='<target fields>', workdir=workdir)`. Its
-adjacent-channel complex difference metrics (`|V(ch) - V(ch-1)| / sqrt(2)` on
-unflagged parallel hands) cancel smooth continuum sky emission on all baselines
-(including bright extended continuum sources where raw `|V|` is heavy-tailed):
+```python
+ms_flag_summary(
+    ms_path = {VIS},
+    field   = {TARGET_FIELD},
+    spw     = {INPUT_SPW},
+)
+```
 
-- **Primary SEFD-invariant clean continuum target spectrum gate (within-SPW Gaussianity):**
-  - `chan_diff_std_over_mad < 1.5`
-  - `max_spw_chan_diff_std_over_mad < 1.8`
-  - `chan_diff_gt10sigma_frac < 0.001` (`< 0.1%`)
-  - **Secondary smoothness diagnostic (not a hard gate):** inspect
-    bandwidth-normalized `spw_noise_density_ratio` (from
-    `chan_diff_noise_density = chan_diff_rms * sqrt(chan_width_hz)` in
-    `Jy * Hz^{1/2}`, which normalizes mixed channel widths) alongside
-    `spw_rms_ratio` to distinguish a discontinuous single-SPW RFI jump from a
-    smooth `T_sys(nu)` / atmospheric / sky-temperature gradient across the band.
-- **Bounded `postcal` `rflag` (`<= 2` rounds max on continuum SPWs, NO destructive whole-SPW flagging):**
-  When continuum target RFI exceeds the primary Gaussianity gate above:
-  1. Round 1: run `ms_apply_rflag(field='<target fields>',
-     spw='<continuum_spws>', datacolumn='corrected', timedevscale=5.0,
-     freqdevscale=5.0)` (pass `spw=''` when all SPWs are continuum, or the
-     explicit continuum SPW list when spectral-line / maser SPWs are present;
-     never amplitude-clip targets, and never run automatic `freqdev` `rflag` on
-     spectral-line / maser SPWs or rest-frequency line windows), then re-run
-     `ms_spw_amp_severity`.
-  2. Round 2 (optional, only if cleanable RFI spikes remain on candidate
-     continuum SPWs): run at most ONE stricter pass (`spw='<continuum_spws>'`,
-     `timedevscale=4.0, freqdevscale=4.0`). **Hard cap: `<= 2` `rflag` rounds
-     total in `postcal`.** Never spin 3--5 rounds on persistently RFI-saturated
-     or atmospheric-absorption-dominated SPWs, and never perform destructive
-     whole-SPW flagging in `postcal`.
-  3. **Per-SPW triage & surviving SPW verification (continuum SPWs only):**
-     Inspect `per_spw` from `ms_spw_amp_severity` (checking each SPW's
-     `unflagged_fraction`, `chan_diff_std_over_mad`, `chan_diff_gt10sigma_frac`,
-     `chan_diff_noise_density`, and `centre_freq_ghz`). Exclude persistently
-     RFI-saturated, atmospheric-absorption-dominated, or >95%-flagged continuum
-     SPWs by selection rather than destructive flagging (never auto-drop
-     spectral-line / maser SPWs): form `<surviving_spws>` in valid CASA SPW
-     syntax (e.g. `'2,3,4,5'`, `'0~15'`, or `''` when all SPWs are clean --
-     NEVER the word `'all'`), verify them with `ms_spw_amp_severity(ms_path,
-     datacolumn='CORRECTED_DATA', field='<target fields>',
-     spw='<surviving_spws>', workdir=workdir)`, and report `surviving_spws:` in
-     the `postcal` handoff so downstream `image`, `selfcal`, and `image_iquv`
-     all receive `spw=<surviving_spws>`.
+Compare `total_flag_fraction`, `per_field[].flag_fraction`, and
+`per_spw[].flag_fraction` against `R2` (`T.flag_warn`). Inspect `per_spw[]`
+from the latest `ms_spw_amp_severity` call (`spw_id`, `n_channels`,
+`centre_freq_ghz`, `unflagged_fraction`, `estimated_discardable_frac`,
+`chan_diff_std_over_mad`, `chan_diff_gt10sigma_frac`, `chan_diff_noise_density`,
+`chan_diff_rms`, `chan_diff_std`) and apply `T.drop_spw` to build
+`{SURVIVING_SPWS}`.
 
-If broad channel- or half-SpW-level contamination still persists after `rflag`,
-measure per-channel robust noise on the target: sigma = 1.4826 × MAD of
-Re(CORRECTED), parallel hands, pooled over target fields, against the median
-sigma of the clean SpWs (the floor). The target's visibilities are noise-dominated
-(its sources wash out per visibility), so this is a clean RFI gauge — check it:
-the clean-SpW median |V| should be ≈ 1.18 × the thermal sigma.
+When `{SURVIVING_SPWS} != {INPUT_SPW}` (and `{SURVIVING_SPWS} != 'none'`), run
+one final verification call on the surviving subset:
 
-| Cut | Action | Starting value |
+```python
+ms_spw_amp_severity(
+    ms_path    = {VIS},
+    datacolumn = 'CORRECTED_DATA',
+    field      = {TARGET_FIELD},
+    spw        = {SURVIVING_SPWS},
+    workdir    = {WORKDIR},
+)
+```
+
+---
+
+## Next stage
+
+When `R6` completes, hand off `{SURVIVING_SPWS}` to target imaging
+(`11-imaging.md`), and pass the same `spw={SURVIVING_SPWS}` to selfcal
+(`12-selfcal.md`) and IQUV continuum imaging.
+
+---
+
+## Interactive calibrator residual clipping & manual channel triage
+
+(Excluded from `bundles/postcal.md`. Use only in interactive sessions when
+primary calibrators still carry heavy RFI requiring re-calibration or when
+manual channel/baseline inspection is requested.)
+
+### Allowed amplitude flagging by field type
+
+| Field type | Has a model? | Allowed amplitude flagging |
 |---|---|---|
-| Single channel above the spike cutoff | Flag that channel | sigma > 3 × floor |
-| Half-SpW (channels 0–31 / 32–63) whose median sigma is above the broad cutoff | Flag that half | median > 1.5 × floor |
-| Everything else | Keep | — |
+| Primary flux / polarization calibrators (3C147, 3C138, 3C286, 3C48 ...) | Yes -- `ms_setjy` / `ms_setjy_polcal` (verify with `ms_verify_model`) | Residual clip (`CORRECTED - MODEL`) via `ms_postcal_flag(datacolumn='residual')` at `N * thermal_floor` |
+| Phase calibrator | No (`MODEL` is 1 Jy default) | None; `tfcrop` / `rflag` only |
+| Science target | No | None; bounded continuum `rflag` + `{SURVIVING_SPWS}` selection (`R1`--`R6`) |
 
-Report what stays and what goes **before** applying: channels kept per SpW, and
-the kept fraction of the currently unflagged data. In one observed case these cuts kept 75 %
-of the unflagged target data (31 % of the full continuum band).
+`ms_postcal_flag` enforces this: any `clip_sigma` / `clipmax` requires
+`datacolumn='residual'` and a real `MODEL_DATA` on every selected field.
 
-Caveat: elevated sigma across a whole SpW at a band edge can be a hotter receiver,
-not RFI — MAD cannot tell them apart. Say so when cutting such a SpW.
+### Residual clip on primary calibrators
 
-Primary-calibrator channel flags may be transferred to the target only where they
-are channel-structured (spikes in Step 1's table), never plateaus.
+Calibrate the primaries robustly before clipping residuals (per-integration
+phase + per-scan amplitude, not per-integration amplitude+phase, to avoid
+flagging-starved runaway). Provide known-clean windows in `floor_spw` so an
+RFI-dominated SPW's inflated MAD does not defeat the clip:
 
-Re-run `statwt` after the channel cuts: it computes weights across each SpW, so
-RFI channels had been down-weighting the clean data in the same rows.
+```python
+ms_postcal_flag(
+    ms_path    = calibrators.ms,
+    field      = '<flux cal>,<pol angle cal>',
+    datacolumn = 'residual',
+    clip_sigma = 7.0,
+    floor_spw  = '<clean SpWs>',
+    keep_spw   = '<all candidate SpWs>',
+    workdir    = {WORKDIR},
+    execute    = False,
+)
+```
+
+Iterate from the base flags (`applymode='calonly'` during interim rounds,
+restoring the pre-clip flag version before each clip) and stop when per-SPW
+flag fractions change by `< ~1%`. Then re-run the full solve chain
+(`07-calibration-execution.md` / `09-polcal-execution.md`) and apply with
+`applymode='calflag'`. Read per-channel primary flags: narrow spikes on a low
+floor are channel-localized RFI; flat plateaus across every channel are
+time/antenna loss (do not transfer as channel flags); `>= 90%` across every
+channel means no usable bandpass.
+
+### Manual per-channel / half-SPW inspection and per-SPW Stokes Q/U/V check
+
+- To inspect per-channel statistics on targets or primaries without leaving
+  the MCP tool layer, call `ms_spw_amp_severity(..., workdir=workdir)` with
+  defaults (`include_per_chan=False`, `max_per_chan_records=128`), which
+  offloads per-channel arrays to `<workdir>/sidecars/<ms>.spw_amp_severity.json`
+  and returns `detail_path`, then `Read` `detail_path` (never write a custom
+  `casatools`/`casatasks` Python script in bash). Starting reference cuts against the median `robust_sigma` of the
+  cleanest SPWs (the floor): single channel `> 3 * floor`, half-SPW median
+  `> 1.5 * floor` (note a hotter band-edge receiver can mimic elevated sigma
+  across an entire SPW). Re-run `statwt` if manual channel cuts are applied.
+- For time-domain burst inspection, use `ms_vis_amp_time_stats`. For
+  per-field `CORRECTED - MODEL` residuals, use `ms_residual_stats`.
+- If straight stripes appear in per-SPW dirty/lightly-cleaned Stokes Q, U, V
+  images (where Q/U/V noise is free of Stokes I dirty-beam sidelobes),
+  localize the offending baselines/times from stripe orientation rather than
+  cutting more channels.
 
 ---
 
-## Step 4 — Image per SpW and look
+## Why (background, no rules)
 
-Dirty (or lightly cleaned) mosaic per SpW in IQUV. Stokes I is limited by dirty-beam
-sidelobes, so use **Q, U, V noise** as the RFI gauge (compare to the radiometer
-estimate), and look for **straight stripes** — a few bad visibilities, each
-imprinting a 2-D sine wave. Localize stripes from their orientation (uv
-direction → baselines / times) and flag those visibilities; do not cut more
-channels for them.
-
----
-
-## Known limitations
-
-- `ms_spw_amp_severity` (parallel hands only; `datacolumn='residual'` on the
-  primaries) and `ms_residual_stats` (per-channel `chan_*` arrays) measure
-  amplitude per channel. Neither has a time axis.
-- No tool yet returns per-channel MAD of Re(CORRECTED) on the target; it is a
-  short script over CORRECTED (parallel hands, sampled rows).
-  `ms_spw_amp_severity` per-channel `robust_sigma` on |CORRECTED| is the
-  nearest tool measurement.
+- **Why adjacent-channel differences (`chan_diff_*`) instead of raw `|V|`.**
+  Adjacent-channel complex differencing `|V(ch) - V(ch-1)| / sqrt(2)` on
+  parallel hands cancels smooth continuum sky emission on all baselines
+  (including bright extended sources where raw `|V|` is heavy-tailed), leaving
+  thermal noise (`std / (1.4826 * MAD) ~ 1.0`) plus narrow-band or burst RFI.
+  `chan_diff_std_over_mad` is invariant to one common noise scale only: uneven
+  noise across pooled SPWs or times raises it modestly (~1.2 for a 2x spread),
+  while a single uniformly `8x`-hotter atmospheric-absorption SPW raises the
+  pooled global ratio above `1.5` even though that SPW is locally Gaussian
+  within itself (handled by `T.drop_spw` noise-density outlier exclusion).
+- **Why `spw_noise_density_ratio` is a secondary smoothness diagnostic.**
+  `chan_diff_noise_density = chan_diff_rms * sqrt(chan_width_hz)` normalizes
+  mixed channel widths across SPWs. A smooth `T_sys(nu)` / atmospheric /
+  sky-temperature gradient across frequency is physical; only a discontinuous
+  single-SPW jump relative to both the band median and its nearest frequency
+  neighbor signals an unusable atmospheric or saturated RFI window.
+- **Why spectral-line / maser SPWs are exempt.** Genuine narrow astronomical
+  emission or absorption lines have steep channel-to-channel sky derivatives
+  that trigger `chan_diff_*` and would be destroyed by `freqdev` `rflag` or
+  dropped from `surviving_spws`.
+- **Why no amplitude clipping on targets.** Target `MODEL_DATA` has no a-priori
+  sky model before imaging; clipping `|CORRECTED_DATA|` clips real sky
+  structure.
+- **Why selection (`surviving_spws`) instead of destructive whole-SPW flagging
+  and why `<= 2` rounds.** Persistently RFI-saturated or atmospheric-absorption
+  SPWs never converge under repeated `rflag` rounds; spinning 3--5 rounds
+  wastes runtime and erodes clean channels, while selecting `{SURVIVING_SPWS}`
+  is reversible and preserves the original flags if the user later inspects
+  excluded windows.

@@ -31,8 +31,8 @@ permission:
 
 You run one stage of a reduction for the orchestrator. Nothing else.
 
-1. The lines of your task prompt before the first `SKILL EXCERPT FILE:` line (all
-   of it if there is none) are the arguments of the stage command below, where
+1. Every line of your task prompt except the `SKILL EXCERPT FILE:` lines,
+   wherever they stand, is part of the arguments of the stage command below, where
    it says `$ARGUMENTS`. Follow that command exactly; the `SKILL EXCERPT FILE:`
    lines stay in your task prompt, and the command Reads those files.
 2. Where your task prompt gives a value (sdm_path, workdir, ms_name, spw, spw_mode), use
@@ -60,7 +60,7 @@ debug_used: <the debug_params you passed, or none>
 ms_path: <exact path to the MS for downstream stages (continuum.ms if split, else imported .ms)>
 raw_ms_path: <exact path to the imported .ms>
 online_flags: <exact path to .flagonline.txt>
-continuum_spws: <comma-separated SPW IDs kept, or all>
+continuum_spws: <whole-SPW IDs/ranges in downstream ms_path numbering, or "" if all SPWs in downstream ms_path are continuum; never 'all'>
 full_stokes: <yes | no>
 ```
 

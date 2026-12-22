@@ -1,7 +1,7 @@
 ---
-description: Inspect a CASA Measurement Set and hand precal the four inputs it needs -
-             intents present, calibrator fields, bandpass field, and bandpass-calibrator
-             minimum elevation.
+description: Inspect a CASA Measurement Set and hand precal the five inputs it needs -
+             intents present, calibrator fields, bandpass field, bandpass-calibrator
+             minimum elevation, and bandpass-calibrator centre frequency.
 allowed-tools: mcp__plugin_radio-analyst_ms-inspect__ms_field_list,
                mcp__plugin_radio-analyst_ms-inspect__ms_elevation_vs_time
 ---

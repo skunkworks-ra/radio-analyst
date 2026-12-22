@@ -223,7 +223,7 @@ _record_stage(
     {workdir!r},
     "applycal",
     {ms_str!r},
-    {{"field": {field!r}, "corrected_data": _corrected, "parang": {parang}, "pol_types": _pol}},
+    {{"field": {field!r}, "corrected_data": _corrected, "parang": {parang}, "applymode": {applymode!r}, "pol_types": _pol}},
 )
 if not _corrected:
     raise RuntimeError(
@@ -460,6 +460,7 @@ def run(
             "field": field,
             "corrected_data": corrected_written,
             "parang": parang,
+            "applymode": applymode,
             "pol_types": pol_types(gaintable),
         },
     )

@@ -317,3 +317,19 @@ class TestGeoDistances:
         assert max_dist < 1000.0
         # ... but the flagged antenna's own distance is still measured.
         assert distances[10] > 25000.0
+
+
+def test_failed_flag_summary_gives_null_flag_score(real_ms_raw, monkeypatch):
+    """A failed flag summary is not a 100%-flagged antenna (flag_score 0.0)."""
+    import sys
+    import types
+
+    from ms_inspect.tools import refant
+
+    def boom(**kwargs):
+        raise RuntimeError("table lock timeout")
+
+    monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(flagdata=boom))
+    data = refant.run(real_ms_raw)["data"]
+    assert data["use_flagging"] is False
+    assert data["ranked"] and all(r["flag_score"] is None for r in data["ranked"])

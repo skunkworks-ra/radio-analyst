@@ -3,16 +3,10 @@ description: Simulate a CASA Measurement Set from a natural-language observation
 allowed-tools: Bash, Read, Write, Edit
 ---
 
-Simulate a CASA Measurement Set based on the following description: $ARGUMENTS
+Simulate a CASA Measurement Set for: $ARGUMENTS
 
-Load the `ms-simulator` skill (`radio-analyst:ms-simulator` when installed as a
-plugin) and follow its protocol:
+Load the `ms-simulator` skill (`radio-analyst:ms-simulator` when installed as a plugin) and execute `SIM1`--`SIM8` in order:
 
-1. **Parse** the description to extract telescope, config, band/frequency,
-   source(s), duration, and any corruption requests.
-2. **Fill defaults** for anything not specified (see 01-conversation-protocol.md).
-3. **Present the simulation plan** as a parameter summary and wait for
-   confirmation (unless the user said "just do it" or similar).
-4. **Generate** a complete Python script using `casatools.simulator`.
-5. **Execute** the script and report the result.
-6. **Validate** the output MS using ms_inspect tools or listobs.
+1. `SIM1`--`SIM2`: Parse parameters, fill defaults (`01-conversation-protocol.md`), check estimated size (`> 1 GB` warning), present the parameter summary, and wait for confirmation (unless the user asked to run immediately).
+2. `SIM3`--`SIM7`: Resolve array/feed config (`02-antenna-configs.md`), sky model & prediction (`03-spectral-source.md`), noise & corruptions (`04-corruption-noise.md`), and generate the self-contained CASA `casatools.simulator` script (`05-execution.md`).
+3. `SIM8`: Execute the script, validate the output MS with `ms-inspect` tools, and report path, size, structure, and validation status.
