@@ -148,7 +148,9 @@ P8.  UV limits and refant (Step 5):
              an unresolved cal exists, else note or stop if baselines
              exceed safe UV limit.
      P8b. ms_refant({CAL_MS}, field={BP_FIELD}) -> check T.refant
-          (exclude flag_score ~ 0 and {UV_EXCLUDED_ANTS}); record top 3.
+          (exclude flag_score ~ 0 and {UV_EXCLUDED_ANTS}; flag_score null =
+          not measured, never dead: rank on geo_score and note the tool
+          warning); record top 3.
 
 P9.  Initial bandpass (Step 6):
      ms_initial_bandpass({CAL_MS}, bp_field={BP_FIELD},
@@ -200,7 +202,7 @@ Side rules:
 | `T.dead_ant` | Per-calibrator `ms_antenna_amp_stats({CAL_MS}, field=<cal>, spw={USER_SPW_WHOLE}, datacolumn='DATA')`: dead when on `<best_cal>` (highest-`array_median_amp` cal with `n_unflagged_samples > 0`) `ratio_to_array_median <= 0.05` and `near_zero_fraction >= 0.95`, and no other cal with `n_unflagged_samples > 0` has `ratio_to_array_median >= 0.50` and `amp_median > 2 * amp_median(<best_cal>)` (`1..max(3, int(0.15 * N_ANT))` flag across all fields on `{VIS}` and `{CAL_MS}`, one call if equal; more -> hard stop) |
 | `T.priorcals` | `tables[]`: `gain_curves.gc` `valid == True` when `telescope == 'VLA'` (all bands; `skipped` allowed on MeerKAT / uGMRT / ALMA, where `priorcals_list == []` is valid); `opacities.opac` `valid == True` when `telescope == 'VLA'` and `{BP_CENTRE_GHZ} >= 18` (optional below 18 GHz); `requantizer.rq` pass when valid (skipped if no `SYSPOWER`); `antpos.ap` optional |
 | `T.pol_scope` | Feasible (`pol_scope = on`) iff ALL hold (unless overridden by `pol_scope: off` / `stokes=I`): `full_stokes == True` and `>= 1` in-scope (`{USER_SPW_WHOLE}` if given) 4-correlation circular SPW in `ms_spectral_window_list`; `polarization_basis == 'circular'`; Category A EVPA angle calibrator in `{CAL_FIELDS}` (`pol_angle_calibrator.available == True`, `category == 'A'`, `pol_angle_deg != null`, not `UNAVAILABLE` in `field_flags`); AND a D-term leakage calibrator in `{CAL_FIELDS}`: `leakage_zero_pol` `>= 1` scan (`Df`), OR any calibrator with `n_scans >= 3` and `pa_spread_deg >= 30.0` (`Df+QU`; `30..60` usable with caveat, `>= 60` clean). Missing any prerequisite -> `pol_scope = off` (Stokes I only) |
-| `T.refant` | `n_antennas >= 3` (else escalate); exclude `flag_score` near 0 and `{UV_EXCLUDED_ANTS}`; note `flag_score >> geo_score` (peripheral) or `INFERRED` |
+| `T.refant` | `n_antennas >= 3` (else escalate); exclude `flag_score` near 0 (`null` = not measured, keep) and `{UV_EXCLUDED_ANTS}`; note `flag_score >> geo_score` (peripheral) or `INFERRED` |
 | `T.model` | `{BP_FIELD}`: `pinned at MODEL=1 Jy default` allowed only if in `ms_setjy.skipped_fields` (`skip_no_model=True`); `{ANGLE_CAL}` (`pol_scope == on`): cross-hands non-zero |
 | `T.rflag` | `{BP_MIN_EL} < 30` -> `timedevscale=7.0, freqdevscale=7.0`; else `5.0, 5.0`; `timecutoff=4.0, freqcutoff=4.0` |
 | `T.done` | `missing_precal_steps == []` AND `next_recommended_step == 'delay_bandpass_gain'` |
@@ -261,7 +263,7 @@ ms_antenna_amp_stats(
     spw        = {USER_SPW_WHOLE},
     datacolumn = 'DATA',
 )
-# If 1..3 antennas match T.dead_ant, flag each on {VIS} and {CAL_MS} (all fields; one call if {CAL_MS} == {VIS}):
+# If 1..max(3, int(0.15 * N_ANT)) antennas match T.dead_ant, flag each on {VIS} and {CAL_MS} (all fields; one call if {CAL_MS} == {VIS}):
 ms_flag_data(
     ms_path = <{VIS} and {CAL_MS}>,
     workdir = {WORKDIR},

@@ -128,9 +128,10 @@ O7.  Stage 3c -- Pre-imaging continuum target RFI triage (ALWAYS before O8):
          ms_spectral_window_list({ms}) to identify continuum science SPWs
          ('' if all SPWs are continuum, else explicit whole-SPW IDs so
          spectral-line / maser SPWs are exempt).
-       * Set {BASE_SPW} = intersection of {CONTINUUM_SPWS} and user spw
-         (ignoring pre-split user spw when {STAGE0_SPLIT} == True; '' if both
-         are empty).
+       * Set {BASE_SPW} (ignore user spw when {STAGE0_SPLIT} == True):
+         both empty -> ''; one empty -> the other; both given -> their
+         intersection. Both given with nothing in common -> stop_ask_user
+         (never pass '', it selects every SPW).
      - Run ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>,
        spw={BASE_SPW}, workdir=workdir) and ms_vis_amp_time_stats({ms},
        field=<targets>, spw={BASE_SPW}, datacolumn='CORRECTED_DATA', top_k=5)
@@ -149,8 +150,8 @@ O7.  Stage 3c -- Pre-imaging continuum target RFI triage (ALWAYS before O8):
          BEFORE any retry or next step:
          - Stopped / surviving_spws == 'none' / failed after 2 cumulative rflag
            rounds -> decision="stop_ask_user" -> O11.
-         - T.spectrum still fails with < 2 cumulative rflag rounds ->
-           decision="retry" -> retry postcal-stage once with max_rounds: 1
+         - T.spectrum or T.time_outlier still fails with < 2 cumulative rflag
+           rounds -> decision="retry" -> retry postcal-stage once with max_rounds: 1
            (timedevscale=4.0, freqdevscale=4.0, force_rflag: true), then
            re-verify and record try=k+1.
          - Pass -> decision="next", set {SURVIVING_SPWS} = handoff
@@ -161,7 +162,9 @@ O8.  Stage 4 -- image (Stokes I continuum):
      - Compute thermal_rms_jy via ms_radiometer_estimate({ms}, field=<targets>,
        spw={EFFECTIVE_SPW}, stokes='I', weighting='briggs', robust=0.5).
      - Invoke radio-analyst:image-stage (Stage table row 4 + {ri}/bundles/image.md,
-       stokes: I, spw: {EFFECTIVE_SPW}, plus every user imaging constraint).
+       stokes: I, model_pass: if_gate_fails (selfcal runs only when a gate
+       fails, and A12 then writes the model), spw: {EFFECTIVE_SPW}, plus every
+       user imaging constraint).
      - Run Section 4 verification steps 1--5 (stage_log.jsonl hygiene,
        ms_image_stats, input-fix checks, Read(<delivered>.png)).
      - Route:
@@ -241,7 +244,7 @@ O11. End and Report:
 
 ## Stages
 
-Invoke each stage with the `Agent` tool (`subagent_type` as named; in OpenCode, pass the `task` tool's `subagent_type` without `radio-analyst:`, e.g. `inspect-stage`). Prompt format: stage arguments first, then one `name: value` line per handed-down value (`python: <path>`, `run_step: <path>` if named in context, scope/constraints), and finally `SKILL EXCERPT FILE: <path>` (except `inspect`).
+Invoke each stage with the `Agent` tool (`subagent_type` as named; in OpenCode, pass the `task` tool's `subagent_type` without `radio-analyst:`, e.g. `inspect-stage`). Prompt format: stage arguments first, then one `name: value` line per handed-down value (`python: <path>`, `run_step: <path>` if named in context, scope/constraints), then the `retry:` block on a retry, and as the last line `SKILL EXCERPT FILE: <path>` (except `inspect`).
 
 | # | Stage | Agent | Arguments |
 |---|---|---|---|
@@ -250,11 +253,11 @@ Invoke each stage with the `Agent` tool (`subagent_type` as named; in OpenCode, 
 | 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` ONLY when user requested `stokes=I` (omit when `stokes` omitted or `stokes=IQUV` so precal checks `T.pol_scope` feasibility), plus explicit user `spw:` if requested and NOT already split by Stage 0 `import-stage` (orchestrated runs always split `calibrators.ms`) |
 | 3 | calibrate | `radio-analyst:calibrate-stage` | `<ms_path> workdir=<workdir>` (plus explicit user `spw:` if requested and NOT already split by Stage 0) |
 | 3b | polcal (`stokes=IQUV` only) | `radio-analyst:polcal-stage` | `<ms_path> workdir=<workdir>`, `angle_cal: <the precal handoff's angle_cal>` (plus any user `spw:` if not already split by Stage 0 / `constraints:`) |
-| 3c | postcal (pre-imaging, when Section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw (if not split in Stage 0) or "">`, `force_rflag: true` |
-| 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`, plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
-| 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: <continuum_spws or user spw (if not split in Stage 0) or "">`, `force_rflag: true` |
-| 5 | selfcal (when noise-ladder N7 routes here) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`; with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, polangle.X full paths>` |
-| 6 | image, IQUV continuum (`stokes=IQUV` only, last) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <accepted Stokes I prefix>_iquv` (`<prefix>_sc1_iquv` if Stage 5 improved DR without rollback, else `<Stage 4 delivered prefix>_iquv`), `spw: <surviving_spws or continuum_spws or user spw (if not split in Stage 0) or "">`, plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
+| 3c | postcal (pre-imaging, when Section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: {BASE_SPW}`, `force_rflag: true` |
+| 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `model_pass: if_gate_fails`, `spw: {EFFECTIVE_SPW}`, plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
+| 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: {BASE_SPW}`, `force_rflag: true` |
+| 5 | selfcal (when noise-ladder N7 routes here) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: {EFFECTIVE_SPW}`; with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, polangle.X full paths>` |
+| 6 | image, IQUV continuum (`stokes=IQUV` only, last) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <accepted Stokes I prefix>_iquv` (`<prefix>_sc1_iquv` if Stage 5 improved DR without rollback, else `<Stage 4 delivered prefix>_iquv`), `spw: {EFFECTIVE_SPW}`, plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 
 ---
 
@@ -304,7 +307,7 @@ Precal cannot re-run on the same MS without undoing flags; any failing row stops
 
 ### 3. calibrate (`07-calibration-execution.md` `T.gate` / `T.ant_intersection`; `11-imaging.md` `Step 0.5` / `T.coherence`)
 
-Read phase calibrator fields (or primary flux cal on a single-cal MS) from `ms_field_list({cal})`, targets from `ms_field_list({ms})`, and in-band channels from `ms_spectral_window_list({cal})` `suggested.center_channels_string` (if all SPWs share one `chan_start~chan_end`, pass it to `ms_corrected_stats`; if SPWs differ, mark the three coherence rows `not_checked` with the string as reason). `{final_gain}` is `{workdir}/gain.fluxscaled` when `fluxscale_required == true`, else `{workdir}/gain.G`.
+Read phase calibrator fields (or primary flux cal on a single-cal MS) from `ms_field_list({cal})`, targets from `ms_field_list({ms})`, and in-band channels from `ms_spectral_window_list({cal})` `suggested.center_channels_string` (if all SPWs share one `chan_start~chan_end`, pass it to `ms_corrected_stats` with `chan_end` + 1, because its `chan_end` is exclusive; if SPWs differ, mark the three coherence rows `not_checked` with the string as reason). `{final_gain}` is `{workdir}/gain.fluxscaled` when `fluxscale_required == true`, else `{workdir}/gain.G`.
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
@@ -376,7 +379,8 @@ Run these five checks in order on Stage 4's delivered target prefix (`<delivered
 |---|---|---|---|
 | rflag ran on continuum SPWs of targets (`<= 2` rounds, `T.rflag` / `T.done`) | handoff `status`, `scripts` (`.rc` 0), `surviving_spws:` line, and `ms_workflow_status({ms}, workdir)` (`"rflag" in stages_completed` and `{ms}` in `products_recorded.rflag` when `rflag` ran) | rc 0, `<= 2` cumulative `rflag` rounds on continuum SPWs only (line/maser SPWs exempt), whole-SPW CASA syntax (`2,3,4,5`, `0~15`, or `""` only when input `spw` was `""` and all survived -- never `all`) | `status == "stopped"` with `surviving_spws == "none"` or after `2` rounds -> `stop_ask_user` (never call `ms_spw_amp_severity(spw="none")`); non-zero `.rc` or malformed `surviving_spws:` -> retry (`<= 2` cumulative rounds) |
 | Flagged fraction before/after (`T.flag_warn`) | stage handoff `ms_flag_summary` numbers | report it (note any `T.flag_warn` alert) | none |
-| Surviving continuum SPWs clean (`T.spectrum`) | `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws>, workdir=workdir)` (skip if `surviving_spws == "none"`) + re-run `ms_vis_amp_time_stats` for diagnostic delta | `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`spw_noise_density_ratio` / `spw_rms_ratio` secondary only) | if `< 2` cumulative `rflag` rounds ran, retry once (`timedevscale=4.0, freqdevscale=4.0, max_rounds: 1, force_rflag: true`) on continuum SPWs; else `stop_ask_user` (never destructively flag whole SPWs or drop line/maser SPWs) |
+| Surviving continuum SPWs clean (`T.spectrum`) | `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws>, workdir=workdir)` (skip if `surviving_spws == "none"`) | `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`spw_noise_density_ratio` / `spw_rms_ratio` secondary only) | if `< 2` cumulative `rflag` rounds ran, retry once (`timedevscale=4.0, freqdevscale=4.0, max_rounds: 1, force_rflag: true`) on continuum SPWs; else `stop_ask_user` (never destructively flag whole SPWs or drop line/maser SPWs) |
+| No time burst left (`T.time_outlier`) | `ms_vis_amp_time_stats({ms}, field=<targets>, spw=<surviving_spws>, datacolumn='CORRECTED_DATA', top_k=5)` `top_outliers[]` with `npts >= 0.25 * median_npts` (skip if `surviving_spws == "none"`) | `ratio_to_median < 2.0` | same as the `T.spectrum` row |
 
 ### 5. selfcal (`12-selfcal.md` Selfcal algorithm & Thresholds)
 
@@ -415,7 +419,7 @@ ms_record_stage_decision(
 )
 ```
 
-**Retry rule:** Every retry must name a concrete change (if none exists, emit `stop_ask_user`). Debug mode is allowed ONLY on a retry (`try >= 2`) and ONLY for a CASA parameter not exposed by the stage tool (`ms_casa_task_spec(task, param_names=[...])` -> `Read(docs_path)` if a value must be chosen). Append to the stage prompt:
+**Retry rule:** Every retry must name a concrete change (if none exists, emit `stop_ask_user`). Debug mode is allowed ONLY on a retry (`try >= 2`) and ONLY for a CASA parameter not exposed by the stage tool (`ms_casa_task_spec(task, param_names=[...])` -> `Read(docs_path)` if a value must be chosen). Put this block in the stage prompt before the `SKILL EXCERPT FILE:` line:
 
 ```
 retry: <k> of 5

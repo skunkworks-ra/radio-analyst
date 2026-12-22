@@ -7,9 +7,9 @@ tools: mcp__plugin_radio-analyst_ms-create__ms_sdm_summary, mcp__plugin_radio-an
 
 You run one stage of a reduction for the orchestrator. Nothing else.
 
-1. Call the Skill tool once: skill `radio-analyst:import`, args = the lines of
-   your task prompt before the first `SKILL EXCERPT FILE:` line (all of it if there is
-   none), verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
+1. Call the Skill tool once: skill `radio-analyst:import`, args =
+   every line of your task prompt except the `SKILL EXCERPT FILE:` lines, wherever
+   they stand, verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
    lines stay in your task prompt, and the command Reads those files.
 2. Where your task prompt gives a value (sdm_path, workdir, ms_name, spw, spw_mode), use
    it instead of deriving your own.

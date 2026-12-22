@@ -14,7 +14,7 @@ any condition below is unresolved.
 
 ## Noise-ladder algorithm
 
-Set `{SPW_SCOPE}` = `{EFFECTIVE_SPW}` (`<surviving_spws or continuum_spws or user spw (if not split in Stage 0) or ''>`).
+Set `{SPW_SCOPE}` = `{EFFECTIVE_SPW}` (set in `O7`).
 Let `k` be the `try` number of the Stage 4 `image-stage` attempt that entered `N0`.
 
 ```
@@ -92,11 +92,11 @@ N4.  Check D -- Bounded postcal fallback and re-image (ONLY if N2/N3 fired):
        SKILL EXCERPT FILE: {ri}/bundles/postcal.md); set {POSTCAL_RAN} = True.
      - Verify Section 4b check table -> call ms_record_stage_decision(seq+=1,
        stage="postcal", try=postcal_try, ...) BEFORE any retry or next step:
-       * status == 'stopped' OR surviving_spws == 'none' OR T.spectrum still
-         fails after 2 cumulative rflag rounds -> decision="stop_ask_user"
+       * status == 'stopped' OR surviving_spws == 'none' OR T.spectrum or
+         T.time_outlier still fails after 2 cumulative rflag rounds -> decision="stop_ask_user"
          (never call ms_spw_amp_severity(spw='none')) -> go to O11.
-       * T.spectrum still fails with < 2 cumulative rflag rounds ->
-         decision="retry" -> retry postcal-stage once with max_rounds: 1
+       * T.spectrum or T.time_outlier still fails with < 2 cumulative rflag
+         rounds -> decision="retry" -> retry postcal-stage once with max_rounds: 1
          (timedevscale=4.0, freqdevscale=4.0, force_rflag: true), re-verify,
          and record postcal_try=2.
        * Pass -> re-run N2 (Check B) and N3 (Check C) on spw=<surviving_spws>:
@@ -109,6 +109,7 @@ N4.  Check D -- Bounded postcal fallback and re-image (ONLY if N2/N3 fired):
            stokes='I', weighting='briggs', robust=0.5).
      - Re-image as <target>_rflag (img_try = {LAST_IMG_TRY} + 1):
        * Invoke radio-analyst:image-stage (imagename: <target>_rflag,
+         stokes: I, model_pass: if_gate_fails,
          spw: <surviving_spws>, SKILL EXCERPT FILE: {ri}/bundles/image.md).
        * Run Section 4 steps 1--5 on <target>_rflag (against recomputed
          thermal_rms_jy):
@@ -173,5 +174,5 @@ N7.  Selfcal warrant & MODEL_DATA gate (Step 3):
 |---|---|---|
 | `T.cal_noise` | `<cal>_noise` `residual_rms_jy <= 2 * thermal_rms_jy` | `11-imaging.md` `T.gates` |
 | `T.spectrum` | `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` | `13-postcal-rfi-flagging.md` `T.spectrum` |
-| `T.time_outlier` | No integration with `npts >= 0.25 * median_npts` and `ratio_to_median >= 2.0` | `11-imaging.md` `T.spectrum` |
+| `T.time_outlier` | No integration with `npts >= 0.25 * median_npts` and `ratio_to_median >= 2.0` | `11-imaging.md` `T.time_outlier` |
 | `T.selfcal_route` | Clean PNG, `DR >= 30`, `negative_to_peak_ratio <= 0.05`, `model_neg_to_pos_flux_ratio < 0.25`, in-scope `p95_amp / median_amp <= 10.0`, delivered A12 pass (`11-imaging.md` A12), `ms_verify_model` passes `12-selfcal.md` `T.prereq` | `12-selfcal.md` `T.warrant` / `T.prereq` |

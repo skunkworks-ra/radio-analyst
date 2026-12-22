@@ -2,7 +2,7 @@
 util/stage_bundles.py -- Build-time stage skill bundle generator.
 
 Generates static, single-file stage excerpts under
-`.claude/skills/radio-interferometry/bundles/{import,precal,calibrate,polcal,image,image_iquv,postcal,selfcal}.md`
+`.claude/skills/radio-interferometry/bundles/{import,precal,calibrate,polcal,image,image_cube,postcal,selfcal}.md`
 so neither the orchestrator nor standalone stage commands slice skill markdown
 at runtime with `awk` or load ungranted tool cues into stage prompts.
 
@@ -26,7 +26,7 @@ BUNDLE_NAMES: tuple[str, ...] = (
     "calibrate",
     "polcal",
     "image",
-    "image_iquv",
+    "image_cube",
     "postcal",
     "selfcal",
 )
@@ -37,7 +37,7 @@ BUNDLE_COMMAND_MAP: dict[str, str] = {
     "calibrate": "calibrate",
     "polcal": "polcal",
     "image": "image",
-    "image_iquv": "image",
+    "image_cube": "image",
     "postcal": "postcal",
     "selfcal": "selfcal",
 }
@@ -123,7 +123,7 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
             "## Step 9 ",
         ),
     ),
-    "image_iquv": (
+    "image_cube": (
         "11-imaging.md",
         (
             "## Placeholder reference",

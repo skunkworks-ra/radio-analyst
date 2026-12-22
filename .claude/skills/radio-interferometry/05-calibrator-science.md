@@ -51,7 +51,7 @@ If `ms_baseline_lengths` shows the maximum baseline exceeds the safe range,
 
 **When you see this warning:**
 1. Always run `ms_setjy(ms_path=..., workdir=..., usescratch=True, execute=False)` without passing `standard=` or `model=` -- `ms_setjy` automatically applies CASA's bundled component model and standard for catalogued sources (`10-precal-workflow.md` `P7`), or flags `skipped_no_standard` / `skipped_fields` when `manual_flux` is needed.
-2. Follow `10-precal-workflow.md` `P8a` (`uvrange` from `ms_field_list` warning) during bandpass/gain solves when the calibrator is resolved on long baselines.
+2. Pass the `uvrange` from the `ms_field_list` warning to every solve on that field: `ms_initial_bandpass` (`10-precal-workflow.md` `P8a`), then `ms_gaincal` and `ms_bandpass` (`07-calibration-execution.md` `C2a`).
 3. Never call raw CASA `setjy` in bash (Tool Authority).
 
 ### Source-specific resolved calibrator notes
@@ -158,7 +158,7 @@ accessible via `ms_phase_cal_lookup`. Use it to:
 2. **Check viability at your band and array config** — quality codes P/S are
    usable; W is phase-only; X means do not use.
 3. **Get UV limits** — if `uvmax_kl` is set, the source is resolved at long
-   baselines. Pass this to `gaincal(uvrange='<N>klambda')`.
+   baselines. Pass it as `uvrange='<Nklambda'` to `ms_gaincal` / `ms_bandpass`.
 
 ### Typical call pattern
 
@@ -186,9 +186,9 @@ ms_phase_cal_lookup(
 - `quality_at_config='X'` — do not use. Too resolved or too weak. The source
   may still be usable with a component model if one is available.
 - `uvmin_kl` set — confused at short spacings (extended structure). Pass
-  `uvrange='>Nklambda'` to `gaincal`.
+  `uvrange='>Nklambda'` to `ms_gaincal` / `ms_bandpass`.
 - `uvmax_kl` set — resolved at long spacings. Pass `uvrange='<Nklambda'`
-  to `gaincal`. Critical at A-config and X/K/Q bands.
+  to `ms_gaincal` / `ms_bandpass`. Critical at A-config and X/K/Q bands.
 
 ### When to call this
 
@@ -233,27 +233,29 @@ evidence in `ms_field_list` over memorized tutorial priors**:
   matched in `vla_cal_match` (not a polarisation-only calibrator).
 
 In a standard VLA L-band/S-band/C-band reduction:
-1. `setjy` → 3C286 or 3C48 (flux scale, Perley-Butler 2017)
-2. `bandpass` → same as flux calibrator
-3. `gaincal(calmode='p')` → phase calibrator (phase-only, short solint)
-4. `gaincal(calmode='ap')` → flux calibrator (amplitude+phase, long solint)
-5. `fluxscale` → transfer flux scale from flux cal to phase cal
-6. `ms_setjy_polcal` → set full pol model (Stokes I + polindex + polangle) on angle cal
-7. `gaincal(gaintype='KCROSS')` → cross-hand delay from angle cal
-8. `polcal(poltype='Df')` on a zero-pol leakage cal (`leakage_zero_pol`, no PA
+1. `ms_setjy` → flux calibrator, 3C286 or 3C48 (Perley-Butler 2017); precal `P7`
+2. `ms_setjy_polcal` → polarized model on the angle calibrator, only when
+   `pol_scope == on`; precal `P7`, always before the first solve
+3. `ms_gaincal` phase (`G0`), then delay (`K`) → bandpass calibrator
+4. `ms_bandpass` (`B`) → bandpass calibrator
+5. `ms_gaincal(calmode='ap')` (`G`) → all calibrators in one call
+6. `ms_fluxscale` → flux scale from the flux calibrator to the others
+7. `ms_applycal` → calibrators, then targets
+8. `ms_gaincal(gaintype='KCROSS')` → cross-hand delay from the angle calibrator
+9. `ms_polcal(poltype='Df')` on a zero-pol leakage cal (`leakage_zero_pol`, no PA
    coverage needed), or circular-basis `poltype='Df+QU'` on a polarized or
    unknown-pol source (`>= 3` scans, `pa_spread_deg >= 30 deg`)
-9. `polcal(poltype='Xf')` → absolute PA from 3C286 or 3C138 (or 3C48 at S-band)
-10. `applycal(parang=True)` → apply all tables with parallactic angle correction
+10. `ms_polcal(poltype='Xf')` → absolute PA from 3C286 or 3C138 (or 3C48 at S-band)
+11. `ms_applycal(parang=True)` → all tables with parallactic angle correction
 
 Polarisation calibration (`L1`--`L8`) is covered in `09-polcal-execution.md`.
 
-> **Setjy ordering (step 1 vs step 6).** Plain `ms_setjy` (Stokes I) must run
+> **Setjy ordering (step 1 vs step 2).** Plain `ms_setjy` (Stokes I) must run
 > *strictly before* `ms_setjy_polcal`, never in parallel — `MODEL_DATA` is
 > last-writer-wins per field, so a later Stokes-I pass silently wipes the
 > polarized model. When the pol-angle cal is also the flux cal (usual case),
 > exclude it from step 1 with `ms_setjy(exclude_fields=...)` and let
 > `ms_setjy_polcal` be its only model writer. Verify with `ms_verify_model`.
 > See skill 09 for the full rule.
-Steps 1–5 are documented here as context for flagging whether all required calibrators
+Steps 1–7 are documented here as context for flagging whether all required calibrators
 are present during Phase 1/2 inspection.

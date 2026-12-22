@@ -219,7 +219,8 @@ S2.  Assess whether selfcal is warranted (Step 2):
      - Call ms_refant({VIS}, field={TARGET_FIELD}):
        * Record {PRIOR_DEAD_ANTS} = set of antennas with flag_score == 0.0
          (already 100% flagged on {TARGET_FIELD}).
-       * Keep {PRIOR_REFANT} whenever its flag_score > 0 on {TARGET_FIELD};
+       * Keep {PRIOR_REFANT} whenever its flag_score > 0 (or null, not
+         measured) on {TARGET_FIELD};
          else pick highest-ranked healthy antenna as {REFANT}.
 
 S3.  Solve phase-only gains pcal1.g against MODEL_DATA (Step 3):

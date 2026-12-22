@@ -96,8 +96,8 @@ L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
      L2d. ms_verify_priorcals({CAL_MS}, workdir) -> {PRIORCALS}.
      L2e. ms_refant({CAL_MS}, field={KCROSS_FIELD}) (and on {LEAKAGE_CAL_FIELD}
           if distinct) -> keep calibrate's refant (from gain.G in
-          {WORKDIR}/stage_log.jsonl) whenever its flag_score > 0 on both
-          fields; else pick the highest-ranked healthy antenna across both as
+          {WORKDIR}/stage_log.jsonl) whenever its flag_score > 0 (or null,
+          not measured) on both fields; else pick the highest-ranked healthy antenna across both as
           {REFANT}.
 
 L3.  Verify polarized model (Step 1):

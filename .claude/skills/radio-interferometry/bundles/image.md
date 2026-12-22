@@ -109,8 +109,9 @@ are rows of "Thresholds" below.
 
 ```
 A1.  Set fields, Stokes, data column (Step 0).
-A2.  Coherence (Step 0.5, T.coherence) is checked by the orchestrator
-     after calibrate, not by this stage. Failed -> do not image.
+A2.  Coherence (Step 0.5, T.coherence) and time outliers (T.time_outlier)
+     are checked before this stage: by the orchestrator, or in E4 and E6 of
+     SKILL.md on a standalone run. Failed -> do not image.
 A3.  Spectrum check on target (Step 0.5, T.spectrum). Fail -> stop,
      report "run postcal" (RFI triage is 13-postcal-rfi-flagging.md).
 A4.  Cube requested -> one pass, 'hogbom' or 'multiscale'. Not covered
@@ -125,9 +126,12 @@ A8.  Phase B round N (N is the number of the round being run; 1 first):
 A9.  Model flux ratio over T.positivity: N = 1 -> stop and report (no
      earlier masked round). N > 1 -> keep round N-1, go to A12.
 A10. Every counted gate (T.gates) passes -> if {STOKES} == 'I' and
-     dynamic_range >= 30, go to A12 (populate MODEL_DATA); else go to A13.
+     dynamic_range >= 30, go to A12 (populate MODEL_DATA for selfcal),
+     unless args say `model_pass: if_gate_fails`; else go to A13.
 A11. T.continue holds -> N = N + 1, go to A8. Otherwise go to A12.
-A12. If T.phaseC met -> run Phase C once (Step 2 pass table: T.nsigma Phase C,
+A12. Reached from A9 or A11, this step always applies, also with
+     `model_pass: if_gate_fails` (a gate failed, so selfcal may follow).
+     If T.phaseC met -> run Phase C once (Step 2 pass table: T.nsigma Phase C,
      Phase C threshold, savemodel='modelcolumn' on Stokes I when
      dynamic_range >= 30 else 'none'). Keep the Phase B round instead when
      either: Phase C model flux ratio is over T.positivity; or Phase C model
@@ -162,8 +166,9 @@ Side rules:
 
 | Name | Rule |
 |---|---|
-| `T.coherence` | phase cal `phase_rms_deg < 30`; phase cal `amp_robust_std < 0.2 * amp_median`; target `amp_median > 0` and `amp_robust_std` not much larger than `amp_median` (orchestrator, after calibrate) |
-| `T.spectrum` | continuum SPWs: `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`ms_spw_amp_severity`); and, when postcal measured time statistics, no integration with `npts >= 0.25 * median_npts` and `ratio_to_median >= 2.0` |
+| `T.coherence` | phase cal `phase_rms_deg < 30`; phase cal `amp_robust_std < 0.2 * amp_median`; target `amp_median > 0` and `amp_robust_std` not much larger than `amp_median` (orchestrator after calibrate, or standalone `E4`) |
+| `T.spectrum` | continuum SPWs: `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`ms_spw_amp_severity`) |
+| `T.time_outlier` | no integration with `npts >= 0.25 * median_npts` and `ratio_to_median >= 2.0` (orchestrator, or standalone `E6`; not measured by this stage) |
 | `T.nsigma` | Phase A: `5.0` `mtmfs` mosaic, `3.5` `hogbom` mosaic, `3.0` single pointing. Phase B: `2.5` (`2.0` once bright sidelobes drop). Empty-mask round: `3.0`. Phase C: `1.5` |
 | `T.positivity` | `model_neg_to_pos_flux_ratio > 0.25` (Stokes I) |
 | `T.continue` | (`ms_make_mask`) (`mask_growth_fraction >= 0.05` OR `residual_out_mask_peak_snr >= 5.0`) AND `mask_fraction_in_pb <= 0.50` AND `N < 4` |
@@ -191,7 +196,7 @@ directly in bash (not even for read-only inspection, diagnostics, or scratch-MS 
 | `{DATACOLUMN}` | Step 0 | `'corrected'` (default) on full MSs after `applycal`; `'data'` on pre-calibrated/split MSs whose calibrated visibilities live in `DATA` (never run `applycal` with empty `gaintable=[]` to materialize `CORRECTED_DATA`) |
 | `{TARGET_FIELD}` | Step 0 | field **names**, comma-separated, e.g. `'SRC_C1,SRC_C2'` (never numeric IDs; `07-calibration-execution.md` side rule) |
 | `{IS_MOSAIC}` | Step 0 | True if imaging multiple pointings together |
-| `{STOKES}` | Step 0 | `'IQUV'` if requested or polcal ran, else `'I'` |
+| `{STOKES}` | Step 0 | the `stokes:` argument; omitted -> `'I'`, also when polcal ran |
 | `{POINTING_CENTERS}` | `ms_field_list` | RA/Dec of each target pointing and `mosaic_groups[]` (`extent_ra_arcmin`, `extent_dec_arcmin`, `max_extent_arcmin`) |
 | `{PHASECENTER}` | `ms_field_list` | `mosaic_groups[].bbox_center_j2000` (MANDATORY on every multi-pointing mosaic; check `central_field_id` / `central_field_name` / `central_field_offset_arcmin` for hollow mosaics) |
 | `{SURVIVING_SPWS}` | `postcal` / `ms_spw_amp_severity` | comma-separated clean continuum SPWs (or `''` if all SPWs are clean) |
@@ -219,8 +224,10 @@ nothing; otherwise use the defaults below and state them in the report.
    target fields from `ms_field_list`: one mosaic when they are pointings of one
    source, one image per source when they are separate sources.
 
-2. **Stokes.** `'IQUV'` if requested or polcal ran (skill 09), otherwise
-   `'I'`. IQUV continuum runs the imaging algorithm: `'hogbom'` seed, then
+2. **Stokes.** The `stokes:` argument; omitted -> `'I'`, also when polcal
+   ran. After polcal, make the Stokes I image first (selfcal needs its
+   model), then run this algorithm again with `stokes: IQUV` and
+   `imagename: <accepted Stokes I prefix>_iquv`. IQUV continuum runs the imaging algorithm: `'hogbom'` seed, then
    `'multiscale'` masked passes (`ms_make_mask` takes islands from Stokes I
    and broadcasts the mask to all planes). `mtmfs` cannot image Q and U, so wideband IQUV
    (`{FRACTIONAL_SPAN} > 0.2`) uses the same deconvolvers; then say in the
@@ -246,8 +253,8 @@ Imaging cannot fix incoherent or RFI-laden `CORRECTED_DATA`: the brightest
 residual spike of incoherent data looks like a source.
 
 1. Coherence on phase cal and target, with the same in-band channels as the
-   gain and delay solves, checked against `T.coherence`. The orchestrator
-   runs this after calibrate (A2). Do not report any peak as a detection when
+   gain and delay solves, checked against `T.coherence`. This runs
+   before imaging (A2). Do not report any peak as a detection when
    it failed.
 2. Spectrum, on continuum SPWs only (never spectral-line or maser SPWs, never
    rest-frequency line windows): `ms_spw_amp_severity(ms_path,

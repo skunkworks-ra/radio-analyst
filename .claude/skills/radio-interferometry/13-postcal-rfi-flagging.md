@@ -330,9 +330,9 @@ ms_spw_amp_severity(
 
 ## Next stage
 
-When `R6` completes, hand off `{SURVIVING_SPWS}` to Stage 4 target imaging
-(`11-imaging.md`, forwarding `spw={SURVIVING_SPWS}` also to Stage 5
-`12-selfcal.md` and Stage 6 IQUV continuum imaging).
+When `R6` completes, hand off `{SURVIVING_SPWS}` to target imaging
+(`11-imaging.md`), and pass the same `spw={SURVIVING_SPWS}` to selfcal
+(`12-selfcal.md`) and IQUV continuum imaging.
 
 ---
 

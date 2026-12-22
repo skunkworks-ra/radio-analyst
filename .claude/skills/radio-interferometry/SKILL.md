@@ -88,16 +88,28 @@ E4.  Calibration:
      - Read 07-calibration-execution.md -> run C1--C14 until
        corrected_populated_target == True (read 07b-gaincal-recovery.md only on
        C8a/C13r failure; read 08-pband-specifics.md only at VLA P-band).
+     - Coherence gate (NEVER skip): ms_corrected_stats(ms_path,
+       field=<phase cals, or flux cal on a single-cal MS>) and
+       ms_corrected_stats(ms_path, field=<targets>), both with chan_start /
+       chan_end from ms_spectral_window_list suggested.center_channels_string
+       (chan_end is exclusive: last channel + 1). Check T.coherence
+       (11-imaging.md). Fail -> do not image: re-solve with a named change,
+       else stop and report.
 E5.  Polarisation calibration (ONLY when P6 passed feasibility: pol_scope == on):
      - Read 09-polcal-execution.md -> run L1--L8 until pol_applied_target == True.
 E6.  Post-calibration target spectrum gate (NEVER skip):
      - Run ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA',
        field=<targets>, spw=<continuum_spws or ''>, workdir=workdir) on
-       continuum SPWs (exempt spectral-line/maser SPWs).
-     - If T.spectrum passes -> set {SURVIVING_SPWS} = <continuum_spws or ''>.
-     - If T.spectrum fails -> Read 13-postcal-rfi-flagging.md -> run R1--R6
-       (<= 2 rflag rounds, never clip targets, never destructively flag whole
-       SPWs) -> forward {SURVIVING_SPWS} downstream.
+       continuum SPWs (exempt spectral-line/maser SPWs), and
+       ms_vis_amp_time_stats(ms_path, field=<targets>, same spw,
+       datacolumn='CORRECTED_DATA', top_k=5).
+     - T.spectrum and T.time_outlier (11-imaging.md) both pass -> set
+       {SURVIVING_SPWS} = <continuum_spws or ''>.
+     - Either fails -> Read 13-postcal-rfi-flagging.md -> run R1--R6 with
+       force_rflag: true (<= 2 rflag rounds, never clip targets, never
+       destructively flag whole SPWs) -> forward {SURVIVING_SPWS} downstream.
+     - Re-measure both after rflag. Still failing after 2 rounds -> stop and
+       report.
 E7.  Target imaging (Stokes I continuum):
      - Read 11-imaging.md BEFORE calling ms_tclean -> run A1--A14 with
        spw={SURVIVING_SPWS} (Phase A seed is never delivered; deliver only a
@@ -112,16 +124,19 @@ E8.  Optional self-calibration, IQUV continuum imaging, and report:
        ms_report).
 ```
 
-## 5-Stage E2E Reduction Contract (mandatory stage-by-stage reads)
+## E2E Reduction Contract (mandatory stage-by-stage reads)
 
-| Stage | Required skill file to Read | Mandatory gate before advancing |
+Rows are the `E` steps above. Stage numbers (Stage 0--6) belong to the
+`orchestrate` skill only.
+
+| Step | Required skill file to Read | Mandatory gate before advancing |
 |---|---|---|
-| 0. Import (ASDM only) | `00b-import.md` | `ms_verify_import`: `ms_valid == True`, `flag_file_exists == True`, `ready_for_preflag == True` |
-| 1. Inspect | `01-workflow.md` + `01b-workflow-phase2.md` | Field roles, SPWs, antennas, elevation, flagging baseline (`T.meta`, `T.ant`) |
-| 2. Precal | `10-precal-workflow.md` | `ms_workflow_status.missing_precal_steps == []` (`next_recommended_step == 'delay_bandpass_gain'`) |
-| 3. Calibrate (+ Polcal when `pol_scope == on`) | `07-calibration-execution.md` (+ `09-polcal-execution.md`) | `ms_workflow_status.corrected_populated_target == True` (and `pol_applied_target == True` when `pol_scope == on`) |
-| 4. Postcal target spectrum gate | `13-postcal-rfi-flagging.md` (and `11-imaging.md` Step 0.5) | **NEVER SKIP:** `ms_spw_amp_severity` on continuum SPWs (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; `spw_noise_density_ratio` / `spw_rms_ratio` secondary). If failed, run `13-postcal-rfi-flagging.md` `R1`--`R6` (`<= 2` `rflag` rounds, never clip targets, never destructively flag whole SPWs, select `{SURVIVING_SPWS}`). |
-| 5. Image (+ Selfcal / IQUV) | `11-imaging.md` (+ `12-selfcal.md`) | **Read `11-imaging.md` BEFORE calling `ms_tclean`.** Phase A seed is never delivered; run masked Phase B passes (`A8`--`A11`) and Phase C / Stokes I `MODEL_DATA` pass (`A12`), quarantine rejected passes, and deliver ONLY a converged (`stopcode in (2, 8)`) masked science image. |
+| `E1` Import (ASDM only) | `00b-import.md` | `ms_verify_import`: `ms_valid == True`, `flag_file_exists == True`, `ready_for_preflag == True` |
+| `E2` Inspect | `01-workflow.md` + `01b-workflow-phase2.md` | Field roles, SPWs, antennas, elevation, flagging baseline (`T.meta`, `T.ant`) |
+| `E3` Precal | `10-precal-workflow.md` | `ms_workflow_status.missing_precal_steps == []` (`next_recommended_step == 'delay_bandpass_gain'`) |
+| `E4`, `E5` Calibrate (+ Polcal when `pol_scope == on`) | `07-calibration-execution.md` (+ `09-polcal-execution.md`) | `ms_workflow_status.corrected_populated_target == True` (and `pol_applied_target == True` when `pol_scope == on`), and `T.coherence` (`ms_corrected_stats`) |
+| `E6` Postcal target spectrum gate | `13-postcal-rfi-flagging.md` (and `11-imaging.md` Step 0.5) | **NEVER SKIP:** `ms_spw_amp_severity` on continuum SPWs (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`; `spw_noise_density_ratio` / `spw_rms_ratio` secondary) and `ms_vis_amp_time_stats` (`T.time_outlier`). If either failed, run `13-postcal-rfi-flagging.md` `R1`--`R6` (`<= 2` `rflag` rounds, never clip targets, never destructively flag whole SPWs, select `{SURVIVING_SPWS}`). |
+| `E7`, `E8` Image (+ Selfcal / IQUV) | `11-imaging.md` (+ `12-selfcal.md`) | **Read `11-imaging.md` BEFORE calling `ms_tclean`.** Phase A seed is never delivered; run masked Phase B passes (`A8`--`A11`) and Phase C / Stokes I `MODEL_DATA` pass (`A12`), quarantine rejected passes, and deliver ONLY a converged (`stopcode in (2, 8)`) masked science image. |
 
 ---
 

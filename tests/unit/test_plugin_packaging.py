@@ -278,9 +278,9 @@ def test_orchestrator_stage_bundles_synced_and_grant_clean():
         assert (bundles_dir / name).is_file(), name
     # Stage 6 is an IQUV continuum image (bundles/image.md); the cube bundle
     # stays generated for a standalone cube request.
-    assert (bundles_dir / "image_iquv.md").is_file()
+    assert (bundles_dir / "image_cube.md").is_file()
 
-    assert (bundles_dir / "image.md").read_text() != (bundles_dir / "image_iquv.md").read_text()
+    assert (bundles_dir / "image.md").read_text() != (bundles_dir / "image_cube.md").read_text()
     cal_bundle = (bundles_dir / "calibrate.md").read_text()
     assert "07b-gaincal-recovery.md" in cal_bundle
     assert "## Recovery Tree 1" not in cal_bundle
@@ -301,7 +301,7 @@ def test_opencode_stage_agent_inlines_its_command(stage):
 )
 def test_excerpts_travel_as_file_paths(stage):
     # The orchestrator sends `SKILL EXCERPT FILE: <path>` lines; the stage command
-    # Reads them and its agent splits its args at the first such line.
+    # Reads them and its agent passes every other line as args.
     orch = (REPO_ROOT / ".claude" / "skills" / "orchestrate" / "SKILL.md").read_text()
     assert "SKILL EXCERPT FILE: <path>" in orch and "SKILL EXCERPTS" not in orch
     command = (REPO_ROOT / ".claude" / "commands" / f"{stage}.md").read_text()
@@ -310,7 +310,7 @@ def test_excerpts_travel_as_file_paths(stage):
     )
     for agent in (REPO_ROOT / "agents", REPO_ROOT / ".opencode" / "agents"):
         body = (agent / f"{stage}-stage.md").read_text()
-        assert "before the first `SKILL EXCERPT FILE:` line" in body.replace("\n", " ")
+        assert "except the `SKILL EXCERPT FILE:` lines" in body.replace("\n", " ")
         assert "SKILL EXCERPTS" not in body
 
 
