@@ -511,8 +511,8 @@ class SetjyInput(BaseModel):
         description="Explicit flux map {field: {'fluxdensity': [I,Q,U,V], 'spix': ..., 'reffreq': ...}}.",
     )
     usescratch: bool = Field(
-        default=False,
-        description="False = virtual model; True = physical MODEL_DATA (set True when polcal is in scope).",
+        default=True,
+        description="True (default) = physical MODEL_DATA, needed by ms_verify_model and polcal; False = virtual model.",
     )
     exclude_fields: str = Field(
         default="",
@@ -835,12 +835,13 @@ class FlagDataInput(BaseModel):
     description=(
         "Deterministic pre-cal flagging (online + quack + shadow + clip + tfcrop + polarization) "
         "in one flagdata(mode='list') pass; splits calibrators to calibrators.ms when "
-        "do_split=True (default), or flags ms_path in place without splitting when do_split=False."
+        "do_split=True (default), or flags ms_path in place without splitting when do_split=False. "
+        "A rerun first restores the before_preflag flag version, which erases every flag made since."
     ),
     annotations={
         "title": "Apply Pre-Calibration Flags",
         "readOnlyHint": False,
-        "destructiveHint": False,
+        "destructiveHint": True,
         "idempotentHint": False,
         "openWorldHint": False,
     },
@@ -969,8 +970,7 @@ async def ms_setjy(params: SetjyInput) -> ToolResult:
         params.workdir:   Existing directory for setjy.py script.
         params.standard:  Whole-run override; empty (default) resolves per field.
         params.manual_flux: Explicit flux for sources CASA cannot model.
-        params.usescratch: Virtual model (False) or fill MODEL_DATA (True). Set
-                           True when polarization calibration is in scope.
+        params.usescratch: Fill MODEL_DATA (True, default) or virtual model (False).
         params.exclude_fields: Field names to omit (pol-angle cal overlap).
         params.execute:    Generate script only (False) or run setjy in-process (True).
 
@@ -1120,9 +1120,10 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
 @mcp.tool(
     name="ms_postcal_flag",
     description=(
-        "Post-calibration RFI flagging on the phase calibrator and science target. "
+        "Post-calibration RFI flagging of CORRECTED_DATA. "
         "Ordered direct flagdata(action='apply') passes: optional residual clip (only on "
-        "fields with a real MODEL, datacolumn='residual'), then tfcrop + rflag on the kept "
+        "fields with a real MODEL such as primary calibrators, never a science target; "
+        "datacolumn='residual'), then tfcrop + rflag on the kept "
         "SpWs, then a manual flag of the drop-tier SpWs. Field selection accepts names, "
         "wildcards, ids and id ranges; an unmatched token raises."
     ),
@@ -1339,6 +1340,13 @@ class GaincalInput(BaseModel):
         default="",
         description="Science-target fields for SpW-coverage check (required on calibrator-only MS).",
     )
+    uvrange: str = Field(
+        default="",
+        description=(
+            "UV range for the solve (e.g. '<40klambda'); '' uses all baselines. For a resolved "
+            "calibrator, the uvrange in its ms_field_list warning."
+        ),
+    )
     execute: bool = Field(
         default=False,
         description="False writes script; True runs in-process.",
@@ -1377,6 +1385,13 @@ class BandpassInput(BaseModel):
     target_fields: str = Field(
         default="",
         description="Target fields for SpW-coverage check (empty infers from intents).",
+    )
+    uvrange: str = Field(
+        default="",
+        description=(
+            "UV range for the solve (e.g. '<40klambda'); '' uses all baselines. For a resolved "
+            "calibrator, the uvrange in its ms_field_list warning."
+        ),
     )
     execute: bool = Field(
         default=False,
@@ -1526,6 +1541,7 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
         params.refant:       Reference antenna.
         params.gaintable:    Prior caltables to apply on-the-fly.
         params.interp:       Interpolation mode per gaintable.
+        params.uvrange:      UV range for the solve (empty = all baselines).
         params.execute:      Generate script only (False) or run in-process (True).
 
     Returns:
@@ -1554,6 +1570,7 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
         params.target_fields,
         params.execute,
         gainfield=params.gainfield or None,
+        uvrange=params.uvrange,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1658,6 +1675,7 @@ async def ms_bandpass(params: BandpassInput) -> ToolResult:
         params.fillgaps:     Fill flagged channels up to this width (default 0).
         params.gaintable:    Prior caltables (include G0 and K).
         params.interp:       Interpolation mode per gaintable.
+        params.uvrange:      UV range for the solve (empty = all baselines).
         params.execute:      Generate script only (False) or run in-process (True).
 
     Returns:
@@ -1682,6 +1700,7 @@ async def ms_bandpass(params: BandpassInput) -> ToolResult:
         params.parang,
         params.target_fields,
         params.execute,
+        uvrange=params.uvrange,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1863,7 +1882,7 @@ class TcleanInput(BaseModel):
     )
     pblimit: float = Field(
         default=-0.1,
-        description="Primary-beam cutoff (default -0.1; use positive e.g. 0.1 on mosaics to blank noisy PB edges).",
+        description="Primary-beam cutoff (default -0.1). Negative keeps pixels outside the cutoff in the image; positive blanks them, so ms_image_stats cannot measure the outer beam. The imaging skill uses -0.01 on mosaics.",
     )
     pbmask: float | None = Field(
         default=None, description="Clean mask PB level when usemask='pb' (None uses abs(pblimit))."

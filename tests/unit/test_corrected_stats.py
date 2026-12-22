@@ -140,3 +140,60 @@ def test_mixed_polarization_rows_and_mixed_channel_counts_per_ddid(tmp_path):
     assert pf["amp_median"]["value"] == 2.0
     assert pf["amp_p95"]["value"] == 2.0
     assert pf["n_samples"]["value"] == 16  # 2 parallel corrs * 4 rows * 2 DDIDs
+
+
+def _run_with_rows(tmp_path, field, n_rows):
+    from unittest.mock import MagicMock, patch
+
+    from ms_inspect.tools import corrected_stats
+
+    ms_dir = tmp_path / "x.ms"
+    ms_dir.mkdir()
+    (ms_dir / "table.info").write_text("Type = Measurement Set\n")
+    sub = MagicMock()
+    sub.nrows.return_value = n_rows
+    sub.getcol.side_effect = lambda col, **kw: (
+        np.zeros(n_rows, dtype=int)
+        if col == "DATA_DESC_ID"
+        else np.zeros((2, 4, n_rows), dtype=bool)
+        if col == "FLAG"
+        else np.ones((2, 4, n_rows), dtype=complex)
+    )
+    main_tb = MagicMock()
+    main_tb.__enter__.return_value = main_tb
+    main_tb.colnames.return_value = ["CORRECTED_DATA", "FLAG"]
+    main_tb.query.return_value = sub
+    field_tb = MagicMock()
+    field_tb.__enter__.return_value = field_tb
+    field_tb.getcol.return_value = ["TARGET", "CAL"]
+    with (
+        patch.object(
+            corrected_stats,
+            "open_table",
+            side_effect=lambda path, **kw: field_tb if str(path).endswith("FIELD") else main_tb,
+        ),
+        patch.object(
+            corrected_stats, "parallel_corr_by_ddid", return_value=[[(0, "RR"), (1, "LL")]]
+        ),
+    ):
+        return corrected_stats.run(str(ms_dir), field=field)
+
+
+def test_unknown_field_is_unavailable(tmp_path):
+    res = _run_with_rows(tmp_path, "TYPO", 3)
+    assert res["data"]["per_field"]["flag"] == "UNAVAILABLE"
+    assert res["completeness_summary"] == "UNAVAILABLE"
+    assert "TYPO" in res["warnings"][0]
+
+
+def test_partly_unknown_field_is_named(tmp_path):
+    res = _run_with_rows(tmp_path, "TARGET,TYPO", 3)
+    assert [p["field_name"] for p in res["data"]["per_field"]] == ["TARGET"]
+    assert res["data"]["fields_not_measured"]["value"] == ["TYPO"]
+    assert res["completeness_summary"] == "PARTIAL"
+
+
+def test_fields_without_rows_do_not_raise(tmp_path):
+    res = _run_with_rows(tmp_path, "TARGET", 0)
+    assert res["data"]["per_field"]["flag"] == "UNAVAILABLE"
+    assert res["data"]["fields_not_measured"]["value"] == ["TARGET"]

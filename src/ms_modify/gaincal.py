@@ -57,6 +57,7 @@ def _build_script(
     smodel: list[float] | None = None,
     spwmap: list[list[int]] | None = None,
     gainfield: list[str] | None = None,
+    uvrange: str = "",
 ) -> str:
     from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
     from ms_modify.pathguard import SAFE_RM_TABLE_SNIPPET as safe_rm
@@ -64,6 +65,7 @@ def _build_script(
     smodel_line = f"    smodel={smodel!r},\n" if smodel is not None else ""
     spwmap_line = f"    spwmap={spwmap!r},\n" if spwmap is not None else ""
     gainfield_line = f"    gainfield={gainfield!r},\n" if gainfield is not None else ""
+    uvrange_line = f"    uvrange={uvrange!r},\n" if uvrange else ""
     return f"""\
 #!/usr/bin/env python
 \"\"\"
@@ -82,7 +84,7 @@ gaincal(
     caltable={caltable!r},
     field={field!r},
     spw={spw!r},
-    gaintype={gaintype!r},
+{uvrange_line}    gaintype={gaintype!r},
     calmode={calmode!r},
     solint={solint!r},
     combine={combine!r},
@@ -121,6 +123,7 @@ def run(
     target_fields: str = "",
     execute: bool = False,
     gainfield: list[str] | None = None,
+    uvrange: str = "",
     debug: bool = False,
     debug_params: dict | None = None,
 ) -> dict:
@@ -159,6 +162,8 @@ def run(
                       e.g. ['', '', '<phase_cal>'] to take a multi-field gain
                       table's rows from the phase calibrator only. Default
                       None → CASA default, solutions from every field.
+        uvrange:      Optional CASA uvrange (e.g. '<40klambda') limiting the
+                      baselines used in the solve. Default '' -> all baselines.
 
     Returns:
         Standard response envelope with script_path always present.
@@ -247,6 +252,7 @@ def run(
             smodel=smodel,
             spwmap=spwmap,
             gainfield=gainfield,
+            uvrange=uvrange,
         ),
     )
     debug_mode.inject_file(script, _debug)
@@ -270,6 +276,7 @@ def run(
                 "refant": refant,
                 "field": field,
                 "spw": spw,
+                "uvrange": uvrange,
                 "n_prior_tables": len(gaintable),
                 "parang": parang,
             },
@@ -318,6 +325,8 @@ def run(
         kwargs["spwmap"] = spwmap
     if gainfield is not None:
         kwargs["gainfield"] = gainfield
+    if uvrange:
+        kwargs["uvrange"] = uvrange
     try:
         gaincal(**kwargs)
     except Exception as e:
@@ -359,6 +368,7 @@ def run(
             "refant": refant,
             "field": field,
             "spw": spw,
+            "uvrange": uvrange,
             "n_prior_tables": len(gaintable),
             "parang": parang,
         },

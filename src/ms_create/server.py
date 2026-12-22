@@ -230,11 +230,10 @@ async def ms_sdm_summary(params: SDMSummaryInput) -> ToolResult:
 @mcp.tool(
     name="ms_reduction_log",
     description=(
-        "Working-calls ledger: shuttle KNOWN-GOOD calls into a per-reduction "
-        "JSONL recipe as you go. action='append' records one validated call "
-        "(tool, exact params, outputs, rationale, skill rule); 'render' emits the "
-        "ordered recipe + a replay script; 'list' gives a compact step summary. "
-        "Only shuttle calls that actually worked — failures stay out."
+        "Per-reduction ledger of the calls that worked. Write tools already log themselves to "
+        "<workdir>/stage_log.jsonl, so no call is needed after each step. action='render' emits "
+        "the ordered recipe + a replay script; 'list' gives a compact step summary; 'append' "
+        "adds a call the tools did not log (tool, exact params, outputs, rationale, skill rule)."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": False},
 )

@@ -71,6 +71,19 @@ class TestScriptGeneration:
         text = Path(result["data"]["script_path"]["value"]).read_text()
         assert "gainfield=" not in text
 
+    def test_uvrange_written_when_given(self, real_ms_raw, tmp_path):
+        workdir = _make_workdir(tmp_path)
+        result = run(
+            real_ms_raw, "3C147", "", str(workdir / "g.G"), str(workdir), uvrange="<40klambda"
+        )
+        assert "    uvrange='<40klambda'," in (workdir / "gaincal_g_G.py").read_text()
+        assert result["data"]["uvrange"] == "<40klambda"
+
+    def test_uvrange_omitted_by_default(self, real_ms_raw, tmp_path):
+        workdir = _make_workdir(tmp_path)
+        run(real_ms_raw, "3C147", "", str(workdir / "g.G"), str(workdir))
+        assert "uvrange=" not in (workdir / "gaincal_g_G.py").read_text()
+
     def test_gainfield_length_mismatch_raises(self, real_ms_raw, tmp_path):
         from ms_inspect.exceptions import ComputationError
 
