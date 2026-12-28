@@ -36,7 +36,7 @@ mdurl==0.1.2
 narwhals==2.18.0
 numpy==2.4.2
 packaging==26.0
-pillow==12.1.1
+pillow==13.0.0
 pycparser==3.0 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
 pydantic==2.12.5
 pydantic-core==2.41.5
