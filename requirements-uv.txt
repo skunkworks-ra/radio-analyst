@@ -58,7 +58,7 @@ shellingham==1.5.4
 six==1.17.0
 sse-starlette==3.3.2
 starlette==0.52.1
-tornado==6.5.3 ; sys_platform != 'emscripten'
+tornado==6.6.1 ; sys_platform != 'emscripten'
 typer==0.24.1
 typing-extensions==4.15.0
 typing-inspection==0.4.2
