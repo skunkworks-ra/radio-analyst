@@ -40,7 +40,7 @@ pillow==12.1.1
 pycparser==3.0 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
 pydantic==2.12.5
 pydantic-core==2.41.5
-pydantic-settings==2.13.1
+pydantic-settings==2.14.2
 pyerfa==2.0.1.5
 pygments==2.19.2
 pyjwt==2.11.0
