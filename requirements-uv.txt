@@ -43,7 +43,7 @@ pydantic-core==2.41.5
 pydantic-settings==2.13.1
 pyerfa==2.0.1.5
 pygments==2.19.2
-pyjwt==2.11.0
+pyjwt==2.15.0
 pyparsing==3.3.2
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.2
