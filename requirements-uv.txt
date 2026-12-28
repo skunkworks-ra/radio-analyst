@@ -1,6 +1,6 @@
 annotated-doc==0.0.4
 annotated-types==0.7.0
-anyio==4.12.1
+anyio==4.14.2
 astropy==7.2.0
 astropy-iers-data==0.2026.3.9.0.47.45
 attrs==25.4.0
