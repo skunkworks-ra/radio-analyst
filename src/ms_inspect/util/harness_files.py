@@ -58,7 +58,7 @@ STAGE_SPECS: dict[str, StageAgentSpec] = {
             "ms_path: <exact path to the MS for downstream stages (continuum.ms if split, else imported .ms)>",
             "raw_ms_path: <exact path to the imported .ms>",
             "online_flags: <exact path to .flagonline.txt>",
-            "continuum_spws: <comma-separated SPW IDs kept, or all>",
+            "continuum_spws: <whole-SPW IDs/ranges in downstream ms_path numbering, or \"\" if all SPWs in downstream ms_path are continuum; never 'all'>",
             "full_stokes: <yes | no>",
         ),
     ),
@@ -116,17 +116,20 @@ STAGE_SPECS: dict[str, StageAgentSpec] = {
             "target's CORRECTED data and returns a STAGE HANDOFF block."
         ),
         extra_handoff_lines=(
-            "surviving_spws: <valid CASA SPW syntax for surviving continuum SPWs: "
-            'comma-separated SPW IDs, e.g. 0~15, or "" when all SPWs are clean; '
-            "never auto-drop spectral-line/maser SPWs and NEVER write the word all>",
+            "surviving_spws: <whole-SPW ID/range CASA syntax for surviving continuum "
+            'SPWs (e.g. 2,3,4,5 or 0~15, no : or *); "" ONLY when input spw was "" '
+            'and every SPW survived; "none" ONLY on hard stop when no clean surviving '
+            "continuum SPWs remain; never auto-drop spectral-line/maser SPWs and NEVER "
+            "write the word all>",
         ),
     ),
 }
 
 _ORCHESTRATE_DESC = (
-    "Orchestrate a continuum reduction of one CASA Measurement Set (Stokes I by "
-    "default, or IQUV on request) with stage subagents, checking each stage with "
-    "read-only inspection tools before the next starts."
+    "Orchestrate a continuum reduction of one CASA Measurement Set (full-Stokes "
+    "IQUV whenever calibrators pass the polarization feasibility gate, else "
+    "Stokes I; or explicit stokes=I / stokes=IQUV) with stage subagents, "
+    "checking each stage with read-only inspection tools before the next starts."
 )
 
 
@@ -198,9 +201,9 @@ def _render_claude_stage_agent(spec: StageAgentSpec, cmd_tools: list[str]) -> st
         "",
         "You run one stage of a reduction for the orchestrator. Nothing else.",
         "",
-        f"1. Call the Skill tool once: skill `radio-analyst:{spec.stage}`, args = the lines of",
-        "   your task prompt before the first `SKILL EXCERPT FILE:` line (all of it if there is",
-        "   none), verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`",
+        f"1. Call the Skill tool once: skill `radio-analyst:{spec.stage}`, args =",
+        "   every line of your task prompt except the `SKILL EXCERPT FILE:` lines, wherever",
+        "   they stand, verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`",
         "   lines stay in your task prompt, and the command Reads those files.",
         f"2. Where your task prompt gives a value ({spec.rule2_values}), use",
         "   it instead of deriving your own.",
@@ -262,8 +265,8 @@ def _render_opencode_stage_agent(spec: StageAgentSpec, cmd_tools: list[str]) -> 
         "",
         "You run one stage of a reduction for the orchestrator. Nothing else.",
         "",
-        "1. The lines of your task prompt before the first `SKILL EXCERPT FILE:` line (all",
-        "   of it if there is none) are the arguments of the stage command below, where",
+        "1. Every line of your task prompt except the `SKILL EXCERPT FILE:` lines,",
+        "   wherever they stand, is part of the arguments of the stage command below, where",
         "   it says `$ARGUMENTS`. Follow that command exactly; the `SKILL EXCERPT FILE:`",
         "   lines stay in your task prompt, and the command Reads those files.",
         f"2. Where your task prompt gives a value ({spec.rule2_values}), use",
@@ -296,9 +299,10 @@ def _render_claude_orchestrate_agent(skill_tools: list[str]) -> str:
         f"tools: {agent_tools}",
         "---",
         "",
-        "You are the root orchestrator for `radio-analyst` continuum reductions (Stokes I",
-        "by default, or IQUV on request). You do not run CASA, Bash, or file edits",
-        "directly.",
+        "You are the root orchestrator for `radio-analyst` continuum reductions",
+        "(full-Stokes IQUV when calibrators pass the polarization feasibility gate,",
+        "else Stokes I; or explicit stokes=I / stokes=IQUV). You do not run CASA,",
+        "Bash, or file edits directly.",
         "",
         "1. If the `orchestrate` skill instructions are not already present in your",
         '   prompt, call the `Skill` tool once (`skill: "radio-analyst:orchestrate"`,',
@@ -356,9 +360,10 @@ def _render_opencode_orchestrate_agent(skill_tools: list[str]) -> str:
         *[f"  {name}: allow" for name in mcp_names],
         "---",
         "",
-        "You are the root orchestrator for `radio-analyst` continuum reductions (Stokes I",
-        "by default, or IQUV on request). You do not run CASA, Bash, or file edits",
-        "directly. You delegate each stage to its `-stage` subagent via the `task` tool,",
+        "You are the root orchestrator for `radio-analyst` continuum reductions",
+        "(full-Stokes IQUV when calibrators pass the polarization feasibility gate,",
+        "else Stokes I; or explicit stokes=I / stokes=IQUV). You do not run CASA,",
+        "Bash, or file edits directly. You delegate each stage to its `-stage` subagent via the `task` tool,",
         "verify every stage output yourself with your granted read-only `ms-inspect`",
         "tools and `read`, record every stage attempt via the",
         "`ms-create_ms_record_stage_decision` tool (never prose `<stage_decision>` XML),",

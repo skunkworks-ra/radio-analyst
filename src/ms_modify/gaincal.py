@@ -5,7 +5,8 @@ Solve for antenna-based gain calibration solutions. Covers four use cases
 driven by gaintype and calmode:
 
   gaintype='K'           → delay solutions (one per antenna per SPW)
-  gaintype='KCROSS'      → cross-hand delay (requires smodel=[1,0,1,0])
+  gaintype='KCROSS'      → cross-hand delay (omit smodel when the angle calibrator has
+                           a polarized MODEL_DATA from ms_setjy_polcal; 09 Step 2)
   gaintype='G', calmode='p'  → phase-only gains (initial phase for bandpass)
   gaintype='G', calmode='ap' → amplitude+phase gains (final gain calibration)
 
@@ -16,6 +17,7 @@ externally; the caltable is then available for subsequent solve steps.
 
 from __future__ import annotations
 
+import textwrap
 from pathlib import Path
 
 from ms_inspect.util.casa_context import describe_numeric_fields, validate_ms_path
@@ -34,6 +36,29 @@ DEBUG_TASKS = ("gaincal",)
 def _script_path(workdir: Path, caltable: str) -> Path:
     stem = Path(caltable).name.replace(".", "_")
     return workdir / f"gaincal_{stem}.py"
+
+
+def _solves(field: str, uvrange: str, by_field: dict[str, str]) -> list[tuple[str, str]]:
+    """The (field, uvrange) solves for one caltable: one per distinct UV range."""
+    from ms_inspect.exceptions import ComputationError
+
+    if not by_field:
+        return [(field, uvrange)]
+    if uvrange:
+        raise ComputationError(
+            "Pass uvrange or uvrange_by_field, not both: uvrange limits every field in the solve.",
+            ms_path="",
+        )
+    names = [n.strip() for n in field.split(",") if n.strip()]
+    unknown = sorted(set(by_field) - set(names))
+    if unknown:
+        raise ComputationError(
+            f"uvrange_by_field names {unknown} are not in field={field!r}.", ms_path=""
+        )
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        groups.setdefault(by_field.get(name, "").strip(), []).append(name)
+    return [(",".join(groups[uv]), uv) for uv in sorted(groups)]
 
 
 def _build_script(
@@ -56,6 +81,8 @@ def _build_script(
     smodel: list[float] | None = None,
     spwmap: list[list[int]] | None = None,
     gainfield: list[str] | None = None,
+    uvrange: str = "",
+    solves: list[tuple[str, str]] | None = None,
 ) -> str:
     from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
     from ms_modify.pathguard import SAFE_RM_TABLE_SNIPPET as safe_rm
@@ -63,6 +90,33 @@ def _build_script(
     smodel_line = f"    smodel={smodel!r},\n" if smodel is not None else ""
     spwmap_line = f"    spwmap={spwmap!r},\n" if spwmap is not None else ""
     gainfield_line = f"    gainfield={gainfield!r},\n" if gainfield is not None else ""
+    uvrange_line = f"    uvrange={uvrange!r},\n" if uvrange else ""
+    field_arg, loop, append_line, indent = repr(field), "", "", ""
+    if solves and len(solves) > 1:
+        # One table, one solve per UV range: the first creates it, the rest append.
+        loop = f"for _n, (_field, _uvrange) in enumerate({solves!r}):\n"
+        field_arg, uvrange_line = "_field", "    uvrange=_uvrange,\n"
+        append_line, indent = "    append=_n > 0,\n", "    "
+    call = f"""\
+gaincal(
+    vis={ms_str!r},
+    caltable={caltable!r},
+    field={field_arg},
+    spw={spw!r},
+{uvrange_line}    gaintype={gaintype!r},
+    calmode={calmode!r},
+    solint={solint!r},
+    combine={combine!r},
+    refant={refant!r},
+    minsnr={minsnr},
+    minblperant={minblperant},
+    solnorm={solnorm},
+{smodel_line}    gaintable={gaintable!r},
+{gainfield_line}    interp={interp!r},
+{spwmap_line}{append_line}    parang={parang},
+)
+"""
+    call = loop + textwrap.indent(call, indent)
     return f"""\
 #!/usr/bin/env python
 \"\"\"
@@ -76,24 +130,7 @@ from casatasks import gaincal
 {safe_rm}
 {record}
 _safe_rm_table({caltable!r})
-gaincal(
-    vis={ms_str!r},
-    caltable={caltable!r},
-    field={field!r},
-    spw={spw!r},
-    gaintype={gaintype!r},
-    calmode={calmode!r},
-    solint={solint!r},
-    combine={combine!r},
-    refant={refant!r},
-    minsnr={minsnr},
-    minblperant={minblperant},
-    solnorm={solnorm},
-{smodel_line}    gaintable={gaintable!r},
-{gainfield_line}    interp={interp!r},
-{spwmap_line}    parang={parang},
-)
-_record_stage({workdir!r}, "gaincal", {caltable!r}, {{"gaintype": {gaintype!r}}})
+{call}_record_stage({workdir!r}, "gaincal", {caltable!r}, {{"gaintype": {gaintype!r}, "calmode": {calmode!r}}})
 print("Done. Caltable written to: {caltable}")
 """
 
@@ -120,6 +157,8 @@ def run(
     target_fields: str = "",
     execute: bool = False,
     gainfield: list[str] | None = None,
+    uvrange: str = "",
+    uvrange_by_field: dict[str, str] | None = None,
     debug: bool = False,
     debug_params: dict | None = None,
 ) -> dict:
@@ -158,6 +197,13 @@ def run(
                       e.g. ['', '', '<phase_cal>'] to take a multi-field gain
                       table's rows from the phase calibrator only. Default
                       None → CASA default, solutions from every field.
+        uvrange:      Optional CASA uvrange (e.g. '<40klambda') limiting the
+                      baselines used in the solve. Default '' -> all baselines.
+                      Limits every field in the call.
+        uvrange_by_field: Optional {field name: uvrange} for the fields that need
+                      a limit, e.g. {'J0137+3309': '<40klambda'}. Fields not
+                      listed are solved on all baselines. All solutions go into
+                      the one caltable. Not together with uvrange.
 
     Returns:
         Standard response envelope with script_path always present.
@@ -174,6 +220,8 @@ def run(
     from ms_inspect.util.spw_coverage import check_spw_coverage
 
     warnings.extend(check_spw_coverage(ms_str, field, spw, target_fields))
+
+    solves = _solves(field, uvrange, uvrange_by_field or {})
 
     if gaintable is None:
         gaintable = []
@@ -223,6 +271,15 @@ def run(
     script = _script_path(workdir_path, caltable)
     _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
     if _debug:
+        clash = sorted(set(_debug.get("gaincal", {})) & {"field", "uvrange", "append"})
+        if clash and len(solves) > 1:
+            from ms_inspect.exceptions import ComputationError
+
+            raise ComputationError(
+                f"debug may not override gaincal parameter(s) {clash} with uvrange_by_field: "
+                "each solve has its own.",
+                ms_path=ms_path,
+            )
         warnings.append(debug_mode.note(_debug))
     write_script(
         script,
@@ -230,7 +287,7 @@ def run(
             ms_str=ms_str,
             caltable=caltable,
             workdir=str(workdir_path),
-            field=field,
+            field=solves[0][0],
             spw=spw,
             gaintype=gaintype,
             calmode=calmode,
@@ -246,6 +303,8 @@ def run(
             smodel=smodel,
             spwmap=spwmap,
             gainfield=gainfield,
+            uvrange=solves[0][1],
+            solves=solves,
         ),
     )
     debug_mode.inject_file(script, _debug)
@@ -269,6 +328,8 @@ def run(
                 "refant": refant,
                 "field": field,
                 "spw": spw,
+                "uvrange": uvrange,
+                "uvrange_by_field": uvrange_by_field or {},
                 "n_prior_tables": len(gaintable),
                 "parang": parang,
             },
@@ -289,15 +350,16 @@ def run(
             ms_path=ms_path,
         ) from None
 
-    casa_calls.append(
-        f"casatasks.gaincal(field={field!r}, gaintype={gaintype!r}, "
-        f"calmode={calmode!r}, solint={solint!r}, refant={refant!r}) → {caltable}"
-    )
+    for solve_field, solve_uv in solves:
+        casa_calls.append(
+            f"casatasks.gaincal(field={solve_field!r}, uvrange={solve_uv!r}, "
+            f"gaintype={gaintype!r}, calmode={calmode!r}, solint={solint!r}, "
+            f"refant={refant!r}) → {caltable}"
+        )
 
     kwargs = dict(
         vis=ms_str,
         caltable=caltable,
-        field=field,
         spw=spw,
         gaintype=gaintype,
         calmode=calmode,
@@ -318,7 +380,10 @@ def run(
     if gainfield is not None:
         kwargs["gainfield"] = gainfield
     try:
-        gaincal(**kwargs)
+        for n, (solve_field, solve_uv) in enumerate(solves):
+            if solve_uv:
+                kwargs["uvrange"] = solve_uv
+            gaincal(field=solve_field, append=n > 0, **kwargs)
     except Exception as e:
         raise GaincalFailedError(
             f"gaincal raised an exception: {e}\n"
@@ -331,7 +396,12 @@ def run(
     # way; the domain error is re-raised over it so the caller keeps the
     # diagnostic message rather than a bare RuntimeError.
     try:
-        record_stage(str(workdir_path), "gaincal", caltable, {"gaintype": gaintype})
+        record_stage(
+            str(workdir_path),
+            "gaincal",
+            caltable,
+            {"gaintype": gaintype, "calmode": calmode},
+        )
     except RuntimeError as exc:
         raise GaincalFailedError(
             f"gaincal did not produce caltable at {caltable!r}. "
@@ -353,6 +423,8 @@ def run(
             "refant": refant,
             "field": field,
             "spw": spw,
+            "uvrange": uvrange,
+            "uvrange_by_field": uvrange_by_field or {},
             "n_prior_tables": len(gaintable),
             "parang": parang,
         },

@@ -165,6 +165,7 @@ def run_spectral_window_list(ms_path: str) -> dict:
 
             record: dict = {
                 "spw_id": spw_id,
+                "spw_name": spw_names.get(spw_id) or None,
                 "centre_freq_hz": field(round(freq_centre, 2)),
                 "centre_freq_human": hz_to_human(freq_centre),
                 "freq_min_hz": field(round(freq_min, 2)),
@@ -294,23 +295,46 @@ def run_correlator_config(ms_path: str) -> dict:
     casa_calls: list[str] = []
     warnings: list[str] = []
 
-    # Read polarization products
+    # Read polarization products, restricted to POLARIZATION_IDs actually
+    # referenced by DATA_DESCRIPTION (CASA split/mstransform preserves unused
+    # POLARIZATION rows when splitting 2-corr SPWs out of a mixed MS).
     validate_subtable(p, "POLARIZATION")
     pol_id_to_codes, pol_calls = _read_polarization_table(ms_str)
     casa_calls.extend(pol_calls)
 
-    # Collect all unique correlation labels across all pol IDs
+    active_pol_ids: set[int] | None = None
+    if (p / "DATA_DESCRIPTION").is_dir():
+        dd_to_spw_pol, dd_calls = _read_data_description_table(ms_str)
+        casa_calls.extend(dd_calls)
+        referenced = {pol_id for _, pol_id in dd_to_spw_pol.values() if pol_id in pol_id_to_codes}
+        if referenced:
+            active_pol_ids = referenced
+            unreferenced = sorted(set(pol_id_to_codes) - referenced)
+            if unreferenced:
+                warnings.append(
+                    f"POLARIZATION subtable has {len(unreferenced)} unreferenced row(s) "
+                    f"({unreferenced}) not cited by DATA_DESCRIPTION; excluded from "
+                    "polarization_basis and full_stokes."
+                )
+
+    pol_rows_used = (
+        {pid: pol_id_to_codes[pid] for pid in sorted(active_pol_ids)}
+        if active_pol_ids is not None
+        else pol_id_to_codes
+    )
+
+    # Collect all unique correlation labels across active pol IDs
     all_labels: list[str] = []
-    for codes in pol_id_to_codes.values():
+    for codes in pol_rows_used.values():
         all_labels.extend(corr_codes_to_labels(codes))
     unique_labels = sorted(set(all_labels))
 
     pol_basis = polarization_basis(unique_labels)
     full_stokes = is_full_stokes(unique_labels)
 
-    if len(pol_id_to_codes) > 1:
+    if len(pol_rows_used) > 1:
         warnings.append(
-            f"Multiple POLARIZATION table rows ({len(pol_id_to_codes)}). "
+            f"Multiple active POLARIZATION table rows ({len(pol_rows_used)}). "
             "Different SpWs may have different correlation products."
         )
 

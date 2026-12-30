@@ -957,6 +957,33 @@ def test_vis_amp_time_stats_pure_summary_and_real_ms(real_ms_calibrated_copy: st
     assert empty["n_integrations_unflagged"] == 0
     assert empty["median_amp"] is None
 
+    # 1b. Multi-pointing / multi-target flux contrast must NOT produce false
+    # ratio_to_median >= 2.0 RFI triggers, while a real time spike on a faint
+    # pointing ranks #1.
+    mosaic_recs = []
+    t_base = 5.0e9
+    for p in range(10):
+        amp = 5.0 if p == 0 else 0.5  # 10x brighter steady AGN pointing
+        for k in range(5):
+            val = amp * (3.0 if (p == 3 and k == 2) else 1.0)  # 3x RFI spike on faint pointing
+            mosaic_recs.append(
+                {
+                    "scan": p + 1,
+                    "time_mjd_s": t_base + p * 100.0 + k * 10.0,
+                    "field_id": p,
+                    "field_name": f"MOSAIC_P{p}",
+                    "sum_amp": val * 100.0,
+                    "npts": 100,
+                    "total_pts": 100,
+                }
+            )
+    mosaic_sum = vis_amp_time_stats.summarize_integration_amplitudes(mosaic_recs, top_k=3)
+    assert mosaic_sum["top_outliers"][0]["field_name"] == "MOSAIC_P3"
+    assert mosaic_sum["top_outliers"][0]["ratio_to_median"] == pytest.approx(3.0)
+    # Steady bright pointing has ratio 1.0 against its own field median
+    for out in mosaic_sum["top_outliers"][1:]:
+        assert out["ratio_to_median"] == pytest.approx(1.0)
+
     # 2. Real MS across 2 DDIDs (3C147 is observed on spw0 and spw1) with an injected 12x outlier.
     with open_table(real_ms_calibrated_copy, read_only=False) as tb:
         fids = tb.getcol("FIELD_ID")

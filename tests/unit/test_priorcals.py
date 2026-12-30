@@ -160,3 +160,41 @@ class TestVerifyPriorcals:
         workdir.mkdir()
         result = run(str(ms), str(workdir))
         assert result["data"]["n_checked"]["value"] == 4
+
+
+def test_priorcals_records_stage_when_all_priors_skip(tmp_path):
+    """Non-VLA telescopes where all 4 gencal tables skip must still write a
+    'priorcals' stage_log.jsonl entry so ms_workflow_status marks priorcals done."""
+    from unittest.mock import patch
+
+    from ms_inspect.util.stage_log import completed_stages, read_stage_log
+    from ms_modify import priorcals
+
+    ms = tmp_path / "meerkat.ms"
+    ms.mkdir()
+    (ms / "table.info").write_text("Type = Measurement Set\n")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    # Check script template contains empty-priorcals fallback
+    priorcals.run(str(ms), str(workdir), execute=False)
+    script = (workdir / "priorcals.py").read_text()
+    assert 'measurement={"n_priorcals": 0, "skipped": skipped}' in script
+
+    # Check execute=True writes stage_log.jsonl entry when every table skips
+    with patch.object(priorcals, "_table_nrows", return_value=0):
+        import sys
+        import types
+
+        fake_casatasks = types.SimpleNamespace(
+            gencal=lambda **kw: (_ for _ in ()).throw(RuntimeError("not VLA"))
+        )
+        with patch.dict(sys.modules, {"casatasks": fake_casatasks}):
+            res = priorcals.run(str(ms), str(workdir), execute=True)
+
+    assert res["status"] == "ok"
+    assert res["data"]["n_priorcals"] == 0
+    entries = read_stage_log(str(workdir))
+    assert "priorcals" in completed_stages(entries)
+    assert entries[-1]["stage"] == "priorcals"
+    assert entries[-1]["measurement"]["n_priorcals"] == 0

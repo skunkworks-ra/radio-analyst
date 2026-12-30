@@ -2,7 +2,7 @@
 util/stage_bundles.py -- Build-time stage skill bundle generator.
 
 Generates static, single-file stage excerpts under
-`.claude/skills/radio-interferometry/bundles/{precal,calibrate,polcal,image,image_iquv,postcal,selfcal}.md`
+`.claude/skills/radio-interferometry/bundles/{import,precal,calibrate,polcal,image,image_cube,postcal,selfcal}.md`
 so neither the orchestrator nor standalone stage commands slice skill markdown
 at runtime with `awk` or load ungranted tool cues into stage prompts.
 
@@ -26,7 +26,7 @@ BUNDLE_NAMES: tuple[str, ...] = (
     "calibrate",
     "polcal",
     "image",
-    "image_iquv",
+    "image_cube",
     "postcal",
     "selfcal",
 )
@@ -37,7 +37,7 @@ BUNDLE_COMMAND_MAP: dict[str, str] = {
     "calibrate": "calibrate",
     "polcal": "polcal",
     "image": "image",
-    "image_iquv": "image",
+    "image_cube": "image",
     "postcal": "postcal",
     "selfcal": "selfcal",
 }
@@ -48,30 +48,39 @@ _COMMON_SKILL_HEADINGS: tuple[str, ...] = (
 )
 
 _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "import": (
+        "00b-import.md",
+        (
+            "## Import algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
+            "## Step 1 ",
+            "## Step 2 ",
+            "## Step 3 ",
+            "## Step 4 ",
+        ),
+    ),
     "precal": (
         "10-precal-workflow.md",
         (
-            "## Mandatory completion checklist",
+            "## Precal algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
             "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",
             "## Step 4 ",
             "## Step 5 ",
             "## Step 6 ",
-            "## Step 8 ",
-            "## Decision gate",
+            "## Step 7 ",
         ),
     ),
     "calibrate": (
         "07-calibration-execution.md",
         (
-            "## Execution protocol",
+            "## Calibrate algorithm",
+            "## Thresholds",
             "## Placeholder reference",
-            "## Field selection",
-            "## solint guidance",
-            "## Calibration table naming",
-            "## Caltable solution flagging",
-            "## Drilling into",
             "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",
@@ -79,33 +88,30 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
             "## Step 4b ",
             "## Step 5 ",
             "## Step 6 ",
-            "## Decision gate",
-            "## Antenna-set consistency",
             "## Step 7 ",
-            "## Post-applycal assessment",
-            "## parang parameter",
         ),
     ),
     "polcal": (
         "09-polcal-execution.md",
         (
-            "## Purpose",
-            "## Reading the conditions",
-            "## Tool API reference",
+            "## Polcal algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
+            "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",
             "## Step 4 ",
             "## Step 5 ",
-            "## Calibration table naming convention",
-            "## Placeholder reference",
-            "## Decision summary",
         ),
     ),
     "image": (
         "11-imaging.md",
         (
+            "## Imaging algorithm",
+            "## Thresholds",
             "## Placeholder reference",
             "## Step 0 ",
+            "## Step 0.5 ",
             "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",
@@ -117,7 +123,7 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
             "## Step 9 ",
         ),
     ),
-    "image_iquv": (
+    "image_cube": (
         "11-imaging.md",
         (
             "## Placeholder reference",
@@ -130,11 +136,24 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
             "## Polarization frequency cubes",
         ),
     ),
+    "postcal": (
+        "13-postcal-rfi-flagging.md",
+        (
+            "## Postcal algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
+            "## Step 1 ",
+            "## Step 2 ",
+            "## Step 3 ",
+            "## Step 4 ",
+        ),
+    ),
     "selfcal": (
         "12-selfcal.md",
         (
-            "## Prerequisites",
-            "## Step 0 ",
+            "## Selfcal algorithm",
+            "## Thresholds",
+            "## Placeholder reference",
             "## Step 1 ",
             "## Step 2 ",
             "## Step 3 ",
@@ -143,90 +162,6 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
 }
-
-_POLCAL_MODEL_NOTE = """\
-## Step 1 -- Verify the polarisation calibrator model
-
-Precal sets the polarisation angle calibrator model (`ms_setjy_polcal`,
-`usescratch=True`) up front before the initial bandpass. Confirm it here with
-`ms_verify_model(ms_path=calibrators.ms, field=<all cals>, polcal_fields=<angle cal>)`
-before solving cross-hand delay; run `ms_setjy_polcal` in polcal only when
-precal ran without polarisation in scope (and then redo calibration)."""
-
-_IMPORT_BODY = """\
-## Stage 0 -- Raw ASDM/SDM ingestion & continuum SPW selection
-
-1. Run `ms_sdm_summary(sdm_path)` first (pure XML, no CASA): verify telescope,
-   configuration, band, full-Stokes correlation products, continuum vs
-   spectral-line SPW classification, calibrator sources/intents, and scan
-   balance before starting a multi-GB conversion.
-2. Generate `import_asdm.py` with `ms_import_asdm(asdm_path=sdm_path,
-   workdir=workdir, execute=False)` (fixed `ocorr_mode='co'`, `savecmds=True`,
-   `applyflags=False`, `asis='ExecBlock'`), then run it via `run-step.sh`
-   (`--wait 240`), re-running on `status=running` until `status=done` (`rc=0`).
-3. Verify the converted MS and `.flagonline.txt` with
-   `ms_verify_import(ms_path, online_flag_file)`: `ms_valid`,
-   `flag_file_exists`, and `ready_for_preflag` must all be True (STOP if not).
-4. Inspect `ms_spectral_window_list(ms_path)`. When mixed spectral-line +
-   continuum SPWs or dummy/setup SPWs (e.g. 2-corr `[RR,LL]` pointing scans
-   alongside 4-corr science SPWs) exist and the reduction goal is continuum
-   science, split out the continuum science SPWs into `<workdir>/continuum.ms`
-   with `ms_casa_task(task='split', params={'vis': ms_path, 'outputvis':
-   '<workdir>/continuum.ms', 'spw': '<continuum_spw_ids>', 'datacolumn': 'data',
-   'keepflags': True}, workdir=workdir, execute=False)` -> run via `run-step.sh`.
-   Check `.flagonline.txt` with Read to confirm online flags have no `spw=`
-   tokens before reusing it on the SPW-renumbered `continuum.ms`."""
-
-_POSTCAL_BODY = """\
-## Post-calibration continuum target rflag (`CORRECTED_DATA` only, `<= 2` rounds, no clip)
-
-- **Scope strictly to continuum SPWs (`specmode='mfs'`) on science target fields:**
-  scope to verified target field names (`field=<target fields>`, from
-  `ms_field_list`) and **continuum SPWs only**. Explicitly **exempt
-  spectral-line / maser SPWs and rest-frequency line windows** from automatic
-  `freqdev` `rflag` and `surviving_spws` dropping (genuine astronomical line
-  derivatives trigger `chan_diff_*`). Never run an amplitude clip on target
-  fields (no a-priori sky model in `MODEL_DATA`), and never run destructive
-  whole-SPW flagging in `postcal`.
-- **Measure before flagging:** run BOTH `ms_flag_summary(ms_path,
-  field=<target fields>)` AND `ms_spw_amp_severity(ms_path,
-  datacolumn='CORRECTED_DATA', field=<target fields>, workdir=workdir)` BEFORE
-  flagging.
-- **Hard cap of `<= 2` `rflag` rounds:** run round 1 via
-  `ms_apply_rflag(ms_path, workdir, field=<target fields>,
-  spw=<continuum_spws>, datacolumn='corrected', execute=False)` (pass `spw=""`
-  when all SPWs are continuum, or the explicit continuum SPW list when
-  spectral-line / maser SPWs are present; default `5.0 / 5.0` thresholds, or
-  retry-specified thresholds) -> run via `run-step.sh`, then re-run
-  `ms_spw_amp_severity`. Run at most ONE stricter round 2 (`spw=<continuum_spws>`,
-  `timedevscale=4.0, freqdevscale=4.0`) only if cleanable RFI outliers remain on
-  candidate continuum SPWs. Never spin 3+ rounds on persistently RFI-saturated
-  or atmospheric-absorption-dominated SPWs.
-- **Per-SPW triage & surviving SPW verification (continuum SPWs only):**
-  inspect `per_spw` from `ms_spw_amp_severity` (`centre_freq_ghz`,
-  `unflagged_fraction`, `chan_diff_std_over_mad`, `chan_diff_gt10sigma_frac`,
-  `chan_diff_noise_density`, `chan_diff_rms`). Identify persistently
-  RFI-saturated, atmospheric-absorption-dominated, or >95%-flagged continuum
-  SPWs (never auto-drop spectral-line / maser SPWs), build `<surviving_spws>`
-  in valid CASA SPW syntax (e.g. `2,3,4,5`, `0~15`, or `""` when all SPWs are
-  clean -- NEVER the word `all`, which `parse_spw_selection` and CASA
-  `MSSelection` reject), and verify them with `ms_spw_amp_severity(ms_path,
-  datacolumn='CORRECTED_DATA', field=<target fields>, spw=<surviving_spws>,
-  workdir=workdir)`.
-- **SEFD-invariant continuum spectrum cleanliness gate:** adjacent-channel
-  complex difference stats cancel smooth continuum sky emission on all
-  baselines. Gate continuum cleanliness strictly on the SEFD-invariant
-  within-SPW Gaussianity metrics: `chan_diff_std_over_mad < 1.5`,
-  `max_spw_chan_diff_std_over_mad < 1.8`, and `chan_diff_gt10sigma_frac < 0.001`.
-  Treat bandwidth-normalized `spw_noise_density_ratio` (from
-  `chan_diff_noise_density = chan_diff_rms * sqrt(chan_width_hz)`) /
-  `spw_rms_ratio` strictly as a secondary smoothness diagnostic (discontinuous
-  single-SPW jump vs smooth `T_sys(nu)` / atmospheric / sky-temperature
-  gradient), not a hard gate.
-- Report before/after flag fractions, before/after `ms_spw_amp_severity`
-  spectrum metrics (full-band and on `spw=<surviving_spws>`), thresholds /
-  rounds used (`<= 2`), flag version name, and an explicit `surviving_spws:`
-  line in `STAGE HANDOFF: postcal`."""
 
 _TOOL_REG_RE = re.compile(r'@mcp\.tool\(\s*name="(ms_\w+)"')
 _PLUGIN_GRANT_RE = re.compile(r"^mcp__plugin_[\w-]+?_ms-\w+__(ms_\w+)$")
@@ -320,27 +255,9 @@ def build_stage_bundles(repo_root: Path | None = None) -> dict[str, str]:
             "-- do not edit by hand -->\n\n"
             f"# Stage Skill Bundle: {name}"
         )
-        if name == "import":
-            body = _IMPORT_BODY
-        elif name == "postcal":
-            body = _POSTCAL_BODY
-        else:
-            src_file, prefixes = _SECTION_SPECS[name]
-            src_text = (ri_dir / src_file).read_text(encoding="utf-8")
-            body = slice_sections(src_text, prefixes)
-            if name == "polcal":
-                marker = "## Step 2 "
-                norm_body = _normalize_typography(body)
-                idx = norm_body.find(marker)
-                if idx == -1:
-                    raise ValueError("polcal bundle missing '## Step 2 ' insertion point")
-                body = (
-                    norm_body[:idx].rstrip()
-                    + "\n\n---\n\n"
-                    + _POLCAL_MODEL_NOTE
-                    + "\n\n---\n\n"
-                    + norm_body[idx:]
-                )
+        src_file, prefixes = _SECTION_SPECS[name]
+        src_text = (ri_dir / src_file).read_text(encoding="utf-8")
+        body = slice_sections(src_text, prefixes)
         full = f"{header}\n\n{common_block}\n\n---\n\n{body}\n"
         bundles[name] = _normalize_typography(full)
     return bundles
@@ -372,9 +289,17 @@ def command_granted_mcp_tools(command_path: Path) -> set[str]:
     return granted
 
 
+# Deferred sibling skill files that a stage bundle directs its stage agent to Read on demand.
+_DEFERRED_STAGE_FILES: dict[str, tuple[str, ...]] = {
+    "calibrate": ("07b-gaincal-recovery.md", "08-pband-specifics.md"),
+    "polcal": ("09b-polcal-reference.md",),
+}
+
+
 def verify_bundle_tool_grants(bundles: dict[str, str], repo_root: Path | None = None) -> list[str]:
-    """Return any violations where a bundle names a registered MCP tool not granted to its stage."""
+    """Return any violations where a bundle (or its deferred files) names an ungranted MCP tool."""
     root = repo_root or default_repo_root()
+    skill_dir = root / ".claude" / "skills" / "radio-interferometry"
     all_tools = registered_mcp_tools(root)
     problems: list[str] = []
     for name, content in bundles.items():
@@ -387,6 +312,21 @@ def verify_bundle_tool_grants(bundles: dict[str, str], repo_root: Path | None = 
             problems.append(
                 f"bundles/{name}.md mentions ungranted MCP tools for {cmd_name}: {ungranted}"
             )
+        for rel in _DEFERRED_STAGE_FILES.get(name, ()):
+            dep = skill_dir / rel
+            if not dep.is_file():
+                continue
+            dep_mentioned = {
+                tok
+                for tok in _MS_TOKEN_RE.findall(dep.read_text(encoding="utf-8"))
+                if tok in all_tools
+            }
+            dep_ungranted = sorted(dep_mentioned - granted)
+            if dep_ungranted:
+                problems.append(
+                    f"{rel} (deferred from {name}) mentions ungranted MCP tools for {cmd_name}: "
+                    f"{dep_ungranted}"
+                )
     return problems
 
 

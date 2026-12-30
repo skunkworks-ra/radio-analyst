@@ -14,6 +14,7 @@ from pathlib import Path
 from ms_inspect.util.casa_context import open_table
 from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import response_envelope
+from ms_inspect.util.telescope import resolve_telescope
 
 TOOL_NAME = "ms_verify_priorcals"
 
@@ -113,8 +114,14 @@ def run(
         )
 
     priorcals_list = [r["path"] for r in results if r["valid"]]
+    try:
+        profile = resolve_telescope(ms_path)
+        telescope_name = profile.canonical if profile else "UNKNOWN"
+    except Exception:
+        telescope_name = "UNKNOWN"
 
     data = {
+        "telescope": telescope_name,
         "all_valid": fmt_field(all_valid),
         "n_checked": fmt_field(len(results)),
         "n_valid": fmt_field(n_valid),

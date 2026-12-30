@@ -165,12 +165,23 @@ def run(
     casa_calls.append("tb.open(FIELD) → NAME")
     wanted_names = {n.strip() for n in field.split(",") if n.strip()}
     target_ids = [fid for fid, nm in name_map.items() if (not wanted_names or nm in wanted_names)]
+    not_found = sorted(wanted_names - set(name_map.values()))
+    if not_found:
+        warnings.append(
+            f"Not in the FIELD table, not measured: {', '.join(not_found)} "
+            f"(fields: {', '.join(sorted(set(name_map.values())))})."
+        )
     if not target_ids:
-        warnings.append(f"No fields matched selection '{field}'.")
         return response_envelope(
             tool_name=TOOL_NAME,
             ms_path=ms_path,
-            data={"per_field": [], "datacolumn": datacolumn},
+            data={
+                "per_field": fmt_field(
+                    [], flag="UNAVAILABLE", note=f"No fields matched selection '{field}'."
+                ),
+                "fields_not_measured": not_found,
+                "datacolumn": datacolumn,
+            },
             warnings=warnings,
             casa_calls=casa_calls,
         )
@@ -182,6 +193,8 @@ def run(
     )
 
     per_field: list[dict] = []
+    no_rows: list[str] = []
+    par_idx = par_idx_by_dd[0] if par_idx_by_dd else []
     with open_table(ms_str) as tb:
         col_names = set(tb.colnames())
         if datacolumn not in col_names:
@@ -199,6 +212,7 @@ def run(
             finally:
                 sub.close()
             if n_rows == 0:
+                no_rows.append(name_map[fid])
                 continue
             step = max(1, -(-n_rows // max_rows))
             if step > 1:
@@ -253,6 +267,16 @@ def run(
         "averaging": "vector-averaged over the channel range per (corr, row) before stats",
         "per_field": per_field,
     }
+    if no_rows:
+        warnings.append(f"No rows for field(s): {', '.join(no_rows)}.")
+    if not per_field:
+        data_out["per_field"] = fmt_field(
+            [], flag="UNAVAILABLE", note="selected fields have no rows"
+        )
+    if not_found or no_rows:
+        data_out["fields_not_measured"] = fmt_field(
+            not_found + no_rows, flag="PARTIAL", note="not in the FIELD table, or no rows"
+        )
     return response_envelope(
         tool_name=TOOL_NAME,
         ms_path=ms_path,

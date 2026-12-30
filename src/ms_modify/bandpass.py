@@ -55,10 +55,12 @@ def _build_script(
     gaintable: list[str],
     interp: list[str],
     parang: bool,
+    uvrange: str = "",
 ) -> str:
     from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
     from ms_modify.pathguard import SAFE_RM_TABLE_SNIPPET as safe_rm
 
+    uvrange_line = f"    uvrange={uvrange!r},\n" if uvrange else ""
     return f"""\
 #!/usr/bin/env python
 \"\"\"
@@ -77,7 +79,7 @@ bandpass(
     caltable={caltable!r},
     field={field!r},
     spw={spw!r},
-    solint={solint!r},
+{uvrange_line}    solint={solint!r},
     combine={combine!r},
     refant={refant!r},
     minsnr={minsnr},
@@ -112,6 +114,7 @@ def run(
     parang: bool = True,
     target_fields: str = "",
     execute: bool = False,
+    uvrange: str = "",
     debug: bool = False,
     debug_params: dict | None = None,
 ) -> dict:
@@ -141,6 +144,8 @@ def run(
                       Empty (default) infers them from intents; raises if it cannot.
         execute:      If False (default), write script and return.
                       If True, run bandpass in-process.
+        uvrange:      Optional CASA uvrange (e.g. '<40klambda') limiting the
+                      baselines used in the solve. Default '' -> all baselines.
 
     Returns:
         Standard response envelope with script_path always present.
@@ -207,6 +212,7 @@ def run(
             gaintable=gaintable,
             interp=interp,
             parang=parang,
+            uvrange=uvrange,
         ),
     )
     debug_mode.inject_file(script, _debug)
@@ -225,6 +231,7 @@ def run(
                 "caltable": fmt_field(None, flag="UNAVAILABLE", note="script not yet executed"),
                 "field": field,
                 "spw": spw,
+                "uvrange": uvrange,
                 "solint": solint,
                 "combine": combine,
                 "refant": refant,
@@ -271,6 +278,7 @@ def run(
             gaintable=gaintable,
             interp=interp,
             parang=parang,
+            **({"uvrange": uvrange} if uvrange else {}),
         )
     except Exception as e:
         raise BandpassFailedError(
@@ -301,6 +309,7 @@ def run(
             "caltable": fmt_field(caltable),
             "field": field,
             "spw": spw,
+            "uvrange": uvrange,
             "solint": solint,
             "combine": combine,
             "refant": refant,

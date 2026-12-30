@@ -179,13 +179,20 @@ if "antpos.ap" not in skip_reasons:
         skip_reasons["antpos.ap"] = "gencal returned 0-row table"
         print("  antpos: empty — skipped (no corrections needed)")
 
-# Record only the tables that were produced and are non-empty. A skipped
-# prior is legitimate here — an MS with no SYSPOWER rows gets no rq table, and an
-# antpos table with no corrections is correctly empty — so absence must not
-# raise the way it does in the single-caltable tools. The skip reasons above
-# stay in this script's stdout; only the successes become durable record.
-for _produced in priorcals:
-    _record_stage(workdir, "priorcals", _produced)
+# Record every produced priorcal table; if all priors skipped (e.g. MeerKAT,
+# uGMRT, ALMA where VLA-only gencal tables do not apply), still record one
+# "priorcals" stage entry against ms_path so ms_workflow_status sees precal's
+# priorcals step completed instead of looping forever.
+if priorcals:
+    for _produced in priorcals:
+        _record_stage(workdir, "priorcals", _produced)
+else:
+    _record_stage(
+        workdir,
+        "priorcals",
+        ms_path,
+        measurement={{"n_priorcals": 0, "skipped": skipped}},
+    )
 
 print()
 print(f"priorcals = {{priorcals}}")
@@ -351,10 +358,18 @@ def run(
         skipped.append("antpos.ap")
         skip_reasons["antpos.ap"] = "gencal returned 0-row table"
 
-    # Successes only — see the same loop in the generated script for why a
-    # skipped prior must not raise here.
-    for produced in priorcals:
-        record_stage(str(workdir_path), "priorcals", produced)
+    # Record every produced priorcal table, or one empty-priors marker on
+    # ms_str when all skipped (e.g. non-VLA telescopes).
+    if priorcals:
+        for produced in priorcals:
+            record_stage(str(workdir_path), "priorcals", produced)
+    else:
+        record_stage(
+            str(workdir_path),
+            "priorcals",
+            ms_str,
+            measurement={"n_priorcals": 0, "skipped": skipped},
+        )
 
     data = {
         "script_path": fmt_field(script_path),

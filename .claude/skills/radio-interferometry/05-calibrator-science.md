@@ -19,22 +19,20 @@ the entire calibration chain.
 ## Flux density standards
 
 ### Perley-Butler 2017 (VLA default)
-Applies to: VLA (all bands), uGMRT (approximately)
+Applies to: VLA (`0.05--50 GHz`), uGMRT (northern standards)
 Sources: 3C286, 3C48, 3C138, 3C147, CasA, CygA, TauA, VirA
 Scale: tied to Baars et al. 1977, updated with VLA monitoring data
-CASA standard name: `Perley-Butler 2017`
+CASA standard name: `Perley-Butler 2017` (resolved automatically by `ms_setjy`)
 
-### Reynolds 1994 (MeerKAT default for PKS1934-638)
-Applies to: MeerKAT, ATCA
-Source: PKS1934-638 only
-Note: At 1.4 GHz, S ≈ 14.9 Jy. Flux model valid 400 MHz – 8.6 GHz.
-Outside this range: use with caution, note uncertainty.
+### Stevens-Reynolds 2016 (MeerKAT / ATCA default for PKS1934-638 / J1939-6342)
+Applies to: MeerKAT, ATCA (`1.0--50 GHz`; above 50 GHz use Uranus)
+Source: PKS1934-638 (`J1939-6342`) only
+Note: At 1.4 GHz, S ~ 14.9 Jy. Unpolarized to `< 0.2%`. Resolved automatically by `ms_setjy` as `Stevens-Reynolds 2016` (never pass `standard=` manually).
 
-### Stevens 2004 (PKS0408-65)
+### PKS0408-65 (J0408-6545, MeerKAT secondary)
 Applies to: MeerKAT (when PKS1934-638 is not visible)
-Source: PKS0408-65 only
-Note: Less well-characterised than PKS1934-638. Prefer PKS1934-638 when
-both are above 20° elevation.
+Source: PKS0408-65 (`J0408-6545`) only
+Note: CASA has **no built-in flux standard** for `PKS0408-65` (`flux_standard=None` in `util/calibrators.py`). Pass an explicit `manual_flux` dict to `ms_setjy` (`10-precal-workflow.md` `P7`). Prefer `PKS1934-638` when both are above 20 deg elevation.
 
 ---
 
@@ -52,18 +50,15 @@ If `ms_baseline_lengths` shows the maximum baseline exceeds the safe range,
 `ms_field_list` will issue a `CALIBRATOR_RESOLVED_WARNING`.
 
 **When you see this warning:**
-1. Do NOT use `setjy(model='point')` or `setjy` without a model.
-2. Use the component model: `setjy(vis=..., field='CasA', model='CasA_Epoch2010.0')`
-3. The warning message contains the exact `setjy` command to use.
-4. For CasA, also apply the secular flux decline correction (~0.6%/yr at GHz frequencies).
+1. Always run `ms_setjy(ms_path=..., workdir=..., usescratch=True, execute=False)` without passing `standard=` or `model=` -- `ms_setjy` automatically applies CASA's bundled component model and standard for catalogued sources (`10-precal-workflow.md` `P7`), or flags `skipped_no_standard` / `skipped_fields` when `manual_flux` is needed.
+2. Pass the `uvrange` from the `ms_field_list` warning to every solve on that field: `ms_initial_bandpass` (`10-precal-workflow.md` `P8a`), then `ms_gaincal` and `ms_bandpass` (`07-calibration-execution.md` `C2a`). When a solve has several calibrators, pass it as `uvrange_by_field` so the others keep all baselines.
+3. Never call raw CASA `setjy` in bash (Tool Authority).
 
 ### Source-specific resolved calibrator notes
 
 **CasA (Cassiopeia A)**
 - ~4 arcmin diameter SNR. Resolved at essentially all VLA configurations above D.
-- Flux declines ~0.6%/yr since 1965. Apply epoch correction in `setjy`.
-- Component model: `CasA_Epoch2010.0` (update epoch as needed).
-- CASA command: `setjy(vis=..., field='CasA', standard='Perley-Butler 2017', epoch='2017.5')`
+- Flux declines ~0.6%/yr since 1965 (CASA `Perley-Butler 2017` applies epoch scaling from the MS observation date when invoked via `ms_setjy`).
 
 **CygA (Cygnus A)**
 - Double-lobed structure, lobe separation ~1.5 arcmin.
@@ -91,8 +86,11 @@ They are used for:
 1. **Absolute polarisation angle calibration:** `polcal(poltype='Xf')`
    Requires knowing the intrinsic EVPA of the source (tabulated).
    3C286 intrinsic EVPA: ~33° at L-band (defined relative to IAU convention).
-2. **D-term calibration:** with its known model, `poltype='Df'`, which needs no
-   PA coverage (`09-polcal-execution.md`).
+2. **D-term calibration:** because `dterms.D` is solved before `Xf` removes the
+   instrumental R-L phase offset, only a zero-pol calibrator (`leakage_zero_pol`)
+   uses `poltype='Df'` without PA coverage; any polarized calibrator (including
+   3C286/3C138) solved before `Xf` requires circular-basis `poltype='Df+QU'` with
+   `>= 3` scans and `pa_spread_deg >= 30 deg` (`09-polcal-execution.md`).
 
 ### 3C48 at S-band (2–4 GHz)
 3C48 has low but usable linear polarisation at S-band and above, and is commonly
@@ -160,7 +158,7 @@ accessible via `ms_phase_cal_lookup`. Use it to:
 2. **Check viability at your band and array config** — quality codes P/S are
    usable; W is phase-only; X means do not use.
 3. **Get UV limits** — if `uvmax_kl` is set, the source is resolved at long
-   baselines. Pass this to `gaincal(uvrange='<N>klambda')`.
+   baselines. Pass it as `uvrange='<Nklambda'` to `ms_gaincal` / `ms_bandpass`.
 
 ### Typical call pattern
 
@@ -188,9 +186,9 @@ ms_phase_cal_lookup(
 - `quality_at_config='X'` — do not use. Too resolved or too weak. The source
   may still be usable with a component model if one is available.
 - `uvmin_kl` set — confused at short spacings (extended structure). Pass
-  `uvrange='>Nklambda'` to `gaincal`.
+  `uvrange='>Nklambda'` to `ms_gaincal` / `ms_bandpass`.
 - `uvmax_kl` set — resolved at long spacings. Pass `uvrange='<Nklambda'`
-  to `gaincal`. Critical at A-config and X/K/Q bands.
+  to `ms_gaincal` / `ms_bandpass`. Critical at A-config and X/K/Q bands.
 
 ### When to call this
 
@@ -235,26 +233,29 @@ evidence in `ms_field_list` over memorized tutorial priors**:
   matched in `vla_cal_match` (not a polarisation-only calibrator).
 
 In a standard VLA L-band/S-band/C-band reduction:
-1. `setjy` → 3C286 or 3C48 (flux scale, Perley-Butler 2017)
-2. `bandpass` → same as flux calibrator
-3. `gaincal(calmode='p')` → phase calibrator (phase-only, short solint)
-4. `gaincal(calmode='ap')` → flux calibrator (amplitude+phase, long solint)
-5. `fluxscale` → transfer flux scale from flux cal to phase cal
-6. `ms_setjy_polcal` → set full pol model (Stokes I + polindex + polangle) on angle cal
-7. `gaincal(gaintype='KCROSS')` → cross-hand delay from angle cal
-8. `polcal(poltype='Df')` on a known- or zero-pol leakage cal (no PA coverage
-   needed), or `poltype='Df+QU'` on an unknown-pol source (PA coverage needed)
-9. `polcal(poltype='Xf')` → absolute PA from 3C286 or 3C138 (or 3C48 at S-band)
-10. `applycal(parang=True)` → apply all tables with parallactic angle correction
+1. `ms_setjy` → flux calibrator, 3C286 or 3C48 (Perley-Butler 2017); precal `P7`
+2. `ms_setjy_polcal` → polarized model on the angle calibrator, only when
+   `pol_scope == on`; precal `P7`, always before the first solve
+3. `ms_gaincal` phase (`G0`), then delay (`K`) → bandpass calibrator
+4. `ms_bandpass` (`B`) → bandpass calibrator
+5. `ms_gaincal(calmode='ap')` (`G`) → all calibrators in one call
+6. `ms_fluxscale` → flux scale from the flux calibrator to the others
+7. `ms_applycal` → calibrators, then targets
+8. `ms_gaincal(gaintype='KCROSS')` → cross-hand delay from the angle calibrator
+9. `ms_polcal(poltype='Df')` on a zero-pol leakage cal (`leakage_zero_pol`, no PA
+   coverage needed), or circular-basis `poltype='Df+QU'` on a polarized or
+   unknown-pol source (`>= 3` scans, `pa_spread_deg >= 30 deg`)
+10. `ms_polcal(poltype='Xf')` → absolute PA from 3C286 or 3C138 (or 3C48 at S-band)
+11. `ms_applycal(parang=True)` → all tables with parallactic angle correction
 
-Steps 6–10 are polarisation calibration and are covered in `09-polcal-execution.md`.
+Polarisation calibration (`L1`--`L8`) is covered in `09-polcal-execution.md`.
 
-> **Setjy ordering (step 1 vs step 6).** Plain `ms_setjy` (Stokes I) must run
+> **Setjy ordering (step 1 vs step 2).** Plain `ms_setjy` (Stokes I) must run
 > *strictly before* `ms_setjy_polcal`, never in parallel — `MODEL_DATA` is
 > last-writer-wins per field, so a later Stokes-I pass silently wipes the
 > polarized model. When the pol-angle cal is also the flux cal (usual case),
 > exclude it from step 1 with `ms_setjy(exclude_fields=...)` and let
 > `ms_setjy_polcal` be its only model writer. Verify with `ms_verify_model`.
 > See skill 09 for the full rule.
-Steps 1–5 are documented here as context for flagging whether all required calibrators
+Steps 1–7 are documented here as context for flagging whether all required calibrators
 are present during Phase 1/2 inspection.

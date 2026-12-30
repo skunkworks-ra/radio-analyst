@@ -210,3 +210,28 @@ class TestInitialRflagRun:
         with pytest.raises(ComputationError, match="MODEL_DATA column not present"):
             initial_rflag.run(str(ms), str(workdir), "3C147", execute=False)
         assert not (workdir / "initial_rflag.py").exists()
+
+
+def test_skip_no_model_records_the_skip_and_flags_nothing(tmp_path):
+    """A non-flux bandpass calibrator has only the 1 Jy default model: the caller
+    skips the residual rflag, and the stage log says so instead of staying empty."""
+    import json
+
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+    from ms_modify.initial_rflag import run
+
+    ms = tmp_path / "cal.ms"
+    ms.mkdir()
+    (ms / "table.info").write_text("Type = Measurement Set\n")
+    wd = tmp_path / "work"
+    wd.mkdir()
+
+    res = run(str(ms), str(wd), "J0319+4130", skip_no_model=True)
+
+    assert res["data"]["mode"] == "skipped_no_model"
+    assert res["data"]["flags_applied"]["value"] is False
+    assert not (wd / "initial_rflag.py").exists()
+    lines = [json.loads(x) for x in (wd / STAGE_LOG_NAME).read_text().splitlines()]
+    assert [e["stage"] for e in lines] == ["initial_rflag"]
+    assert lines[0]["measurement"]["mode"] == "skipped_no_model"
+    assert lines[0]["measurement"]["field"] == "J0319+4130"

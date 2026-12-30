@@ -114,14 +114,56 @@ def _select_peak(max_v: float, min_v: float | None, stokes: str | None) -> float
 
 def _single_plane_stokes(ia) -> str | None:
     """Return the Stokes label of a single-plane image if determinable, else None."""
+    csys = None
     try:
         csys = ia.coordsys()
         sn = csys.stokes()
-        if sn and len(sn) == 1 and isinstance(sn[0], str):
+        if sn is not None and len(sn) == 1 and isinstance(sn[0], str):
             return sn[0]
     except Exception:
         return None
+    finally:
+        if csys is not None:
+            with contextlib.suppress(Exception):
+                csys.done()
     return None
+
+
+def _stokes_i_selector(ia, shape: tuple[int, ...]) -> tuple[int, int] | None:
+    """Return (stokes_axis, i_index) for multi-Stokes images containing 'I', else None."""
+    csys = None
+    try:
+        csys = ia.coordsys()
+        stokes_axis = _find_pixel_axis(csys, "stokes")
+        if stokes_axis is None or stokes_axis < 0 or stokes_axis >= len(shape):
+            return None
+        if shape[stokes_axis] <= 1:
+            return None
+        stokes_names = csys.stokes()
+        if stokes_names is None or len(stokes_names) == 0:
+            return None
+        for idx, name in enumerate(stokes_names):
+            if isinstance(name, str) and name.strip().upper() == "I" and idx < shape[stokes_axis]:
+                return (stokes_axis, idx)
+    except Exception:
+        return None
+    finally:
+        if csys is not None:
+            with contextlib.suppress(Exception):
+                csys.done()
+    return None
+
+
+def _slice_stokes(arr, selector: tuple[int, int] | None):
+    """Slice a single Stokes plane (keeping dims) when selector applies to arr."""
+    if selector is None:
+        return arr
+    axis, idx = selector
+    if axis < arr.ndim and arr.shape[axis] > 1 and idx < arr.shape[axis]:
+        sl = [slice(None)] * arr.ndim
+        sl[axis] = slice(idx, idx + 1)
+        return arr[tuple(sl)]
+    return arr
 
 
 def _broadcast_pb(pb_pix, target_shape: tuple[int, ...]):
@@ -282,6 +324,7 @@ def _per_plane_stats(
 
     stokes_pix_axis = spec_pix_axis = None
     stokes_names: list[str] | None = None
+    csys = None
     try:
         csys = ia.coordsys()
         casa_calls.append("ia.coordsys() [plane axis identification]")
@@ -289,11 +332,15 @@ def _per_plane_stats(
         spec_pix_axis = _find_pixel_axis(csys, "spectral")
         try:
             sn = csys.stokes()
-            stokes_names = [str(s) for s in sn] if sn else None
+            stokes_names = [str(s) for s in sn] if (sn is not None and len(sn) > 0) else None
         except Exception:
             stokes_names = None
     except Exception as exc:
         warnings.append(f"Could not read coordinate system for plane labels: {exc}")
+    finally:
+        if csys is not None:
+            with contextlib.suppress(Exception):
+                csys.done()
 
     import numpy as np
 
@@ -303,7 +350,7 @@ def _per_plane_stats(
 
     # Prefer PB-restricted per-plane statistics when a sibling .pb exists.
     if image_path:
-        _, pb_path = _siblings(image_path)
+        residual_path, pb_path = _siblings(image_path)
         if pb_path.exists():
             try:
                 with open_image(str(pb_path)) as ia_pb:
@@ -315,10 +362,9 @@ def _per_plane_stats(
                         f"ia.getchunk() on {Path(image_path).name} where "
                         f"{pb_path.name} >= {pb_level} [per-plane]"
                     )
+                    combos = list(product(*[range(n) for n in remaining_shape]))
                     planes_pb: list[dict] = []
-                    for lab, combo in zip(
-                        labels, product(*[range(n) for n in remaining_shape]), strict=True
-                    ):
+                    for lab, combo in zip(labels, combos, strict=True):
                         sl = (slice(None), slice(None), *combo)
                         plane_img = img_pix[sl]
                         plane_pb = pb_bcast[sl]
@@ -337,10 +383,101 @@ def _per_plane_stats(
                             dr = None
                         entry = dict(lab)
                         entry["rms_jy"] = round(rms_v, 9)
+                        entry["residual_rms_jy"] = None
                         entry["peak_jy"] = round(peak_v, 9)
                         entry["dynamic_range"] = round(dr, 1) if dr is not None else None
                         entry["detection"] = _classify_detection(dr)
+                        entry["flat_noise_rms_jy"] = None
+                        entry["flat_noise_peak_jy"] = None
+                        entry["flat_noise_dynamic_range"] = None
                         planes_pb.append(entry)
+                    # Release primary image buffer before reading .residual / flat-noise .image
+                    # so large multi-Stokes cubes never hold two full cubes simultaneously.
+                    plane_img = None
+                    img_pix = None
+                    if residual_path.exists():
+                        try:
+                            with open_image(str(residual_path)) as ia_res:
+                                res_pix = np.asarray(ia_res.getchunk(), dtype=float)
+                            if res_pix.shape == tuple(shape):
+                                casa_calls.append(
+                                    f"ia.getchunk() on {residual_path.name} where "
+                                    f"{pb_path.name} >= {pb_level} [per-plane]"
+                                )
+                                for entry, combo in zip(planes_pb, combos, strict=True):
+                                    sl = (slice(None), slice(None), *combo)
+                                    plane_res = res_pix[sl]
+                                    plane_pb = pb_bcast[sl]
+                                    rvals = plane_res[
+                                        (plane_pb >= pb_level) & np.isfinite(plane_res)
+                                    ]
+                                    if rvals.size > 0:
+                                        rmed = float(np.median(rvals))
+                                        rrms = _MAD_TO_SIGMA * float(
+                                            np.median(np.abs(rvals - rmed))
+                                        )
+                                        entry["residual_rms_jy"] = round(rrms, 9)
+                            else:
+                                warnings.append(
+                                    f"Sibling residual shape {res_pix.shape} does not match "
+                                    f"image shape {tuple(shape)}; skipping per-plane residual_rms_jy."
+                                )
+                            res_pix = None
+                        except Exception as exc:
+                            warnings.append(
+                                f"Could not read sibling residual ({residual_path.name}) for "
+                                f"per-plane residual_rms_jy: {exc}"
+                            )
+                    flat_path = _sibling_flat_image(image_path)
+                    if flat_path is not None:
+                        try:
+                            with open_image(str(flat_path)) as ia_flat:
+                                flat_pix = np.asarray(ia_flat.getchunk(), dtype=float)
+                            if flat_pix.shape == tuple(shape):
+                                casa_calls.append(
+                                    f"ia.getchunk() on {flat_path.name} where "
+                                    f"{pb_path.name} >= {pb_level} [per-plane flat-noise]"
+                                )
+                                for entry, combo in zip(planes_pb, combos, strict=True):
+                                    sl = (slice(None), slice(None), *combo)
+                                    plane_flat = flat_pix[sl]
+                                    plane_pb = pb_bcast[sl]
+                                    fvals = plane_flat[
+                                        (plane_pb >= pb_level) & np.isfinite(plane_flat)
+                                    ]
+                                    if fvals.size > 0:
+                                        fmed = float(np.median(fvals))
+                                        frms = _MAD_TO_SIGMA * float(
+                                            np.median(np.abs(fvals - fmed))
+                                        )
+                                        fpeak = _select_peak(
+                                            float(np.max(fvals)),
+                                            float(np.min(fvals)),
+                                            entry.get("stokes"),
+                                        )
+                                        fdr = abs(fpeak) / frms if frms > 0 else None
+                                        entry["flat_noise_rms_jy"] = round(frms, 9)
+                                        entry["flat_noise_peak_jy"] = round(fpeak, 9)
+                                        entry["flat_noise_dynamic_range"] = (
+                                            round(fdr, 1) if fdr is not None else None
+                                        )
+                            else:
+                                warnings.append(
+                                    f"Sibling flat-noise image shape {flat_pix.shape} does not "
+                                    f"match image shape {tuple(shape)}; skipping per-plane "
+                                    "flat_noise stats."
+                                )
+                            flat_pix = None
+                        except Exception as exc:
+                            warnings.append(
+                                f"Could not read sibling flat-noise image ({flat_path.name}) for "
+                                f"per-plane flat_noise stats: {exc}"
+                            )
+                    else:
+                        for entry in planes_pb:
+                            entry["flat_noise_rms_jy"] = entry["rms_jy"]
+                            entry["flat_noise_peak_jy"] = entry["peak_jy"]
+                            entry["flat_noise_dynamic_range"] = entry["dynamic_range"]
                     return planes_pb
                 warnings.append(
                     f"Sibling PB shape {pb_pix.shape} incompatible with image shape "
@@ -374,6 +511,7 @@ def _per_plane_stats(
         )
         return None
 
+    is_pbcor_input = bool(image_path and ".pbcor" in Path(image_path).name)
     planes: list[dict] = []
     for lab, mad_v, max_v, min_v in zip(labels, mad, mx, mn, strict=True):
         rms_v = _MAD_TO_SIGMA * float(mad_v)
@@ -382,9 +520,13 @@ def _per_plane_stats(
         dr = abs(peak_v) / rms_v if rms_v > 0 else None
         entry = dict(lab)
         entry["rms_jy"] = round(rms_v, 9)
+        entry["residual_rms_jy"] = None
         entry["peak_jy"] = round(peak_v, 9)
         entry["dynamic_range"] = round(dr, 1) if dr is not None else None
         entry["detection"] = _classify_detection(dr)
+        entry["flat_noise_rms_jy"] = None if is_pbcor_input else entry["rms_jy"]
+        entry["flat_noise_peak_jy"] = None if is_pbcor_input else entry["peak_jy"]
+        entry["flat_noise_dynamic_range"] = None if is_pbcor_input else entry["dynamic_range"]
         planes.append(entry)
     return planes
 
@@ -717,6 +859,7 @@ def _format_j2000(ra_deg: float, dec_deg: float) -> str:
 
 def _pixel_to_sky_deg(ia_res, pixel_idx: tuple[int, ...]) -> tuple[float | None, float | None]:
     """Convert an N-D pixel index on ia_res to (ra_deg, dec_deg), or (None, None)."""
+    csys = None
     try:
         csys = ia_res.coordsys()
         w = csys.toworld([float(i) for i in pixel_idx])
@@ -726,7 +869,7 @@ def _pixel_to_sky_deg(ia_res, pixel_idx: tuple[int, ...]) -> tuple[float | None,
         units: list[str] = []
         try:
             u = csys.units()
-            units = [str(x).lower() for x in u] if u else []
+            units = [str(x).lower() for x in u] if (u is not None and len(u) > 0) else []
         except Exception:
             units = []
         u0 = units[0] if len(units) > 0 else "rad"
@@ -738,6 +881,10 @@ def _pixel_to_sky_deg(ia_res, pixel_idx: tuple[int, ...]) -> tuple[float | None,
         return ra_deg % 360.0, dec_deg
     except Exception:
         return None, None
+    finally:
+        if csys is not None:
+            with contextlib.suppress(Exception):
+                csys.done()
 
 
 def _residual_rms(
@@ -760,10 +907,19 @@ def _residual_rms(
         pb_pix = np.asarray(ia_pb.getchunk(), dtype=float)
     with open_image(str(residual)) as ia_res:
         res_pix = np.asarray(ia_res.getchunk(), dtype=float)
-    casa_calls.append(f"ia.getchunk() on {residual.name} where {pb.name} >= {pb_level}")
+        stokes_sel = _stokes_i_selector(ia_res, res_pix.shape)
     pb_bcast = _broadcast_pb(pb_pix, res_pix.shape)
     if pb_bcast is None:
         return None, region, f"shape mismatch: pb {pb_pix.shape}, residual {res_pix.shape}"
+    if stokes_sel is not None:
+        res_pix = _slice_stokes(res_pix, stokes_sel)
+        pb_bcast = _slice_stokes(pb_bcast, stokes_sel)
+        region["stokes"] = "I"
+    casa_calls.append(
+        f"ia.getchunk() on {residual.name}"
+        + (" [Stokes I]" if stokes_sel is not None else "")
+        + f" where {pb.name} >= {pb_level}"
+    )
     vals = res_pix[(pb_bcast >= pb_level) & np.isfinite(res_pix)]
     region["n_pixels"] = int(vals.size)
     if vals.size == 0:
@@ -924,6 +1080,7 @@ def _mask_partitioned_residual_stats(
             pb_pix = np.asarray(ia_pb.getchunk(), dtype=float)
         with open_image(str(residual)) as ia_res:
             res_pix = np.asarray(ia_res.getchunk(), dtype=float)
+            stokes_sel = _stokes_i_selector(ia_res, res_pix.shape)
         with open_image(str(resolved_mask)) as ia_msk:
             msk_pix = np.asarray(ia_msk.getchunk(), dtype=float)
     except Exception as exc:
@@ -939,8 +1096,14 @@ def _mask_partitioned_residual_stats(
         warnings.append(f"Mask-partitioned residual stats skipped ({reason}).")
         return _unavailable_all(reason)
 
+    if stokes_sel is not None:
+        res_pix = _slice_stokes(res_pix, stokes_sel)
+        pb_bcast = _slice_stokes(pb_bcast, stokes_sel)
+        msk_bcast = _slice_stokes(msk_bcast, stokes_sel)
+
+    stokes_tag = " (Stokes I plane)" if stokes_sel is not None else ""
     casa_calls.append(
-        f"ia.getchunk() on {residual.name} partitioned by {resolved_mask.name} "
+        f"ia.getchunk() on {residual.name}{stokes_tag} partitioned by {resolved_mask.name} "
         f"where {pb.name} >= {pb_level}"
     )
 
@@ -982,12 +1145,12 @@ def _mask_partitioned_residual_stats(
 
     mask_label = resolved_mask.name
     out_note = (
-        f"1.4826 x MAD of {residual.name} outside {mask_label} where {pb.name} >= {pb_level}"
+        f"1.4826 x MAD of {residual.name}{stokes_tag} outside {mask_label} where {pb.name} >= {pb_level}"
         if out_rms is not None
         else f"no pixels outside {mask_label} with {pb.name} >= {pb_level}"
     )
     in_note = (
-        f"RMS (sqrt(mean(x^2))) of {residual.name} inside {mask_label} where {pb.name} >= {pb_level}"
+        f"RMS (sqrt(mean(x^2))) of {residual.name}{stokes_tag} inside {mask_label} where {pb.name} >= {pb_level}"
         if in_rms is not None
         else f"no pixels inside {mask_label} with {pb.name} >= {pb_level}"
     )
@@ -1091,13 +1254,20 @@ def _full_residual_peak_stats(
             pb_pix = np.asarray(ia_pb.getchunk(), dtype=float)
         with open_image(str(residual)) as ia_res:
             res_pix = np.asarray(ia_res.getchunk(), dtype=float)
+            stokes_sel = _stokes_i_selector(ia_res, res_pix.shape)
             pb_bcast = _broadcast_pb(pb_pix, res_pix.shape)
             if pb_bcast is None:
                 reason = f"shape mismatch: residual {res_pix.shape}, pb {pb_pix.shape}"
                 warnings.append(f"Full-map residual peak stats skipped ({reason}).")
                 return _unavail(reason)
+            if stokes_sel is not None:
+                res_pix = _slice_stokes(res_pix, stokes_sel)
+                pb_bcast = _slice_stokes(pb_bcast, stokes_sel)
 
-            casa_calls.append(f"ia.getchunk() on {residual.name} where {pb.name} > 0 [full_map]")
+            stokes_tag = " (Stokes I plane)" if stokes_sel is not None else ""
+            casa_calls.append(
+                f"ia.getchunk() on {residual.name}{stokes_tag} where {pb.name} > 0 [full_map]"
+            )
             full_valid = (pb_bcast > 0.0) & np.isfinite(res_pix) & np.isfinite(pb_bcast)
             if not np.any(full_valid):
                 return _unavail(f"no finite pixels with {pb.name} > 0")
@@ -1124,10 +1294,13 @@ def _full_residual_peak_stats(
                     if (ref_rms_jy is not None and ref_rms_jy > 0)
                     else None
                 )
-                outer_ra, outer_dec = _pixel_to_sky_deg(ia_res, outer_idx)
+                world_idx = list(outer_idx)
+                if stokes_sel is not None:
+                    world_idx[stokes_sel[0]] = stokes_sel[1]
+                outer_ra, outer_dec = _pixel_to_sky_deg(ia_res, tuple(world_idx))
                 if outer_ra is not None and outer_dec is not None:
                     outer_j2000 = _format_j2000(outer_ra, outer_dec)
-                outer_note = f"max(|{residual.name}|) in 0 < {pb.name} < {pb_level}"
+                outer_note = f"max(|{residual.name}{stokes_tag}|) in 0 < {pb.name} < {pb_level}"
             else:
                 outer_peak_jy = None
                 outer_peak_pb = None
@@ -1146,7 +1319,7 @@ def _full_residual_peak_stats(
     return {
         "residual_full_peak_jy": fmt_field(
             round(full_peak_jy, 9),
-            note=f"max(|{residual.name}|) across all {pb.name} > 0",
+            note=f"max(|{residual.name}{stokes_tag}|) across all {pb.name} > 0",
         ),
         "residual_full_peak_snr": fmt_field(
             round(full_peak_snr, 2) if full_peak_snr is not None else None,
@@ -1363,6 +1536,7 @@ def _in_model_residual_stats(
             pb_pix = np.asarray(ia_pb.getchunk(), dtype=float)
         with open_image(str(residual)) as ia_res:
             res_pix = np.asarray(ia_res.getchunk(), dtype=float)
+            stokes_sel = _stokes_i_selector(ia_res, res_pix.shape)
         with open_image(str(model_path)) as ia_mod:
             mod_pix = np.asarray(ia_mod.getchunk(), dtype=float)
     except Exception as exc:
@@ -1378,8 +1552,14 @@ def _in_model_residual_stats(
         warnings.append(f"In-model residual stats skipped ({reason}).")
         return _unavail(reason)
 
+    if stokes_sel is not None:
+        res_pix = _slice_stokes(res_pix, stokes_sel)
+        pb_bcast = _slice_stokes(pb_bcast, stokes_sel)
+        mod_bcast = _slice_stokes(mod_bcast, stokes_sel)
+
+    stokes_tag = " (Stokes I plane)" if stokes_sel is not None else ""
     casa_calls.append(
-        f"ia.getchunk() on {residual.name} over |{model_path.name}| > 0 where {pb.name} >= {pb_level}"
+        f"ia.getchunk() on {residual.name}{stokes_tag} over |{model_path.name}| > 0 where {pb.name} >= {pb_level}"
     )
     valid = (pb_bcast >= pb_level) & np.isfinite(res_pix) & np.isfinite(mod_bcast)
     in_mod = valid & (np.abs(mod_bcast) > 0.0)
@@ -1404,19 +1584,21 @@ def _in_model_residual_stats(
         cand = _MAD_TO_SIGMA * float(np.median(np.abs(off_vals - off_med)))
         if cand > 0:
             off_rms = cand
-            off_label = f"1.4826 x MAD of {residual.name} where |{model_path.name}| == 0"
+            off_label = (
+                f"1.4826 x MAD of {residual.name}{stokes_tag} where |{model_path.name}| == 0"
+            )
 
     ratio = (in_rms / off_rms) if (off_rms is not None and off_rms > 0) else None
     peak_snr = (in_peak / off_rms) if (off_rms is not None and off_rms > 0) else None
     in_note = (
-        f"RMS (sqrt(mean(x^2))) of {residual.name} on |{model_path.name}| > 0 "
+        f"RMS (sqrt(mean(x^2))) of {residual.name}{stokes_tag} on |{model_path.name}| > 0 "
         f"where {pb.name} >= {pb_level} ({int(in_vals.size)} px)"
     )
     return {
         "residual_in_model_rms_jy": fmt_field(round(in_rms, 9), note=in_note),
         "residual_in_model_peak_jy": fmt_field(
             round(in_peak, 9),
-            note=f"max(|{residual.name}|) on |{model_path.name}| > 0 inside {pb.name} >= {pb_level}",
+            note=f"max(|{residual.name}{stokes_tag}|) on |{model_path.name}| > 0 inside {pb.name} >= {pb_level}",
         ),
         "residual_in_model_peak_snr": fmt_field(
             round(peak_snr, 2) if peak_snr is not None else None,
@@ -1534,10 +1716,19 @@ def run(
         pb_max_val, min_jy_val, extrema_note = _pb_masked_extrema(
             ia, image_path, pb_level, max_val, min_val, casa_calls, warnings, tag="min_jy"
         )
+        # Preserve negative polarized peaks on all-signed multi-Stokes images (e.g. QU, QUV)
+        # without mutating single_stokes (which governs neg_to_peak_note below).
+        peak_stokes = single_stokes
+        if (
+            peak_stokes is None
+            and planes
+            and all(p.get("stokes") in _SIGNED_STOKES for p in planes)
+        ):
+            peak_stokes = planes[0]["stokes"]
         peak_val = _select_peak(
             pb_max_val if pb_max_val is not None else max_val,
             min_jy_val if min_jy_val is not None else min_val,
-            single_stokes,
+            peak_stokes,
         )
         min_jy_note = (
             f"whole-image min ({extrema_note})"
@@ -1662,15 +1853,27 @@ def run(
     }
 
     res_rms, region, why = _residual_rms(image_path, pb_level, casa_calls)
+    res_stokes_tag = " (Stokes I plane)" if region.get("stokes") == "I" else ""
     data["residual_rms_jy"] = fmt_field(
         round(res_rms, 9) if res_rms is not None else None,
         flag="COMPLETE" if res_rms is not None else "UNAVAILABLE",
-        note=why or "1.4826 x MAD of .residual where .pb >= pb_level",
+        note=why or f"1.4826 x MAD of .residual{res_stokes_tag} where .pb >= pb_level",
     )
+    res_dr_peak = peak_val
+    res_dr_note = "peak_jy / residual_rms_jy"
+    if region.get("stokes") == "I" and planes:
+        i_peaks = [
+            float(p["peak_jy"])
+            for p in planes
+            if p.get("stokes") == "I" and p.get("peak_jy") is not None
+        ]
+        if i_peaks:
+            res_dr_peak = max(i_peaks)
+            res_dr_note = "Stokes I peak / residual_rms_jy"
     data["residual_dynamic_range"] = fmt_field(
-        round(abs(peak_val) / res_rms, 1) if res_rms else None,
+        round(abs(res_dr_peak) / res_rms, 1) if res_rms else None,
         flag="COMPLETE" if res_rms else "UNAVAILABLE",
-        note="peak_jy / residual_rms_jy",
+        note=res_dr_note,
     )
     data["rms_region"] = fmt_field(region)
     data["edge_pb_max"] = _edge_pb_max(image_path, casa_calls, warnings)

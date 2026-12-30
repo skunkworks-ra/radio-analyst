@@ -1,50 +1,78 @@
-# 00 — Playbook (stage → next action)
+# 00 -- Playbook (state -> next stage)
 
-## Mandatory 5-Stage E2E Contract (read each stage's file before its write tools)
+## E2E dispatch algorithm
 
-1. **Inspect** -> Read `01-workflow.md` + `01b-workflow-phase2.md`
-2. **Precal** -> Read `10-precal-workflow.md` (`missing_precal_steps == []`)
-3. **Calibrate** (+ Polcal if IQUV) -> Read `07-calibration-execution.md` (+ `09-polcal-execution.md`)
-4. **Postcal target spectrum gate (`next_recommended_step == 'postcal_target_rfi'`)** -> Read `13-postcal-rfi-flagging.md` and run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`; flag with `rflag` only (never clip targets) and re-measure until clean (`chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001`, `spw_rms_ratio < 1.5`)
-5. **Image (`next_recommended_step == 'first_image'`)** -> **MUST Read `11-imaging.md` before calling `ms_tclean`** (never ship an unmasked quick-look or a non-converged/rejected image)
+Unknown state? Call `ms_workflow_status(ms_path, workdir, stokes='IQUV' if
+pol_scope == 'on' else 'I')` (`stokes` defaults to `'I'`, so pass `stokes='IQUV'`
+whenever `precal` `P6` passed the polarization feasibility gate `pol_scope == 'on'`)
+and dispatch on `next_recommended_step` (never skip a stage; read each stage file
+before its write tools).
 
-Find your current state in the left column. Run the right-column tool
-(or read the named skill file for decision tables).
+```
+1. Raw ASDM/SDM dir            -> Read 00b-import.md (M1--M6) -> MS + .flagonline.txt.
+2. Fresh MS (not yet inspected)-> Read 01-workflow.md (I1--I6) + 01b-workflow-phase2.md
+                                  (I7--I12) BEFORE writing intents (so INFERRED roles can
+                                  be cross-checked against scan time shares). The /inspect
+                                  handoff does not replace I1--I12.
+3. Inspection go / precal incomplete (missing_precal_steps != [] or next in
+   {'set_intents', 'apply_preflag', 'generate_priorcals', 'setjy',
+    'initial_bandpass', 'apply_initial_rflag_then_applycal'})
+                               -> Read 10-precal-workflow.md (P1--P11; P3 runs
+                                  ms_set_intents(ms_path, workdir, execute=True) if
+                                  intents are missing) until missing_precal_steps == [].
+4. next in {'delay_bandpass_gain', 'applycal_target'}
+                               -> Read 07-calibration-execution.md (C1--C14) until
+                                  corrected_populated_target == True, then check
+                                  T.coherence (SKILL.md E4) before any imaging.
+5. next in {'polcal', 'applycal_pol_target'} (when P6 passed feasibility: pol_scope == on)
+                               -> Read 09-polcal-execution.md (L1--L8) until
+                                  pol_applied_target == True.
+6. next == 'postcal_target_rfi'-> Run ms_spw_amp_severity and ms_vis_amp_time_stats on
+                                  continuum target CORRECTED_DATA; if T.spectrum or
+                                  T.time_outlier fails, Read
+                                  13-postcal-rfi-flagging.md (R1--R6).
+7. next == 'first_image'       -> Verify T.coherence, T.spectrum and T.time_outlier passed -> Read 11-imaging.md
+                                  (A1--A14) -> Stokes I image.
+8. next == 'selfcal_or_done'   -> Optional: Read 12-selfcal.md (S1--S7, one pass +
+                                  rollback on divergence).
+                                  If pol_scope == on (polcal ran): run 11-imaging.md
+                                  (A1--A14, stokes='IQUV', savemodel='none').
+                                  End: render replay & build report (ledger.md / report).
+9. next starts with 'probe_failed_'
+                               -> STOP and report unreadable MS / missing calibration
+                                  column before running further write steps.
+```
 
 ## Stage transitions
 
 | Current state | Next action |
-|---------------|-------------|
-| Starting from ASDM | Run `/import` (or `ms_sdm_summary` -> `ms_import_asdm(..., execute=False)` -> run -> `ms_verify_import`; split continuum SPWs if mixed line+continuum or setup SPWs exist) |
-| MS imported, no intents | `ms_set_intents(ms_path)` → proceed |
-| MS imported, intents present | Run `/inspect` or read `01-workflow.md` |
-| Phase 1 + 2 inspection done, go decision | Run `/precal` or read `10-precal-workflow.md` |
-| Pre-cal complete (`ms_workflow_status.next_recommended_step == 'delay_bandpass_gain'`, `missing_precal_steps == []`) | Run `/calibrate` or read `07-calibration-execution.md` |
-| Calibration solve done (`next_recommended_step == 'postcal_target_rfi'`, or `'polcal'` for IQUV) | For pol: `/polcal` or read `09-polcal-execution.md`. Then **MUST run `ms_spw_amp_severity(ms_path, datacolumn='CORRECTED_DATA', field=<targets>, workdir=workdir)`** (read `13-postcal-rfi-flagging.md` if elevated: run `ms_apply_rflag` / `/postcal` and re-measure until clean) until `next_recommended_step == 'first_image'` |
-| Target spectrum verified clean (`next_recommended_step == 'first_image'`) | **MUST Read `11-imaging.md` before calling `ms_tclean`**, then run `/image` (`stokes='I'`, followed by `stokes='IQUV'` if polcal ran) |
-| First-pass image done | Read `12-selfcal.md` — one-pass phase selfcal with before/after assessment |
-| Final applycal done, RFI on target/phase cal | Read `13-postcal-rfi-flagging.md` — residual clip on the primaries, per-channel triage on the target |
-
-## Unknown state? Use ms_workflow_status(ms_path, workdir) — it returns a next_recommended_step label.
-
-## Record every step that worked
-
-See `ledger.md`.
+|---|---|
+| Starting from ASDM | Run `/import` or read `00b-import.md` (`M1`--`M6`; split continuum SPWs if mixed line+continuum or setup SPWs exist) |
+| MS imported, not yet inspected | Read `01-workflow.md` + `01b-workflow-phase2.md` and run `I1`--`I12` (before writing intents). `/inspect` only makes the five-line precal handoff; it skips the `T.meta` / `T.ant` stop checks |
+| Phase 1 + 2 inspection done, go decision (including missing intents) | Run `/precal` or read `10-precal-workflow.md` (`P1`--`P11`; `P3` calls `ms_set_intents(ms_path, workdir, execute=True)` when intents are absent) |
+| Pre-cal complete (`next_recommended_step in ('delay_bandpass_gain', 'applycal_target')`, `missing_precal_steps == []`) | Run `/calibrate` or read `07-calibration-execution.md` (`C1`--`C14`) |
+| Calibration solve done (`next_recommended_step == 'postcal_target_rfi'`, or `'polcal'` / `'applycal_pol_target'` when `pol_scope == on`) | When `pol_scope == on`: `/polcal` or read `09-polcal-execution.md` (`L1`--`L8`). Then **MUST check `T.coherence` (`ms_corrected_stats`, `SKILL.md` `E4`) and run `ms_spw_amp_severity` and `ms_vis_amp_time_stats`** on continuum target `CORRECTED_DATA`; if `T.spectrum` fails (`chan_diff_std_over_mad >= 1.5`, `max_spw_chan_diff_std_over_mad >= 1.8`, or `chan_diff_gt10sigma_frac >= 0.001`) or `T.time_outlier` fails (`npts >= 0.25 * median_npts` with `ratio_to_median >= 2.0`), read `13-postcal-rfi-flagging.md` (`R1`--`R6`, `<= 2` `rflag` rounds, `{SURVIVING_SPWS}` triage) until `next_recommended_step == 'first_image'` |
+| Target spectrum measured on every target field (`next_recommended_step == 'first_image'`; verify `T.coherence`, `T.spectrum` and `T.time_outlier` passed) | **MUST Read `11-imaging.md` before calling `ms_tclean`**, then run `/image` (`stokes='I'`, then optional `/selfcal`, then `stokes='IQUV'` continuum if polcal ran) |
+| First-pass Stokes I image done (`next_recommended_step == 'selfcal_or_done'`) | Optional: read `12-selfcal.md` (`S1`--`S7`, one-pass phase selfcal with rollback on divergence) |
+| Final applycal done, RFI on calibrators/target | Read `13-postcal-rfi-flagging.md` (`R1`--`R6` continuum target `rflag`; interactive residual clip on primaries only) |
 
 ## Load skill files on demand
-- 01-workflow.md / 01b-workflow-phase2.md — orientation + instrument sanity
-- 02-orientation.md — band tables, intents, mosaics
-- 03-instrument-sanity.md — array configs, elevation/PA/flag thresholds
-- 04-diagnostic-reasoning.md — report template, go/no-go
-- 05-calibrator-science.md — flux standards, resolved sources
-- 06-failure-modes.md — recovery paths
-- 07-calibration-execution.md — solve sequence (read only when you reach calibration)
-- 07b-gaincal-recovery.md — gaincal recovery trees + escalation (read only when a Step 4b post-flight check fails)
-- 08-pband-specifics.md — VLA P-band
-- 09-polcal-execution.md — polarization
-- 10-precal-workflow.md — pre-calibration pipeline
-- 11-imaging.md — first-pass imaging
-- 12-selfcal.md — single-pass phase selfcal with before/after DR comparison
-- 13-postcal-rfi-flagging.md — residual clip on the primaries only + per-channel triage on the target (no clip on phase cal or target)
 
-Read each file with the Read tool when you reach that stage — do not load everything up front.
+Read each file with `Read` only when you reach that stage (see `ledger.md` for
+automatic `stage_log.jsonl` replay tracking):
+- `00b-import.md` -- raw ASDM/SDM triage, import, and continuum SPW split (`M1`--`M6`)
+- `01-workflow.md` / `01b-workflow-phase2.md` -- Phase 1 orientation (`I1`--`I6`) + Phase 2 instrument sanity (`I7`--`I12`)
+- `02-orientation.md` -- band tables, intents, mosaics
+- `03-instrument-sanity.md` -- array configs, elevation/PA/flag reference
+- `04-diagnostic-reasoning.md` -- report template, go/no-go
+- `05-calibrator-science.md` -- flux standards, resolved sources
+- `06-failure-modes.md` -- recovery paths
+- `07-calibration-execution.md` -- calibration algorithm (`C1`--`C14`)
+- `07b-gaincal-recovery.md` -- gaincal recovery trees (only when a `07` `C8a` or `C13r` check fails)
+- `08-pband-specifics.md` -- VLA P-band
+- `09-polcal-execution.md` -- polarization calibration algorithm (`L1`--`L8`)
+- `09b-polcal-reference.md` -- polarization reference tables (on demand from `09`)
+- `10-precal-workflow.md` -- pre-calibration algorithm (`P1`--`P11`)
+- `11-imaging.md` -- target imaging algorithm (`A1`--`A14`, threshold table)
+- `12-selfcal.md` -- single-pass phase selfcal algorithm (`S1`--`S7`, rollback on divergence)
+- `13-postcal-rfi-flagging.md` -- postcal target RFI flagging algorithm (`R1`--`R6`) + interactive reference

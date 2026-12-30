@@ -72,18 +72,36 @@ def summarize_integration_amplitudes(
     min_npts = int(npts_arr.min())
     max_npts = int(npts_arr.max())
 
-    order = np.argsort(-means)[: max(0, int(top_k))]
+    # Compute per-field baselines so multi-pointing mosaics or multi-target
+    # selections with distinct sky flux densities do not masquerade as time RFI.
+    fids_live = [int(r["field_id"]) for r in live]
+    field_stats: dict[int, tuple[float, float]] = {}
+    for fid in set(fids_live):
+        f_means = np.array([means[i] for i, f in enumerate(fids_live) if f == fid], dtype=float)
+        f_med = float(np.median(f_means))
+        f_mad = float(np.median(np.abs(f_means - f_med)))
+        field_stats[fid] = (f_med, 1.4826 * f_mad)
+
+    ratios = np.array(
+        [
+            (means[i] / field_stats[fids_live[i]][0]) if field_stats[fids_live[i]][0] > 0 else -1.0
+            for i in range(n_live)
+        ],
+        dtype=float,
+    )
+    # Rank by descending per-field ratio_to_median (ties broken by raw amp_mean)
+    order = np.lexsort((-means, -ratios))[: max(0, int(top_k))]
     outliers: list[dict] = []
     for idx in order:
         rec = live[int(idx)]
         mean_val = float(means[int(idx)])
+        fid = int(rec["field_id"])
+        f_med, f_rsig = field_stats[fid]
         npts = int(rec["npts"])
         tot = int(rec["total_pts"])
-        ratio = (mean_val / median_amp) if median_amp > 0 else None
+        ratio = (mean_val / f_med) if f_med > 0 else None
         sigma_above = (
-            (mean_val - median_amp) / robust_sigma
-            if robust_sigma > 0
-            else (0.0 if mean_val == median_amp else None)
+            (mean_val - f_med) / f_rsig if f_rsig > 0 else (0.0 if mean_val == f_med else None)
         )
         t_mjd = float(rec["time_mjd_s"])
         outliers.append(
@@ -91,8 +109,9 @@ def summarize_integration_amplitudes(
                 "time_mjd_s": round(t_mjd, 3),
                 "utc": mjd_seconds_to_utc(t_mjd),
                 "scan": int(rec["scan"]),
-                "field_id": int(rec["field_id"]),
+                "field_id": fid,
                 "field_name": str(rec["field_name"]),
+                "field_median_amp": round(f_med, 6),
                 "amp_mean": round(mean_val, 6),
                 "amp_median": (
                     round(float(rec["amp_median"]), 6)
@@ -289,13 +308,28 @@ def run(
                 }
             )
 
-        # Compute exact amp_median and amp_p95 for the top_k highest-mean integrations.
+        # Compute exact amp_median and amp_p95 for the top_k per-field ratio outliers.
         live_idx = [i for i, r in enumerate(records) if r["npts"] > 0]
         if live_idx and top_k > 0:
             live_means = np.array(
                 [records[i]["sum_amp"] / records[i]["npts"] for i in live_idx], dtype=float
             )
-            top_indices = [live_idx[int(j)] for j in np.argsort(-live_means)[:top_k]]
+            live_fids = [int(records[i]["field_id"]) for i in live_idx]
+            f_meds: dict[int, float] = {}
+            for fid in set(live_fids):
+                f_meds[fid] = float(
+                    np.median([live_means[k] for k, f in enumerate(live_fids) if f == fid])
+                )
+            live_ratios = np.array(
+                [
+                    (live_means[k] / f_meds[live_fids[k]]) if f_meds[live_fids[k]] > 0 else -1.0
+                    for k in range(len(live_idx))
+                ],
+                dtype=float,
+            )
+            top_indices = [
+                live_idx[int(j)] for j in np.lexsort((-live_means, -live_ratios))[:top_k]
+            ]
             for rec_idx in top_indices:
                 rec = records[rec_idx]
                 sc = rec["scan"]

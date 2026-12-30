@@ -451,7 +451,11 @@ class ApplyPreflagInput(BaseModel):
     )
     spw: str = Field(
         default="",
-        description="Optional CASA SPW selection for splitting calibrators.ms (empty = all SPWs).",
+        description=(
+            "Optional whole-SpW selection for calibrators.ms ('2~9', '0,3'; no channel ranges;"
+            " empty = all SpWs). Copied with mstransform(reindex=False) so calibrators.ms"
+            " keeps the full MS SpW IDs and caltables apply to the right SpWs."
+        ),
     )
     do_split: bool = Field(
         default=True,
@@ -507,8 +511,8 @@ class SetjyInput(BaseModel):
         description="Explicit flux map {field: {'fluxdensity': [I,Q,U,V], 'spix': ..., 'reffreq': ...}}.",
     )
     usescratch: bool = Field(
-        default=False,
-        description="False = virtual model; True = physical MODEL_DATA (set True when polcal is in scope).",
+        default=True,
+        description="True (default) = physical MODEL_DATA, needed by ms_verify_model and polcal; False = virtual model.",
     )
     exclude_fields: str = Field(
         default="",
@@ -613,8 +617,10 @@ class PolcalInput(BaseModel):
     field: str = Field(
         ...,
         description=(
-            "Calibrator field from ms_pol_cal_conditions: leakage_calibrator for Df/Df+QU, "
-            "pol_angle_calibrator for Xf (often different fields; never guess from memory)."
+            "Calibrator field from ms_pol_cal_conditions: a verified candidate from "
+            "leakage_cal_candidates for Df/Df+QU (leakage_zero_pol for 'Df', or "
+            "circular-basis >=3 scans and >=30 deg PA spread for 'Df+QU'), or "
+            "pol_angle_calibrator for Xf (never guess from memory)."
         ),
         min_length=1,
     )
@@ -623,8 +629,10 @@ class PolcalInput(BaseModel):
     poltype: str = Field(
         ...,
         description=(
-            "'Df' or 'Df+QU' (use recommended_df_poltype from ms_pol_cal_conditions), "
-            "or 'Xf' (position angle on pol_angle_calibrator)."
+            "'Df' (strictly for effective_role_at_band=='leakage_zero_pol' before Xf), "
+            "'Df+QU' (circular basis, >=3 scans and >=30 deg PA spread for any polarized "
+            "or unknown-pol candidate from leakage_cal_candidates before Xf), or 'Xf' "
+            "(circular-basis position angle on pol_angle_calibrator)."
         ),
     )
     solint: str = Field(default="inf", description="Solution interval (default 'inf').")
@@ -706,6 +714,13 @@ class ApplyInitialRflagInput(BaseModel):
         description=(
             "If False (default), write initial_rflag.py and return. "
             "If True, run the rflag + tfcrop passes in-process."
+        ),
+    )
+    skip_no_model: bool = Field(
+        default=False,
+        description=(
+            "If True, flag nothing and record initial_rflag as skipped_no_model: for a"
+            " bandpass calibrator with only the 1 Jy default model (residual = sky, not RFI)."
         ),
     )
     debug: bool = _debug_field()
@@ -820,12 +835,13 @@ class FlagDataInput(BaseModel):
     description=(
         "Deterministic pre-cal flagging (online + quack + shadow + clip + tfcrop + polarization) "
         "in one flagdata(mode='list') pass; splits calibrators to calibrators.ms when "
-        "do_split=True (default), or flags ms_path in place without splitting when do_split=False."
+        "do_split=True (default), or flags ms_path in place without splitting when do_split=False. "
+        "A rerun first restores the before_preflag flag version, which erases every flag made since."
     ),
     annotations={
         "title": "Apply Pre-Calibration Flags",
         "readOnlyHint": False,
-        "destructiveHint": False,
+        "destructiveHint": True,
         "idempotentHint": False,
         "openWorldHint": False,
     },
@@ -954,8 +970,7 @@ async def ms_setjy(params: SetjyInput) -> ToolResult:
         params.workdir:   Existing directory for setjy.py script.
         params.standard:  Whole-run override; empty (default) resolves per field.
         params.manual_flux: Explicit flux for sources CASA cannot model.
-        params.usescratch: Virtual model (False) or fill MODEL_DATA (True). Set
-                           True when polarization calibration is in scope.
+        params.usescratch: Fill MODEL_DATA (True, default) or virtual model (False).
         params.exclude_fields: Field names to omit (pol-angle cal overlap).
         params.execute:    Generate script only (False) or run setjy in-process (True).
 
@@ -1081,6 +1096,7 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
         params.timecutoff:   tfcrop time deviation threshold (default 4.0).
         params.freqcutoff:   tfcrop frequency deviation threshold (default 4.0).
         params.execute:      Generate scripts only (False) or run in-process (True).
+        params.skip_no_model: Flag nothing; record initial_rflag as skipped_no_model.
 
     Returns:
         JSON with script_path, thresholds, and (if execute=True) flags_applied.
@@ -1095,6 +1111,7 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
         params.timecutoff,
         params.freqcutoff,
         params.execute,
+        params.skip_no_model,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1103,9 +1120,10 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
 @mcp.tool(
     name="ms_postcal_flag",
     description=(
-        "Post-calibration RFI flagging on the phase calibrator and science target. "
+        "Post-calibration RFI flagging of CORRECTED_DATA. "
         "Ordered direct flagdata(action='apply') passes: optional residual clip (only on "
-        "fields with a real MODEL, datacolumn='residual'), then tfcrop + rflag on the kept "
+        "fields with a real MODEL such as primary calibrators, never a science target; "
+        "datacolumn='residual'), then tfcrop + rflag on the kept "
         "SpWs, then a manual flag of the drop-tier SpWs. Field selection accepts names, "
         "wildcards, ids and id ranges; an unmatched token raises."
     ),
@@ -1322,6 +1340,14 @@ class GaincalInput(BaseModel):
         default="",
         description="Science-target fields for SpW-coverage check (required on calibrator-only MS).",
     )
+    uvrange: str = Field(
+        default="",
+        description="UV range for all fields; '' = all baselines.",
+    )
+    uvrange_by_field: dict[str, str] = Field(
+        default_factory=dict,
+        description="{field: uvrange} (ms_field_list warnings); others: all baselines.",
+    )
     execute: bool = Field(
         default=False,
         description="False writes script; True runs in-process.",
@@ -1360,6 +1386,13 @@ class BandpassInput(BaseModel):
     target_fields: str = Field(
         default="",
         description="Target fields for SpW-coverage check (empty infers from intents).",
+    )
+    uvrange: str = Field(
+        default="",
+        description=(
+            "UV range; '' = all baselines. Resolved calibrator: the uvrange in its "
+            "ms_field_list warning."
+        ),
     )
     execute: bool = Field(
         default=False,
@@ -1509,6 +1542,8 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
         params.refant:       Reference antenna.
         params.gaintable:    Prior caltables to apply on-the-fly.
         params.interp:       Interpolation mode per gaintable.
+        params.uvrange:      UV range for the solve (empty = all baselines).
+        params.uvrange_by_field: UV range per field name; other fields use all baselines.
         params.execute:      Generate script only (False) or run in-process (True).
 
     Returns:
@@ -1537,6 +1572,8 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
         params.target_fields,
         params.execute,
         gainfield=params.gainfield or None,
+        uvrange=params.uvrange,
+        uvrange_by_field=params.uvrange_by_field or None,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1546,8 +1583,9 @@ async def ms_gaincal(params: GaincalInput) -> ToolResult:
     name="ms_polcal",
     description=(
         "Polarization solve. Call ms_pol_cal_conditions first for field and poltype "
-        "(leakage_calibrator + recommended_df_poltype for 'Df'/'Df+QU'; "
-        "pol_angle_calibrator for 'Xf'). Xf requires ms_setjy_polcal first."
+        "('Df' strictly on leakage_zero_pol, 'Df+QU' on circular-basis polarized/unknown-pol "
+        "candidates with >=3 scans and >=30 deg PA spread, 'Xf' on pol_angle_calibrator). "
+        "Xf requires ms_setjy_polcal first."
     ),
     annotations={
         "title": "Polarisation Calibration",
@@ -1640,6 +1678,7 @@ async def ms_bandpass(params: BandpassInput) -> ToolResult:
         params.fillgaps:     Fill flagged channels up to this width (default 0).
         params.gaintable:    Prior caltables (include G0 and K).
         params.interp:       Interpolation mode per gaintable.
+        params.uvrange:      UV range for the solve (empty = all baselines).
         params.execute:      Generate script only (False) or run in-process (True).
 
     Returns:
@@ -1664,6 +1703,7 @@ async def ms_bandpass(params: BandpassInput) -> ToolResult:
         params.parang,
         params.target_fields,
         params.execute,
+        uvrange=params.uvrange,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1845,7 +1885,7 @@ class TcleanInput(BaseModel):
     )
     pblimit: float = Field(
         default=-0.1,
-        description="Primary-beam cutoff (default -0.1; use positive e.g. 0.1 on mosaics to blank noisy PB edges).",
+        description="Primary-beam cutoff (default -0.1). Negative keeps pixels outside the cutoff in the image; positive blanks them, so ms_image_stats cannot measure the outer beam. The imaging skill uses -0.01 on mosaics.",
     )
     pbmask: float | None = Field(
         default=None, description="Clean mask PB level when usemask='pb' (None uses abs(pblimit))."
@@ -1942,12 +1982,13 @@ async def ms_tclean(params: TcleanInput) -> ToolResult:
 
     Validates that CORRECTED_DATA exists in the MS. Before imaging targets,
     verify target spectrum cleanliness with ms_spw_amp_severity
-    (chan_diff_std_over_mad, spw_rms_ratio) and flag target RFI first if
-    elevated. Use skill 11-imaging.md to derive parameters (use nsigma=5.0 on
+    (chan_diff_std_over_mad; spw_rms_ratio is a secondary diagnostic) and flag
+    target RFI first if elevated. Use skill 11-imaging.md to derive parameters (use nsigma=5.0 on
     initial unmasked usemask='pb' mtmfs mosaics, then switch to usemask='user'
     with ms_make_mask inside pb_level=0.1; verify .model positivity and handle
     offending outer-PB sources via phasecal inclusion, outlierfile, or standard-
-    gridder baby peeling). Never accept a non-converged run (stopcode=1, 5, or 6).
+    gridder baby peeling). Never accept a non-converged run (stopcode=1, 5, or 6); stopcode=7 (zero mask)
+    is not retried: stop and report.
 
     pbcor=True is always set internally. The generated script cleans up
     any existing image products for this imagename before running, making

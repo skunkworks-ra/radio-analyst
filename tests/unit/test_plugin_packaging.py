@@ -271,14 +271,16 @@ def test_orchestrator_stage_bundles_synced_and_grant_clean():
         "calibrate.md",
         "polcal.md",
         "image.md",
-        "image_iquv.md",
         "postcal.md",
         "selfcal.md",
     }
     for name in referenced:
         assert (bundles_dir / name).is_file(), name
+    # Stage 6 is an IQUV continuum image (bundles/image.md); the cube bundle
+    # stays generated for a standalone cube request.
+    assert (bundles_dir / "image_cube.md").is_file()
 
-    assert (bundles_dir / "image.md").read_text() != (bundles_dir / "image_iquv.md").read_text()
+    assert (bundles_dir / "image.md").read_text() != (bundles_dir / "image_cube.md").read_text()
     cal_bundle = (bundles_dir / "calibrate.md").read_text()
     assert "07b-gaincal-recovery.md" in cal_bundle
     assert "## Recovery Tree 1" not in cal_bundle
@@ -299,7 +301,7 @@ def test_opencode_stage_agent_inlines_its_command(stage):
 )
 def test_excerpts_travel_as_file_paths(stage):
     # The orchestrator sends `SKILL EXCERPT FILE: <path>` lines; the stage command
-    # Reads them and its agent splits its args at the first such line.
+    # Reads them and its agent passes every other line as args.
     orch = (REPO_ROOT / ".claude" / "skills" / "orchestrate" / "SKILL.md").read_text()
     assert "SKILL EXCERPT FILE: <path>" in orch and "SKILL EXCERPTS" not in orch
     command = (REPO_ROOT / ".claude" / "commands" / f"{stage}.md").read_text()
@@ -308,7 +310,7 @@ def test_excerpts_travel_as_file_paths(stage):
     )
     for agent in (REPO_ROOT / "agents", REPO_ROOT / ".opencode" / "agents"):
         body = (agent / f"{stage}-stage.md").read_text()
-        assert "before the first `SKILL EXCERPT FILE:` line" in body.replace("\n", " ")
+        assert "except the `SKILL EXCERPT FILE:` lines" in body.replace("\n", " ")
         assert "SKILL EXCERPTS" not in body
 
 
@@ -340,7 +342,7 @@ def test_section3_command_and_skill_argument_and_grant_fixes():
     assert "applycal_field=bp_field" in precal
 
     calibrate = (REPO_ROOT / ".claude" / "commands" / "calibrate.md").read_text()
-    assert "ms_verify_priorcals(calibrators.ms, workdir)" in calibrate
+    assert "ms_verify_priorcals({CAL_MS}, workdir)" in calibrate
     assert "ms_verify_priorcals(workdir)" not in calibrate
 
     cal_skill = (
@@ -366,8 +368,8 @@ def test_section3_command_and_skill_argument_and_grant_fixes():
     assert "ms_residual_stats" not in img_cmd
 
     orch = (REPO_ROOT / ".claude" / "skills" / "orchestrate" / "SKILL.md").read_text()
-    assert ":123 opacity row" in orch
-    assert "(12:217-224)" in orch
+    assert "T.priorcals" in orch
+    assert "T.improve" in orch
 
 
 def test_all_tools_suppress_output_schema():
@@ -485,8 +487,8 @@ def test_orchestrator_agents_sync_with_skill_grants():
         for t in skill_tools
         if (m := _ORCH_TOOL_RE.match(t)) is not None
     )
-    assert len(want_mcp) == 17
-    assert sum(1 for t in want_mcp if t.startswith("ms-inspect_")) == 15
+    assert len(want_mcp) == 18
+    assert sum(1 for t in want_mcp if t.startswith("ms-inspect_")) == 16
     assert [t for t in want_mcp if not t.startswith("ms-inspect_")] == [
         "ms-create_ms_record_stage_decision",
         "ms-create_ms_report",

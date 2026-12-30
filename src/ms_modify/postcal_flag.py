@@ -306,7 +306,9 @@ def _render_call(kw: dict) -> str:
     return f"flagdata(\n{body},\n)"
 
 
-def _build_script(ms_str: str, flag_calls: list[dict], workdir: str = "") -> str:
+def _build_script(
+    ms_str: str, flag_calls: list[dict], workdir: str = "", field_sel: str = ""
+) -> str:
     from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
 
     call_blocks = "\n\n".join(_render_call(kw) for kw in flag_calls)
@@ -345,7 +347,12 @@ _summary = flagdata(vis={ms_str!r}, mode="summary")
 _flagged = (
     float(_summary["flagged"]) / float(_summary["total"]) if _summary.get("total") else None
 )
-_record_stage({workdir!r}, "postcal_flag", {ms_str!r}, {{"flagged_fraction": _flagged}})
+_record_stage(
+    {workdir!r},
+    "postcal_flag",
+    {ms_str!r},
+    {{"flagged_fraction": _flagged, "field": {field_sel!r}}},
+)
 print("Post-calibration flagging complete.")
 print("Use ms_flag_summary for the flag delta and ms_spw_amp_severity to re-measure.")
 """
@@ -490,7 +497,7 @@ def run(
         freqcutoff,
     )
 
-    script_content = _build_script(ms_str, flag_calls, workdir=str(workdir_path))
+    script_content = _build_script(ms_str, flag_calls, workdir=str(workdir_path), field_sel=field)
     _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
     if _debug:
         warnings.append(debug_mode.note(_debug))
@@ -563,7 +570,12 @@ def run(
 
     from ms_inspect.util.stage_log import record_stage
 
-    record_stage(str(workdir_path), "postcal_flag", ms_str, {"flagged_fraction": flagged_frac})
+    record_stage(
+        str(workdir_path),
+        "postcal_flag",
+        ms_str,
+        {"flagged_fraction": flagged_frac, "field": field},
+    )
     base_data["flags_applied"] = fmt_field(True)
     return response_envelope(
         tool_name=TOOL_NAME,

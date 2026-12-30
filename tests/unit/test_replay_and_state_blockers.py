@@ -956,7 +956,7 @@ class TestFlagBackupsScriptCollisionsAndApplycal:
             / ".claude/skills/radio-interferometry/07-calibration-execution.md"
         ).read_text()
         sec_7b = skill_doc.split("### 7b")[1].split("### 7c")[0]
-        sec_7c = skill_doc.split("### 7c")[1].split("## Post-applycal")[0]
+        sec_7c = skill_doc.split("### 7c")[1].split("## Next stage")[0]
         assert "flagbackup = False" in sec_7b
         assert "flagbackup = True" in sec_7c
 
@@ -977,7 +977,7 @@ class TestPreflagAndWorkflowStatus:
         first_import = next(
             ln for ln in script.splitlines() if ln.startswith("from casatasks import ")
         )
-        assert first_import == "from casatasks import flagdata, flagmanager, split"
+        assert first_import == "from casatasks import flagdata, flagmanager, mstransform, split"
         assert "flagbackup=False" in script
 
         injected = debug_mode.inject(script, {"flagdata": {"timecutoff": 4.0}})
@@ -2604,3 +2604,103 @@ class TestAdversaryRegressions:
         ]
         assert recs[0]["params"]["ref_ant"] == "ea01"
         assert recs[2]["params"]["ref_ant"] == "ea02"
+
+    def test_selfcal_rollback_prunes_quarantined_sc1_and_diverged_applycal(self, tmp_path):
+        wd = tmp_path / "work"
+        wd.mkdir()
+        ms = _make_ms(tmp_path / "obs.ms")
+        gain = _make_caltable(wd / "flux.G")
+        pcal = _make_caltable(wd / "pcal1.g")
+        # First-pass image remains on disk; diverged _sc1 was moved to rejected/.
+        base_img = wd / "src_multiscale.image"
+        base_img.mkdir()
+        rej_dir = wd / "rejected"
+        rej_dir.mkdir()
+        (rej_dir / "src_multiscale_sc1.image").mkdir()
+
+        _append_stage_entries(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(gain)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(base_img),
+                    "params": {
+                        "ms_path": str(ms),
+                        "imagename": str(wd / "src_multiscale"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(pcal),
+                    "params": {
+                        "ms_path": str(ms),
+                        "caltable": str(pcal),
+                        "gaintable": [str(gain)],
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(gain), str(pcal)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(wd / "src_multiscale_sc1.image"),
+                    "params": {
+                        "ms_path": str(ms),
+                        "imagename": str(wd / "src_multiscale_sc1"),
+                        "savemodel": "none",
+                    },
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+                    },
+                    "measurement": {"mode": "restore"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(gain)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+            ],
+        )
+
+        recs = reduction_log.load_effective_records(wd)
+        tools = [r["tool"] for r in recs]
+        # Quarantined _sc1 tclean, flagmanager restore, and diverged pcal1.g applycal are pruned.
+        assert "ms_casa_task:flagmanager" not in tools
+        assert all(
+            str(wd / "src_multiscale_sc1") not in str(r.get("params", {}).get("imagename", ""))
+            for r in recs
+        )
+        apply_gts = [r["params"]["gaintable"] for r in recs if r["tool"] == "ms_applycal"]
+        assert apply_gts
+        assert all(str(pcal) not in gt for gt in apply_gts)

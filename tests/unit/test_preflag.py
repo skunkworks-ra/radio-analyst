@@ -171,7 +171,38 @@ class TestPreflagRun:
         )
 
         script = (workdir / "preflag.py").read_text()
+        # SpW IDs must match the full MS: mstransform with reindex=False, not split.
         assert "spw='1~4'" in script
+        assert "reindex=False" in script
+        assert "split(\n    vis=ms_path" not in script
+        compile(script, "preflag.py", "exec")
+
+    def test_channel_range_spw_is_refused(self, tmp_path):
+        from ms_inspect.exceptions import ComputationError
+        from ms_modify.preflag import run
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+        with pytest.raises(ComputationError, match="whole SpW IDs"):
+            run(
+                ms_path=str(ms_fake),
+                workdir=str(workdir),
+                cal_fields="3C147",
+                spw="0:5~58",
+                execute=False,
+            )
+
+    def test_whole_spw_ids_parses_ids_and_ranges(self):
+        from ms_modify.preflag import _whole_spw_ids
+
+        assert _whole_spw_ids("0,3,5~7") == [0, 3, 5, 6, 7]
+        with pytest.raises(ValueError):
+            _whole_spw_ids("7~5")
+        with pytest.raises(ValueError):
+            _whole_spw_ids("*")
 
     def test_n_flag_commands_in_response(self, tmp_path):
         ms_fake = tmp_path / "fake.ms"

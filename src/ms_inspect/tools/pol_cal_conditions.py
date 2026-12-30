@@ -42,11 +42,12 @@ from ms_inspect.util.pol_calibrators import (
 
 TOOL_NAME = "ms_pol_cal_conditions"
 
-# PA-spread reference levels for the Df+QU (unknown-pol) leakage path only.
+# PA-spread reference levels for the Df+QU leakage path only (any polarized or
+# unknown-pol calibrator solved before Xf, circular basis).
 # Reported as constants, never applied as a gate: PA coverage determines how
 # well constrained a Df+QU solve is, on a continuum, and the consequence of
 # thin coverage is a wider uncertainty on the D-terms, not a failure.
-# Irrelevant to Xf and to known-pol / zero-pol Df, which need no PA coverage.
+# Irrelevant to Xf and to zero-pol Df ('leakage_zero_pol'), which need no PA coverage.
 PA_SPREAD_NRAO_RECOMMENDED_DEG = 60.0
 PA_SPREAD_PRACTICAL_FLOOR_DEG = 30.0
 PA_SPREAD_PROVENANCE = (
@@ -229,10 +230,13 @@ def _df_poltype_from_source_knowledge(role_at_band: str) -> tuple[str | None, st
             "are known to be ~0 and need not be solved for"
         )
     if role_at_band in ("angle_known_pol", "known_pol"):
-        return "Df", (
-            "leakage source has a catalogued polarisation at the observed band "
-            f"(effective_role_at_band='{role_at_band}'), so Q and U come from the "
-            "model rather than the solve"
+        return "Df+QU", (
+            "leakage source is polarized at the observed band "
+            f"(effective_role_at_band='{role_at_band}'); before Xf removes the "
+            "instrumental R-L phase offset X_0, solving D-terms on a polarized "
+            "source requires poltype='Df+QU' (circular basis, with PA coverage) "
+            "so apparent (Q', U') is solved jointly with the D-terms rather than "
+            "leaking into D"
         )
     if role_at_band == "unknown":
         return "Df+QU", (
@@ -285,25 +289,58 @@ def run(ms_path: str) -> dict:
     lat, lon, _height, arr_calls = _read_array_centre(ms_str)
     casa_calls.extend(arr_calls)
 
-    # --- Match fields against pol calibrator catalogue ---
+    # --- Read per-field intents once (for angle-cal ranking and intent fallback) ---
+    field_intents: dict[int, set[str]] = {}
+    try:
+        with open_msmd(ms_str) as msmd:
+            casa_calls.append("msmd.intentsforfield()")
+            for fid in field_ids:
+                try:
+                    field_intents[fid] = set(msmd.intentsforfield(fid))
+                except Exception:
+                    field_intents[fid] = set()
+    except Exception:
+        field_intents = {fid: set() for fid in field_ids}
+
+    # --- Match observed fields against pol calibrator catalogue ---
+    # Skip 0-scan unobserved FIELD rows (VLA SDMs routinely keep unused FIELD
+    # entries; picking one would mask an observed pol calibrator or fail solve).
     angle_cal_entry: PolCalEntry | None = None
     angle_cal_name: str | None = None
     angle_cal_field_id: int | None = None
+    angle_cal_rank: tuple | None = None
 
     leakage_cal_entry: PolCalEntry | None = None
     leakage_cal_field_id: int | None = None
     leakage_cal_name: str | None = None
 
     for fid, fname in zip(field_ids, field_names, strict=False):
+        n_field_scans = len(scan_midpoints.get(fid, []))
+        if n_field_scans == 0:
+            continue
         entry = lookup_pol(fname)
         if entry is None:
             continue
-        if "angle" in entry.role and (
-            angle_cal_entry is None or entry.category < angle_cal_entry.category
-        ):
-            angle_cal_entry = entry
-            angle_cal_name = fname
-            angle_cal_field_id = fid
+        if "angle" in entry.role:
+            entry_props = (
+                pol_properties_at_freq(entry, band_ghz) if not math.isnan(band_ghz) else None
+            )
+            entry_has_angle = entry_props is not None and entry_props.pol_angle_deg is not None
+            intents = field_intents.get(fid, set())
+            has_pol_angle_intent = any("POL_ANGLE" in i for i in intents)
+            rank = (
+                1 if entry_has_angle else 0,
+                -ord(entry.category[0]) if entry.category else -ord("Z"),
+                1 if has_pol_angle_intent else 0,
+                1 if entry.stable_pa else 0,
+                1 if entry.variability_note is None else 0,
+                n_field_scans,
+            )
+            if angle_cal_rank is None or rank > angle_cal_rank:
+                angle_cal_entry = entry
+                angle_cal_name = fname
+                angle_cal_field_id = fid
+                angle_cal_rank = rank
         # A *dedicated* leakage calibrator only: role carries "leakage" and not
         # "angle". Every Category A angle standard also lists "leakage", so
         # accepting the first role match promotes 3C286 the moment it precedes
@@ -316,49 +353,41 @@ def run(ms_path: str) -> dict:
 
     # Do NOT auto-promote the angle cal to leakage cal even if its catalogue
     # role includes "leakage". 3C286 and 3C138 are bookend-observed (1-2 scans)
-    # so their PA spread is almost always thin. The reported leakage calibrator
-    # is the separately identified source; every field's PA spread is enumerated
-    # in leakage_cal_candidates regardless, for the skill to choose from.
-    # The angle cal remains a legitimate Df source through its known model —
-    # that is the skill's call from 09-polcal-execution.md, not a default here.
+    # so their PA spread is almost always thin, and solving Df before Xf on a
+    # polarized source leaks the uncalibrated R-L phase offset into D-terms.
+    # The reported leakage calibrator is the separately identified source;
+    # every field's PA spread is enumerated in leakage_cal_candidates
+    # regardless, for the skill to choose from.
 
     # --- Fallback: use scan intents to identify pol cals not in the catalogue ---
     # msmd.intentsforfield() returns the complete intent set for a field, populated
     # even when per-scan STATE-ID linkage is broken. Use it to rescue pol cal
     # identification when catalogue lookup finds nothing.
     if angle_cal_entry is None or leakage_cal_field_id is None:
-        with open_msmd(ms_str) as msmd:
-            casa_calls.append("msmd.intentsforfield() (pol cal intent fallback)")
-            for fid, fname in zip(field_ids, field_names, strict=False):
-                try:
-                    intents = set(msmd.intentsforfield(fid))
-                except Exception:
-                    intents = set()
-                if not intents:
-                    continue
-                if angle_cal_entry is None and any("POL_ANGLE" in i for i in intents):
-                    # Field has CALIBRATE_POL_ANGLE intent — treat as angle cal.
-                    # Look up in the pol catalogue using a substring match on the name.
-                    entry = lookup_pol(fname)
-                    if entry is not None and "angle" in entry.role:
-                        angle_cal_entry = entry
-                        angle_cal_name = fname
-                        angle_cal_field_id = fid
-                    else:
-                        warnings.append(
-                            f"Field '{fname}' has CALIBRATE_POL_ANGLE intent but is not in "
-                            "the pol calibrator catalogue — pol angle properties unavailable."
-                        )
-                if leakage_cal_field_id is None and any("POL_LEAKAGE" in i for i in intents):
-                    # Field has CALIBRATE_POL_LEAKAGE intent — use as leakage cal.
-                    # leakage_cal_entry stays None (no catalogue properties), but
-                    # PA spread is still computed from scan times.
-                    leakage_cal_field_id = fid
-                    leakage_cal_name = fname
+        for fid, fname in zip(field_ids, field_names, strict=False):
+            if len(scan_midpoints.get(fid, [])) == 0:
+                continue
+            intents = field_intents.get(fid, set())
+            if not intents:
+                continue
+            if angle_cal_entry is None and any("POL_ANGLE" in i for i in intents):
+                entry = lookup_pol(fname)
+                if entry is not None and "angle" in entry.role:
+                    angle_cal_entry = entry
+                    angle_cal_name = fname
+                    angle_cal_field_id = fid
+                else:
                     warnings.append(
-                        f"Leakage calibrator '{fname}' identified from CALIBRATE_POL_LEAKAGE "
-                        "intent; not in catalogue — using PA spread from scan times only."
+                        f"Field '{fname}' has CALIBRATE_POL_ANGLE intent but is not in "
+                        "the pol calibrator catalogue — pol angle properties unavailable."
                     )
+            if leakage_cal_field_id is None and any("POL_LEAKAGE" in i for i in intents):
+                leakage_cal_field_id = fid
+                leakage_cal_name = fname
+                warnings.append(
+                    f"Leakage calibrator '{fname}' identified from CALIBRATE_POL_LEAKAGE "
+                    "intent; not in catalogue — using PA spread from scan times only."
+                )
 
     # --- Pol properties of the angle calibrator at the observed frequency ---
     angle_frac_field = field(None, flag="UNAVAILABLE")
@@ -487,8 +516,10 @@ def run(ms_path: str) -> dict:
                 "Delta computed via astropy sky-frame PA; "
                 "CASA feed-frame differs by -90 deg for ALT-AZ mounts "
                 "but delta is identical in both conventions. "
-                "PA spread bears on the Df+QU (unknown-pol) path only; for a "
-                "zero-pol or known-pol source Q and U come from the model."
+                "PA spread bears on the Df+QU leakage path only (any polarized "
+                "or unknown-pol calibrator solved before Xf, circular basis); "
+                "for a zero-pol source ('leakage_zero_pol', Q=U=0) Df needs no "
+                "PA spread."
             ),
             "n_calibrator_scans": n_cal_scans,
         },
@@ -498,7 +529,7 @@ def run(ms_path: str) -> dict:
         "pa_spread_reference_levels": {
             "nrao_recommended_deg": PA_SPREAD_NRAO_RECOMMENDED_DEG,
             "practical_floor_deg": PA_SPREAD_PRACTICAL_FLOOR_DEG,
-            "applies_to": "Df+QU (unknown-pol) leakage solve only",
+            "applies_to": "Df+QU leakage solve (polarized or unknown-pol before Xf)",
             "provenance": PA_SPREAD_PROVENANCE,
         },
         "pol_cal_data_epoch": POL_DATA_EPOCH,

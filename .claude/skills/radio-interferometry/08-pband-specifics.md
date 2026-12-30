@@ -14,20 +14,16 @@ Applies to VLA P-band (224--480 MHz) continuum observations in any configuration
 
 ## Flux density calibration at P-band
 
-**Use `standard='Scaife-Heald 2012'`** for all VLA P-band flux calibration.
-
-Perley-Butler 2017 does not include a P-band model for the standard VLA flux
-calibrators. Using it at P-band will silently apply an incorrect flux scale.
+Pre-calibration (`10-precal-workflow.md` `P7` / Step 4) sets the flux model
+automatically from `util/calibrators.py` without passing `standard=` or
+`model=` (`Perley-Butler 2017` is valid down to `50 MHz` in CASA 6.7 for
+3C147, 3C286, 3C48, and 3C138; `Scaife-Heald 2012` applies to low-band
+standards without PB17 coverage). Never import or call raw CASA `setjy` in bash.
 
 Standard P-band flux calibrators:
-- **3C147** — recommended; well-modelled in Scaife-Heald 2012
-- **3C286** — usable; less preferred at P-band due to extended structure
-- **3C48** — usable
-
-CASA call:
-```python
-setjy(vis=vis, field=bpcal_field, standard='Scaife-Heald 2012', usescratch=True)
-```
+- **3C147** -- recommended; bright and compact at P-band
+- **3C286** -- usable; check `ms_field_list` `uvrange` warnings for extended structure
+- **3C48** -- usable; check `ms_field_list` `uvrange` warnings
 
 ---
 
@@ -96,16 +92,12 @@ for a specific antenna, that antenna may have a cable or connector problem.
 
 ## Hanning smoothing recommendation
 
-Narrow RFI spikes cause Gibbs ringing in adjacent channels. Hanning smoothing
-suppresses this before calibration. For the 16-SPW P-band setup, apply
-Hanning smoothing to SPWs 0–15 before beginning the calibration sequence:
-
-```python
-hanningsmooth(vis=rawvis, outputvis=msdata, datacolumn='data', spw='0~15')
-```
-
-Note: after Hanning smoothing, spectral resolution is halved (effective channel
-width doubles). This is acceptable for continuum P-band work.
+Narrow RFI spikes can cause Gibbs ringing in adjacent channels. If strong
+Gibbs ringing is confirmed in inspection spectra, Hanning smoothing suppresses
+it at the cost of halving spectral resolution (effective channel width doubles,
+acceptable for continuum P-band work). Do **not** run raw `hanningsmooth` in
+bash (Tool Authority); escalate to the user or invoke `ms_casa_task`
+(`task_name='hanningsmooth'`) only with explicit approval before precal.
 
 ---
 
@@ -140,6 +132,6 @@ and `minsnr=3.0` for gain calibration.
 Prefer a mid-array antenna with:
 - No known RFI sensitivity issues
 - Stable gain solutions in the initial phase solve
-- Low flag fraction from `ms_antenna_flag_fraction`
+- Low flag fraction from `ms_flag_summary` (`per_antenna`)
 
 Use the `ms_refant` recommendation unless it has a flag fraction > 20%.

@@ -264,7 +264,8 @@ def run(
                 "antenna": ant_names[ant_idx],
                 "distance_from_centre_m": round(float(geo_distances[ant_idx]), 2),
                 "geo_score": round(float(geo_scores[ant_idx]), 4),
-                "flag_score": round(float(flag_scores[ant_idx]), 4),
+                # null, not 0.0: 0.0 means 100% flagged, null means not measured
+                "flag_score": round(float(flag_scores[ant_idx]), 4) if use_flagging else None,
                 "combined_score": round(float(combined[ant_idx]), 4),
                 "rank": rank_idx + 1,
                 "flag_row": bool(flag_row[ant_idx]),

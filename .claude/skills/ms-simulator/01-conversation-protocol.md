@@ -1,90 +1,74 @@
-# 01 — Conversation Protocol
+# 01 -- Conversation Protocol
 
-How to gather simulation parameters from the user and resolve ambiguity.
+Elicitation, defaulting, and confirmation algorithm (`SIM1`--`SIM2`).
 
-## Required vs optional parameters
+## Elicitation algorithm
 
-**Must be known before generating code** (ask if not stated or inferable):
+```
+P1  Extract every explicitly stated parameter from the user's message against the Required and Default tables.
+P2  Classify each missing Required parameter:
+      - If a clear scientific ambiguity exists (e.g., "simulate a VLA observation" with no band or source) ->
+        group ALL genuinely missing required items into ONE short plain-text question (<= T.max_ask_turns).
+      - If the user asks for a generic test ("simple VLA test MS") -> fill sensible defaults, state them in the
+        parameter summary, and do not stall with extra questions.
+P3  Fill every unspecified optional parameter from the Default table.
+      - Match feed basis and Stokes products to the telescope (VLA/uGMRT: RR LL; MeerKAT: XX YY).
+      - If user requests polarization calibration or D-term leakage -> upgrade Stokes to full-pol (4 products).
+      - Never default to /tmp for persistent work; default output path to ./sim_<telescope>_<band>.ms unless the
+        user supplies a path or directory.
+P4  Check physics / realism flags against the Pushback table; warn once if triggered (e.g., size > 1 GB,
+    source below horizon for observatory latitude, wrong feed basis, or disabled sm.setbandpass).
+P5  Print the compact Parameter summary below.
+      - If user said "just do it" / "go ahead" -> proceed straight to SIM3 without waiting.
+      - Otherwise wait for confirmation before writing or running the script.
+```
 
-| Parameter | Example user input | What you need |
-|-----------|--------------------|---------------|
-| Telescope / array | "VLA", "MeerKAT", "custom 10-element array" | Name or antenna positions |
-| Array config | "B-config", "compact" | Config file or description |
-| Observing band / frequency | "L-band", "1.4 GHz", "Band 3" | Center frequency |
-| Target source(s) | "3C286", "a 1 Jy point source at J2000 12h30m +40d" | Name or coordinates + flux |
+## Parameters
 
-**Default if not stated** (do not ask — use the default and mention it):
+### Required (ask only if ambiguous)
 
-| Parameter | Default | Rationale |
-|-----------|---------|-----------|
-| Integration time | 10s | Typical VLA/MeerKAT correlator dump |
-| Total duration | 1h | Enough for reasonable UV coverage |
-| Number of channels | 64 | Light enough for quick simulation |
-| Channel width | 1 MHz | Standard continuum-like channel |
-| Polarization | `RR LL` (VLA/uGMRT) or `XX YY` (MeerKAT) | Telescope convention |
-| Hour angle range | -0.5h to +0.5h (for 1h) | Symmetric about transit |
-| Noise | simplenoise 0.1 Jy | Quick, physically plausible |
-| Calibration errors | None | Clean simulation unless requested |
-| Output path | `/tmp/sim_<telescope>_<band>.ms` | Temporary, easy to find |
+| Parameter | Why it matters | Default if user says "generic / simple test" |
+|---|---|---|
+| Telescope / array | Sets antenna positions, dish diameter, feed basis, latitude | VLA C-config |
+| Frequency / band | Sets wavelength, resolution, SEFD, primary beam | L-band (`1.5 GHz`) |
+| Sky model | Point source, calibrator, Gaussian, or multi-source field | `1 Jy` point source at phase center |
 
-## Elicitation strategy
+### Defaulted (fill silently, show in summary)
 
-1. **Parse first.** Extract everything you can from the user's message before
-   asking anything. Users often pack multiple parameters into one sentence.
-
-2. **Confirm, don't interrogate.** If you can infer most parameters, present
-   your plan as a summary and ask "Does this look right?" rather than asking
-   one question at a time.
-
-3. **Band implies frequency.** If the user says "L-band", you know 1-2 GHz.
-   Pick the band center (1.5 GHz for VLA L-band). See 02-antenna-configs.md
-   for telescope-specific band tables.
-
-4. **Calibrator names imply coordinates.** "3C286" → J2000 13h31m08.3s +30d30m33s,
-   known flux density. Use the catalogued position; do not ask for coordinates.
-
-5. **"Simple" or "basic" means minimal.** One field, one SPW, point source,
-   no corruption. Get the MS created fast.
-
-6. **"Realistic" means corruption.** Add thermal noise at a physically
-   motivated level (tsys-atm mode) plus modest gain errors.
+| Parameter | Default | Override when |
+|---|---|---|
+| Observation duration | `1 hour` (`-0.5h` to `+0.5h` around transit) | User gives duration, HA range, or scan cadence |
+| Integration time | `10 s` | User gives dump time, or size `> 1 GB` |
+| Channels | `64` channels (`1 MHz` width for L/P/UHF; `2 MHz` for S/C/X/Ku/K/Ka/Q) | User specifies continuum/spectral-line setup |
+| Polarization | Dual parallel (`RR LL` for VLA/uGMRT; `XX YY` for MeerKAT) | User asks for full-pol / polarization calibration / leakage |
+| Thermal noise | `simplenoise` matching band radiometer SEFD (`~0.1 Jy` default) | User asks for noiseless, explicit sigma, or `tsys-atm` |
+| Calibration errors | None | User asks for "realistic" or names gain / leakage / bandpass / trop |
+| Reference date | `2026/01/01/00:00:00` UTC | User specifies date/epoch |
+| Source coordinates | Overhead at observatory (`Dec ~ +34 deg` VLA, `-30 deg` MeerKAT, `+19 deg` uGMRT) | User gives source name or RA/Dec |
+| Output path | `./sim_<telescope>_<band>.ms` (in current working directory) | User specifies output path |
 
 ## Parameter summary template
 
-Before generating code, present this to the user:
+Show before generating code (unless user asked to run immediately):
 
-```
-Simulation plan:
-  Telescope:      VLA (B-config)
-  Frequency:      1.5 GHz (L-band), 64 ch x 1 MHz
-  Polarization:   RR LL
-  Field(s):       3C286 (J2000 13h31m08.3s +30d30m33s)
-  Duration:       1h (HA -0.5h to +0.5h)
-  Integration:    10s
-  Sky model:      Point source, 14.9 Jy (L-band PB2017)
-  Noise:          simplenoise 0.1 Jy
-  Corruption:     None
-  Output:         /tmp/sim_vla_lband.ms
+```text
+Simulation Plan:
+  Array:        <Telescope> <Config> (<N_ant> antennas, <D> m, <feed>)
+  Frequency:    <band> (<freq_start> - <freq_end>, <n_chan> x <df>, <stokes>)
+  Sources:      <name> (<RA>, <Dec>, <flux> Jy, <shape>, intent=<obs_mode>)
+  Schedule:     <duration> (<start> to <stop>), integration <t_int>, <usehourangle mode>
+  Corruption:   <thermal noise mode/level>; <optional errors or none>
+  Est. size:    <MB/GB> (<N_bl> baselines x <N_chan> ch x <N_pol> pol x <N_time> dumps)
+  Output:       <ms_path> (script: <script_path>)
 ```
 
-Wait for confirmation before executing. If the user says "just do it" or
-similar, skip the confirmation step.
+## Pushback triggers
 
-## Multiple fields / scans
-
-If the user describes a typical VLA schedule (flux cal + phase cal + target):
-
-- Create all three fields with `sm.setfield`
-- Call `sm.observe` for each scan segment with appropriate HA ranges
-- Typical schedule: flux cal 5 min → target 20 min → phase cal 2 min → repeat
-- Assign correct intents if the user mentions them (CALIBRATE_FLUX, etc.)
-
-## When to push back
-
-- **Unreasonable parameters**: 10000 channels with 1s integration for 12 hours
-  will produce a huge MS. Warn about size and suggest alternatives.
-- **Contradictory inputs**: "VLA D-config with 30 km baselines" — explain why
-  this is inconsistent and ask which they want.
-- **Missing telescope for custom array**: If the user wants a custom array,
-  you need either antenna positions or a description (N antennas, max baseline,
-  arrangement pattern) to generate positions.
+| Condition | Action |
+|---|---|
+| `bytes > 1 GB` (`N_bl * N_chan * N_pol * N_time * 16`) | Warn about disk/runtime; offer longer integration time, fewer channels, or shorter track. |
+| Source never rises (`\|Dec - lat\| >= 90 deg`, e.g., `Dec = -60 deg` at VLA `lat = +34 deg`) | Flag unreachable elevation; suggest visible declination or southern array (MeerKAT). |
+| `VLA` + linear feeds (`XX YY`) or `MeerKAT` + circular feeds (`RR LL`) | Note native feed mismatch; confirm whether intentional or switch to native basis. |
+| Multiple sources separated by `> 1 h` in RA | Note that `usehourangle=True` puts the second source at wrong HA/elevation; use `usehourangle=False` with per-source transit offsets (`05-execution.md`). |
+| Bandpass corruption requested | Note that `sm.setbandpass()` is disabled in CASA 6.7; confirm injecting per-antenna/channel bandpass directly on `DATA` via `casatools.table`. |
+| Unfamiliar custom array with no observatory coordinates | Ask for reference lat/lon/altitude or default to VLA site and state the assumption. |

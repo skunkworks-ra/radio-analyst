@@ -424,3 +424,13 @@ class TestWholeRunOverride:
     def test_default_is_per_field_not_override(self, tmp_path):
         result, _ = self._run(tmp_path, ["3C286"], [(1.0, 2.0)])
         assert result["data"]["standard_mode"] == "per_field"
+
+
+def test_server_usescratch_default_matches_tool():
+    import inspect
+
+    from ms_modify import setjy
+    from ms_modify.server import SetjyInput
+
+    tool_default = inspect.signature(setjy.run).parameters["usescratch"].default
+    assert SetjyInput.model_fields["usescratch"].default is tool_default is True

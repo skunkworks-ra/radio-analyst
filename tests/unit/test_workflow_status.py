@@ -35,6 +35,17 @@ def fake_ms(tmp_path):
     return ms, workdir
 
 
+_REAL_PROBE = workflow_status._probe_target_fields
+
+
+@pytest.fixture(autouse=True)
+def _target_fields(monkeypatch):
+    """Fake MSes have no FIELD table for msmd: one calibrator and one target, 'T'."""
+    monkeypatch.setattr(
+        workflow_status, "_probe_target_fields", lambda _ms: (["J1331+3030", "T"], {1}, None, None)
+    )
+
+
 def _run(ms, workdir, stokes="I"):
     return workflow_status.run(str(ms), str(workdir), stokes)
 
@@ -394,7 +405,11 @@ def _dterms(workdir, poltype="Df"):
     _log(workdir, "polcal", product="/w/dterms.D", measurement={"poltype": poltype})
 
 
-def _pol_apply(workdir, ms, pol_types=("Kcross", "Df")):
+def _xf(workdir):
+    _log(workdir, "polcal", product="/w/polangle.X", measurement={"poltype": "Xf"})
+
+
+def _pol_apply(workdir, ms, pol_types=("Kcross", "Df", "Xf")):
     _log(
         workdir,
         "applycal",
@@ -432,7 +447,12 @@ def test_postcal_target_rfi_advances_to_first_image_only_after_applycal(fake_ms,
     assert data["next_recommended_step"] == "postcal_target_rfi"
 
     # CORRECTED_DATA spectrum check on target MS advances to first_image.
-    _log(workdir, "spw_amp_severity", product=str(ms), measurement={"datacolumn": "CORRECTED_DATA"})
+    _log(
+        workdir,
+        "spw_amp_severity",
+        product=str(ms),
+        measurement={"datacolumn": "CORRECTED_DATA", "field": "T"},
+    )
     data2 = _run(ms, workdir)["data"]
     assert data2["target_spectrum_checked"]["value"] is True
     assert data2["next_recommended_step"] == "first_image"
@@ -441,7 +461,7 @@ def test_postcal_target_rfi_advances_to_first_image_only_after_applycal(fake_ms,
 def test_postcal_flag_or_rflag_on_target_also_advances_to_first_image(fake_ms, monkeypatch):
     ms, workdir = fake_ms
     _stokes_i_done(ms, workdir, monkeypatch)
-    _log(workdir, "postcal_flag", product=str(ms))
+    _log(workdir, "postcal_flag", product=str(ms), measurement={"field": "T"})
     data = _run(ms, workdir)["data"]
     assert data["target_spectrum_checked"]["value"] is True
     assert data["next_recommended_step"] == "first_image"
@@ -501,7 +521,7 @@ def test_stokes_i_apply_matches_target_through_symlink(fake_ms, monkeypatch, tmp
         workdir,
         "applycal",
         product=str(link),
-        measurement={"field": "3C391 C1", "corrected_data": True, "parang": True, "pol_types": []},
+        measurement={"field": "T", "corrected_data": True, "parang": True, "pol_types": []},
     )
     data = _run(ms, workdir)["data"]
     assert data["corrected_populated_target"]["value"] is True
@@ -518,11 +538,15 @@ def test_iquv_with_no_pol_solve_asks_for_polcal(fake_ms, monkeypatch):
     assert data["pol_applied_target"]["value"] is False
 
 
-def test_iquv_needs_both_kcross_and_dterms(fake_ms, monkeypatch):
+def test_iquv_needs_kcross_dterms_and_xf(fake_ms, monkeypatch):
     ms, workdir = fake_ms
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "polcal"
+    _dterms(workdir, "Df+QU")
+    data = _run(ms, workdir, "IQUV")["data"]
+    assert data["polcal_solves_completed"] == ["Kcross", "Df"]
+    assert data["next_recommended_step"] == "polcal"
 
 
 def test_iquv_with_solves_asks_for_the_pol_apply(fake_ms, monkeypatch):
@@ -530,8 +554,9 @@ def test_iquv_with_solves_asks_for_the_pol_apply(fake_ms, monkeypatch):
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir, "Df+QU")
+    _xf(workdir)
     data = _run(ms, workdir, "IQUV")["data"]
-    assert data["polcal_solves_completed"] == ["Kcross", "Df"]
+    assert data["polcal_solves_completed"] == ["Kcross", "Df", "Xf"]
     assert data["next_recommended_step"] == "applycal_pol_target"
 
 
@@ -540,11 +565,17 @@ def test_iquv_pol_apply_on_the_target_reaches_first_image(fake_ms, monkeypatch):
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
+    _xf(workdir)
     _pol_apply(workdir, ms)
     data = _run(ms, workdir, "IQUV")["data"]
     assert data["pol_applied_target"]["value"] is True
     assert data["next_recommended_step"] == "postcal_target_rfi"
-    _log(workdir, "spw_amp_severity", product=str(ms), measurement={"datacolumn": "CORRECTED_DATA"})
+    _log(
+        workdir,
+        "spw_amp_severity",
+        product=str(ms),
+        measurement={"datacolumn": "CORRECTED_DATA", "field": "T"},
+    )
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "first_image"
 
 
@@ -553,6 +584,7 @@ def test_iquv_pol_apply_on_calibrators_ms_does_not_count(fake_ms, monkeypatch):
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
+    _xf(workdir)
     _pol_apply(workdir, workdir / "calibrators.ms")
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
 
@@ -562,27 +594,31 @@ def test_iquv_pol_apply_matches_the_target_through_a_symlink(fake_ms, monkeypatc
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
+    _xf(workdir)
     link = tmp_path / "link.ms"
     link.symlink_to(ms)
     _pol_apply(workdir, link)
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "postcal_target_rfi"
 
 
-def test_iquv_apply_without_dterms_table_does_not_count(fake_ms, monkeypatch):
+def test_iquv_apply_without_dterms_or_xf_table_does_not_count(fake_ms, monkeypatch):
     ms, workdir = fake_ms
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
+    _xf(workdir)
     _pol_apply(workdir, ms, pol_types=("Kcross",))
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
+    _pol_apply(workdir, ms, pol_types=("Kcross", "Df"))
     assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
 
 
-def test_iquv_xf_is_reported_but_not_required(fake_ms, monkeypatch):
+def test_iquv_xf_is_required_in_solves_and_applycal(fake_ms, monkeypatch):
     ms, workdir = fake_ms
     _stokes_i_done(ms, workdir, monkeypatch)
     _kcross(workdir)
     _dterms(workdir)
-    _log(workdir, "polcal", product="/w/polangle.X", measurement={"poltype": "Xf"})
+    _xf(workdir)
     _pol_apply(workdir, ms, pol_types=("Kcross", "Df", "Xf"))
     data = _run(ms, workdir, "IQUV")["data"]
     assert data["polcal_solves_completed"] == ["Kcross", "Df", "Xf"]
@@ -705,3 +741,473 @@ def test_inplace_preflag_reports_probe_failed_corrected_target_when_main_unreada
     res = _run(ms, workdir)
     assert res["data"]["next_recommended_step"] == "probe_failed_corrected_target"
     assert res["data"]["corrected_populated_target"]["flag"] == "UNAVAILABLE"
+
+
+# ---------------------------------------------------------------------------
+# Target steps count by field (calibrator-only applies do not satisfy them)
+# ---------------------------------------------------------------------------
+
+
+def _solved(ms, workdir, monkeypatch):
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(workdir, "gaincal", product="/w/delay.K", measurement={"gaintype": "K"})
+    _log(workdir, "bandpass", "fluxscale")
+
+
+def _apply(workdir, ms, fld, pol_types=()):
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": fld,
+            "corrected_data": True,
+            "parang": True,
+            "pol_types": list(pol_types),
+        },
+    )
+
+
+def test_calibrator_only_applycal_on_full_ms_does_not_satisfy_target(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "J1331+3030")
+    data = _run(ms, workdir)["data"]
+    assert data["next_recommended_step"] == "applycal_target"
+    assert data["target_applied_all_fields"]["value"] is False
+    assert data["target_fields"]["value"] == ["T"]
+    _apply(workdir, ms, "T")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_mosaic_target_needs_every_pointing_applied(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (["CAL", "P1", "P2", "P3"], {1, 2, 3}, None, None),
+    )
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "P1,P2")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "applycal_target"
+    _apply(workdir, ms, "3")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_empty_field_selection_covers_every_field(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_unmatched_field_selection_does_not_count_and_warns(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "NOPE")
+    res = _run(ms, workdir)
+    assert res["data"]["next_recommended_step"] == "applycal_target"
+    assert any("matches no field" in w for w in res["warnings"])
+
+
+def test_target_field_probe_failure_stops_visibly(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (None, None, "RuntimeError: locked", None),
+    )
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "T")
+    res = _run(ms, workdir)
+    assert res["data"]["next_recommended_step"] == "probe_failed_target_fields"
+    assert res["data"]["target_fields"]["flag"] == "UNAVAILABLE"
+    assert res["completeness_summary"] == "UNAVAILABLE"
+
+
+def test_postcal_check_on_a_calibrator_field_does_not_satisfy_target(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "T")
+    _log(
+        workdir,
+        "spw_amp_severity",
+        product=str(ms),
+        measurement={"datacolumn": "CORRECTED_DATA", "field": "J1331+3030"},
+    )
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+    _log(workdir, "rflag", product=str(ms), measurement={"field": "T"})
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "first_image"
+
+
+def test_postcal_line_without_field_does_not_count_and_warns(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "T")
+    _log(workdir, "rflag", product=str(ms), measurement={"flagged_fraction": 0.01})
+    res = _run(ms, workdir)
+    assert res["data"]["next_recommended_step"] == "postcal_target_rfi"
+    assert any("do not record the field" in w for w in res["warnings"])
+
+
+def test_iquv_pol_apply_on_calibrator_field_only_does_not_count(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "T")
+    _kcross(workdir)
+    _dterms(workdir)
+    _xf(workdir)
+    _apply(workdir, ms, "J1331+3030", pol_types=("Kcross", "Df", "Xf"))
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
+    _apply(workdir, ms, "T", pol_types=("Kcross", "Df", "Xf"))
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_corrected_column_after_calibrator_only_apply_is_not_target_corrected(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "J1331+3030")
+    corrected = _run(ms, workdir)["data"]["corrected_populated_target"]
+    assert corrected["value"] is False
+    assert corrected["flag"] == "PARTIAL"
+    _apply(workdir, ms, "T")
+    corrected = _run(ms, workdir)["data"]["corrected_populated_target"]
+    assert corrected == {"value": True, "flag": "COMPLETE"} or (
+        corrected["value"] is True and corrected["flag"] == "COMPLETE"
+    )
+
+
+def test_calibrator_reapply_after_postcal_does_not_reset_the_check(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _apply(workdir, ms, "T")
+    _log(workdir, "rflag", product=str(ms), measurement={"field": "T"})
+    _apply(workdir, ms, "J1331+3030")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "first_image"
+    # A new apply on the target does reset it.
+    _apply(workdir, ms, "T")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_no_target_intent_fallback_is_tagged_inferred(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (["A", "B"], {0, 1}, None, "no intent containing TARGET in the MS"),
+    )
+    _solved(ms, workdir, monkeypatch)
+    data = _run(ms, workdir)["data"]
+    assert data["target_fields"]["flag"] == "INFERRED"
+    assert data["target_fields"]["value"] == ["A", "B"]
+
+
+def test_probe_failure_marks_target_applied_unavailable(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    monkeypatch.setattr(
+        workflow_status, "_probe_target_fields", lambda _ms: (None, None, "RuntimeError: x", None)
+    )
+    _solved(ms, workdir, monkeypatch)
+    data = _run(ms, workdir)["data"]
+    assert data["target_applied_all_fields"]["flag"] == "UNAVAILABLE"
+    assert data["target_spectrum_checked"]["flag"] == "UNAVAILABLE"
+
+
+def test_real_probe_reads_target_intent_from_a_casa_ms(real_ms_calibrated):
+    """The fixture MS carries a TARGET intent on J1331+3030 only."""
+    names, ids, err, note = _REAL_PROBE(real_ms_calibrated)
+    assert err is None and note is None
+    assert [names[i] for i in sorted(ids)] == ["J1331+3030"]
+
+
+def test_initial_rflag_mode_reports_the_recorded_skip(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    assert _run(ms, workdir)["data"]["initial_rflag_mode"] == "flagged"
+    _log(
+        workdir,
+        "initial_rflag",
+        product=str(workdir / "calibrators.ms"),
+        measurement={"mode": "skipped_no_model", "field": "J1331+3030"},
+    )
+    data = _run(ms, workdir)["data"]
+    assert data["initial_rflag_mode"] == "skipped_no_model"
+    assert "initial_rflag" not in data["missing_precal_steps"]
+
+
+def test_single_calibrator_ms_advances_without_fluxscale_after_ap_gain(fake_ms, monkeypatch):
+    """A single-calibrator MS has no transfer calibrator for fluxscale. It stays at
+    delay_bandpass_gain through G0/K/B, then advances cleanly after gaincal(G, ap)."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(
+        workdir,
+        "gaincal",
+        product="/w/initial_phase.G0",
+        measurement={"gaintype": "G", "calmode": "p"},
+    )
+    _log(workdir, "gaincal", product="/w/delay.K", measurement={"gaintype": "K", "calmode": "p"})
+    _log(workdir, "bandpass", product="/w/bandpass.B")
+
+    before_g = _run(ms, workdir)["data"]
+    assert before_g["fluxscale_required"]["value"] is False
+    assert before_g["next_recommended_step"] == "delay_bandpass_gain"
+
+    _log(workdir, "gaincal", product="/w/gain.G", measurement={"gaintype": "G", "calmode": "ap"})
+    after_g = _run(ms, workdir)["data"]
+    assert after_g["fluxscale_required"]["value"] is False
+    assert after_g["next_recommended_step"] == "applycal_target"
+
+    _apply(workdir, ms, "T")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "polcal"
+
+
+def test_multi_calibrator_ms_still_requires_fluxscale(fake_ms, monkeypatch):
+    """With 2+ calibrators, gaincal(G, ap) + bandpass without fluxscale stays at delay_bandpass_gain."""
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (["3C286", "J0319+4130", "3C391"], {2}, None, None),
+    )
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(workdir, "gaincal", product="/w/gain.G", measurement={"gaintype": "G", "calmode": "ap"})
+    _log(workdir, "bandpass", product="/w/bandpass.B")
+
+    before_fs = _run(ms, workdir)["data"]
+    assert before_fs["fluxscale_required"]["value"] is True
+    assert before_fs["next_recommended_step"] == "delay_bandpass_gain"
+
+    _log(workdir, "fluxscale", product="/w/gain.fluxscaled")
+    after_fs = _run(ms, workdir)["data"]
+    assert after_fs["next_recommended_step"] == "applycal_target"
+
+
+def test_calonly_apply_and_flagmanager_restore_do_not_mark_target_complete(fake_ms, monkeypatch):
+    """Interim applymode='calonly' must not advance past applycal_target, and
+    flagmanager(mode='restore') must reset prior target applycal coverage."""
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "corrected_data": True,
+            "parang": True,
+            "applymode": "calonly",
+            "pol_types": [],
+        },
+    )
+    res_calonly = _run(ms, workdir)["data"]
+    assert res_calonly["target_applied_all_fields"]["value"] is False
+    assert res_calonly["next_recommended_step"] == "applycal_target"
+
+    _apply(workdir, ms, "T")
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "postcal_target_rfi"
+
+    _log(
+        workdir,
+        "ms_casa_task:flagmanager",
+        product=str(ms),
+        measurement={
+            "modifies_in_place": [str(ms)],
+            "mode": "restore",
+            "versionname": "applycal_1",
+        },
+    )
+    res_restored = _run(ms, workdir)["data"]
+    assert res_restored["target_applied_all_fields"]["value"] is False
+    assert res_restored["next_recommended_step"] == "applycal_target"
+
+
+def test_single_calibrator_duplicate_field_ids_and_failed_retry_invalidation(fake_ms, monkeypatch):
+    """Duplicate FIELD_IDs sharing one calibrator name count as 1 calibrator, and
+    a failed retry (exists=False) invalidates an earlier gain.G success."""
+    import json
+
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+    ms, workdir = fake_ms
+    (ms / "STATE").mkdir()
+    cal_ms = workdir / "calibrators.ms"
+    cal_ms.mkdir()
+    (cal_ms / "table.info").write_text("Type = Measurement Set\n")
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (["3C286", "3C286", "T"], {2}, None, None),
+    )
+    monkeypatch.setattr(
+        workflow_status, "open_table", _fake_main_table(colnames=["DATA", "CORRECTED_DATA"])
+    )
+    _log(workdir, "set_intents", "preflag", "priorcals", "initial_bandpass", "initial_rflag")
+    _log(workdir, "bandpass", product="/w/bandpass.B")
+    _log(workdir, "gaincal", product="/w/gain.G", measurement={"gaintype": "G", "calmode": "ap"})
+
+    r1 = _run(ms, workdir)["data"]
+    assert r1["fluxscale_required"]["value"] is False
+    assert r1["next_recommended_step"] == "applycal_target"
+
+    # A later failed retry on /w/gain.G invalidates the earlier success.
+    with open(workdir / STAGE_LOG_NAME, "a") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "stage": "gaincal",
+                    "product": "/w/gain.G",
+                    "exists": False,
+                    "measurement": {"gaintype": "G", "calmode": "ap"},
+                }
+            )
+            + "\n"
+        )
+    r2 = _run(ms, workdir)["data"]
+    assert r2["next_recommended_step"] == "delay_bandpass_gain"
+
+
+def test_reduction_log_drops_flagmanager_restore_and_rolled_back_applycal(tmp_path):
+    """Replay must drop flagmanager(mode='restore') and the pre-restore applycal it rolled back."""
+    import json
+
+    from ms_create.reduction_log import load_effective_records
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+    wd = tmp_path / "work"
+    wd.mkdir()
+    ms = tmp_path / "obs.ms"
+    ms.mkdir()
+    gt = wd / "gain.fluxscaled"
+    gt.mkdir()
+
+    entries = [
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "field": "T", "gaintable": [str(gt)]},
+            "measurement": {"field": "T", "applymode": "calflag"},
+        },
+        {
+            "stage": "ms_casa_task:flagmanager",
+            "product": str(ms),
+            "exists": True,
+            "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+            "measurement": {"modifies_in_place": [str(ms)], "mode": "restore"},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "field": "T", "gaintable": [str(gt)]},
+            "measurement": {"field": "T", "applymode": "calflag"},
+        },
+    ]
+    (wd / STAGE_LOG_NAME).write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    kept = load_effective_records(wd)
+    assert [r["tool"] for r in kept] == ["ms_applycal"]
+
+
+def test_reduction_log_wipes_attempt1_p4b_flag_data_on_preflag_retry(tmp_path):
+    """A preflag retry restores before_preflag on {VIS}; Attempt 1's P4b flag_data({VIS})
+    and flag_data({CAL_MS}) must both be wiped, while set_intents before Attempt 1 stays."""
+    import json
+
+    from ms_create.reduction_log import load_effective_records
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+    wd = tmp_path / "work"
+    wd.mkdir()
+    ms = tmp_path / "obs.ms"
+    ms.mkdir()
+    cal = wd / "calibrators.ms"
+    cal.mkdir()
+
+    entries = [
+        {
+            "stage": "set_intents",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms)},
+        },
+        {
+            "stage": "preflag",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "do_split": True},
+        },
+        {
+            "stage": "preflag",
+            "product": str(cal),
+            "exists": True,
+            "params": {"ms_path": str(ms), "do_split": True},
+        },
+        {
+            "stage": "flag_data",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "antenna": "ea13"},
+        },
+        {
+            "stage": "flag_data",
+            "product": str(cal),
+            "exists": True,
+            "params": {"ms_path": str(cal), "antenna": "ea13"},
+        },
+        {
+            "stage": "preflag",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "do_split": True},
+        },
+        {
+            "stage": "preflag",
+            "product": str(cal),
+            "exists": True,
+            "params": {"ms_path": str(ms), "do_split": True},
+        },
+        {
+            "stage": "flag_data",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "antenna": "ea13"},
+        },
+        {
+            "stage": "flag_data",
+            "product": str(cal),
+            "exists": True,
+            "params": {"ms_path": str(cal), "antenna": "ea13"},
+        },
+    ]
+    (wd / STAGE_LOG_NAME).write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    kept = load_effective_records(wd)
+    assert [r["tool"] for r in kept] == [
+        "ms_set_intents",
+        "ms_apply_preflag",
+        "ms_flag_data",
+        "ms_flag_data",
+    ]

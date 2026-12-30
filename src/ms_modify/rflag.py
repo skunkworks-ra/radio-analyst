@@ -80,7 +80,9 @@ _summary = flagdata(vis={ms_str!r}, mode="summary")
 _flagged = (
     float(_summary["flagged"]) / float(_summary["total"]) if _summary.get("total") else None
 )
-_record_stage({workdir!r}, "rflag", {ms_str!r}, {{"flagged_fraction": _flagged}})
+_record_stage(
+    {workdir!r}, "rflag", {ms_str!r}, {{"flagged_fraction": _flagged, "field": {field_sel!r}}}
+)
 print("Done. Flags applied. Use ms_flag_summary to inspect the result.")
 """
 
@@ -231,7 +233,7 @@ def run(
         str(workdir_path),
         "rflag",
         ms_str,
-        {"flagged_fraction": flagged_fraction},
+        {"flagged_fraction": flagged_fraction, "field": field},
     )
 
     base_data["flags_applied"] = fmt_field(True)
