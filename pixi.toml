@@ -13,7 +13,7 @@ platforms   = ["linux-64", "osx-arm64"]
 # pixi resolves those via pip into this conda environment.
 # ---------------------------------------------------------------------------
 [dependencies]
-python     = ">=3.12,<3.13"   # casatools 6.7.6.14: no cp313 wheel for macOS 14; pin cp312
+python     = ">=3.12,<3.13"   # casatools wheels exist for cp312; pin it
 pip        = ">=24"
 numpy      = ">=1.26"
 scipy      = ">=1.11"
@@ -35,7 +35,7 @@ pytest-asyncio   = ">=0.23"
 # src/casa_tasks/casa_task_schemas.json, the macOS pip pins (ci.yml,
 # scripts/plugin/env-lib.sh) and pyproject.toml; tests/unit/test_casa_schemas.py
 # checks this. osx-arm64 is not locked: pixi assumes macOS 13 and casatools ships
-# arm64 wheels for macOS 14 and later only, so macOS installs the pin with pip.
+# arm64 wheels for macOS 15 and later only, so macOS installs the pin with pip.
 [target.linux-64.pypi-dependencies]
 # PyBDSF island masking (FITS-only; no python-casacore). linux-64 only: its
 # macOS arm64 wheels are tagged macOS 14+, pixi assumes macOS 13 and would lock
@@ -43,8 +43,8 @@ pytest-asyncio   = ">=0.23"
 # RA_BDSF_VERSION (scripts/plugin/env-lib.sh), which must equal the version
 # locked here (tests/unit/test_plugin_env_scripts.py checks this).
 bdsf      = ">=1.14"
-casatools = "==6.7.6.14"
-casatasks = "==6.7.6.14"
+casatools = "==6.7.7.19"
+casatasks = "==6.7.7.19"
 
 # ---------------------------------------------------------------------------
 # Tasks — common developer workflows

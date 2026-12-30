@@ -307,7 +307,7 @@ def test_build_writes_prefix_and_stamp(tmp_path, plugin_env):
 def test_build_without_casatools_fails_and_writes_no_stamp(tmp_path, plugin_env):
     proc = _build(tmp_path, plugin_env, casatools_ok=False)
     assert proc.returncode != 0
-    assert "CASA 6.7.6.14 still not installed" in proc.stderr
+    assert "CASA 6.7.7.19 still not installed" in proc.stderr
     assert not (_data(plugin_env) / "env.stamp").exists()
 
 

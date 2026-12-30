@@ -1,5 +1,5 @@
 {
- "casatasks_version": "6.7.6.14",
+ "casatasks_version": "6.7.7.19",
  "tasks": {
   "accor": {
    "description": "Normalize visibilities based on auto-correlations",
@@ -5542,7 +5542,7 @@
     },
     "search": {
      "type": "string",
-     "description": "The search algorithm to use. Options are \"both_latest\", \"both_closest\", and \"auto\". Default: 'both_latest'."
+     "description": "The search algorithm to use. Options are \"both_latest\", \"both_closest\", and \"auto\". Default: 'auto'."
     },
     "hosts": {
      "anyOf": [
@@ -5556,7 +5556,7 @@
        }
       }
      ],
-     "description": "Priority-ranked list of hosts to query. Default: ['https://asa.alma.cl/uncertainties-service/uncertainties/versions/last/measurements/casa/']."
+     "description": "Priority-ranked list of hosts to query. Default: ['https://sps.alma.cl/uncertainties-service/uncertainties/versions/last/measurements/casa/']."
     },
     "firstintegration": {
      "type": "boolean",
@@ -5604,14 +5604,14 @@
     },
     "search": {
      "xml_type": "string",
-     "default": "both_latest",
+     "default": "auto",
      "subparam": false,
      "mustexist": false
     },
     "hosts": {
      "xml_type": "stringVec",
      "default": [
-      "https://asa.alma.cl/uncertainties-service/uncertainties/versions/last/measurements/casa/"
+      "https://sps.alma.cl/uncertainties-service/uncertainties/versions/last/measurements/casa/"
      ],
      "subparam": false,
      "mustexist": false
@@ -7760,6 +7760,10 @@
     "polyephem_tabtimestep": {
      "type": "number",
      "description": "Timestep (days) for the tabulation of polynomial ephemerides. A value <= 0 sets the timestep to 0.001 days. Default: 0.0."
+    },
+    "use_durations": {
+     "type": "boolean",
+     "description": "if True, use any actualDurations values to fill the EXPOSURE column, if False or none available use the same value as the INTERVAL column. This option is experimental. Default: False."
     }
    },
    "meta": {
@@ -7940,6 +7944,12 @@
     "polyephem_tabtimestep": {
      "xml_type": "double",
      "default": 0.0,
+     "subparam": false,
+     "mustexist": false
+    },
+    "use_durations": {
+     "xml_type": "bool",
+     "default": false,
      "subparam": false,
      "mustexist": false
     }
@@ -19514,6 +19524,10 @@
      "type": "integer",
      "description": "Number of pixels to determine uv-cell size. Default: 0."
     },
+    "fracbw": {
+     "type": "number",
+     "description": "Fractional bandwidth value that is used in briggsbwtaper mode. Default: -1.0."
+    },
     "uvtaper": {
      "anyOf": [
       {
@@ -20009,6 +20023,12 @@
     "npixels": {
      "xml_type": "int",
      "default": 0,
+     "subparam": true,
+     "mustexist": false
+    },
+    "fracbw": {
+     "xml_type": "double",
+     "default": -1.0,
      "subparam": true,
      "mustexist": false
     },
@@ -21940,6 +21960,183 @@
     "rseed": {
      "xml_type": "int",
      "default": 0,
+     "subparam": false,
+     "mustexist": false
+    }
+   }
+  },
+  "zenithdelaycal": {
+   "description": "Estimate atmospheric zenith delay and clock error",
+   "params": {
+    "vis": {
+     "type": "string",
+     "description": "Name of input visibility file (MS). Default: ''."
+    },
+    "caltable": {
+     "type": "string",
+     "description": "Output calibration table. Default: ''."
+    },
+    "refant": {
+     "type": "string",
+     "description": "Reference antenna name. Default: ''."
+    },
+    "mbdtable": {
+     "type": "string",
+     "description": "Calibration table with multi-band delays. Default: ''."
+    },
+    "field": {
+     "type": "string",
+     "description": "Use multi-band delays for these fields. Default: 'none'."
+    },
+    "timerange": {
+     "type": "string",
+     "description": "Use multi-band delays in this time range. Default: 'none'."
+    },
+    "antenna": {
+     "type": "string",
+     "description": "Antenna selection. Default: 'none'."
+    },
+    "scan": {
+     "type": "string",
+     "description": "Use multi-band delays for these scans. Default: 'none'."
+    },
+    "spw": {
+     "type": "string",
+     "description": "Use multi-band delays for these spectral windows. Default: 'none'."
+    },
+    "polarization": {
+     "type": "string",
+     "description": "Use multi-band delays for these polarizations. Default: 'all'."
+    },
+    "elevation_minimum": {
+     "type": "number",
+     "description": "Use multi-band delays above this elevation (deg). Default: 10.0."
+    },
+    "clock_polynomial_order": {
+     "type": "integer",
+     "description": "Clock polynomial order. Default: 1."
+    },
+    "atmospheric_polynomial_order": {
+     "type": "integer",
+     "description": "Atmospheric zenith delay polynomial order. Default: 1."
+    },
+    "dispersive_polynomial_order": {
+     "type": "integer",
+     "description": "Not implemented. Dispersive delay polynomial order. Default: -1."
+    },
+    "atmospheric_delay_model": {
+     "type": "string",
+     "description": "Air mass model. Default: 'secant'."
+    },
+    "plot_delay_solution": {
+     "type": "boolean",
+     "description": "Plot delay solutions. Default: False."
+    },
+    "per_pol_clock": {
+     "type": "boolean",
+     "description": "Clock solutions per polarization. Default: False."
+    }
+   },
+   "meta": {
+    "vis": {
+     "xml_type": "path",
+     "default": "",
+     "subparam": false,
+     "mustexist": true
+    },
+    "caltable": {
+     "xml_type": "string",
+     "default": "",
+     "subparam": false,
+     "mustexist": true
+    },
+    "refant": {
+     "xml_type": "string",
+     "default": "",
+     "subparam": false,
+     "mustexist": true
+    },
+    "mbdtable": {
+     "xml_type": "string",
+     "default": "",
+     "subparam": false,
+     "mustexist": true
+    },
+    "field": {
+     "xml_type": "string",
+     "default": "none",
+     "subparam": false,
+     "mustexist": false
+    },
+    "timerange": {
+     "xml_type": "string",
+     "default": "none",
+     "subparam": false,
+     "mustexist": false
+    },
+    "antenna": {
+     "xml_type": "string",
+     "default": "none",
+     "subparam": false,
+     "mustexist": false
+    },
+    "scan": {
+     "xml_type": "string",
+     "default": "none",
+     "subparam": false,
+     "mustexist": false
+    },
+    "spw": {
+     "xml_type": "string",
+     "default": "none",
+     "subparam": false,
+     "mustexist": false
+    },
+    "polarization": {
+     "xml_type": "string",
+     "default": "all",
+     "subparam": false,
+     "mustexist": false
+    },
+    "elevation_minimum": {
+     "xml_type": "double",
+     "default": 10.0,
+     "subparam": false,
+     "mustexist": false
+    },
+    "clock_polynomial_order": {
+     "xml_type": "int",
+     "default": 1,
+     "subparam": false,
+     "mustexist": false
+    },
+    "atmospheric_polynomial_order": {
+     "xml_type": "int",
+     "default": 1,
+     "subparam": false,
+     "mustexist": false
+    },
+    "dispersive_polynomial_order": {
+     "xml_type": "int",
+     "default": -1,
+     "subparam": false,
+     "mustexist": false
+    },
+    "atmospheric_delay_model": {
+     "xml_type": "string",
+     "default": "secant",
+     "subparam": false,
+     "mustexist": false
+    },
+    "plot_delay_solution": {
+     "xml_type": "bool",
+     "default": false,
+     "subparam": false,
+     "mustexist": false
+    },
+    "per_pol_clock": {
+     "xml_type": "bool",
+     "default": false,
      "subparam": false,
      "mustexist": false
     }
