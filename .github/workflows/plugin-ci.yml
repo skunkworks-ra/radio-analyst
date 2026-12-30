@@ -72,8 +72,7 @@ jobs:
       - name: pixi install
         run: pixi install --manifest-path pixi.toml
 
-      - name: Prepare CASA measures data dir
-        run: mkdir -p "$HOME/.casa/data"
+      - uses: ./.github/actions/casadata
 
       - name: Generate smoke MS
         run: pixi run --manifest-path pixi.toml python scripts/ci/generate_smoke_ms.py smoke.ms
@@ -102,6 +101,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - uses: ./.github/actions/casadata
+
       - name: Plugin environment end to end
         run: bash scripts/ci/plugin_env_smoke.sh smoke.ms
 
@@ -122,18 +123,17 @@ jobs:
       - name: pixi install
         run: pixi install --manifest-path pixi.toml
 
-      - name: Prepare CASA measures data dir
-        run: mkdir -p "$HOME/.casa/data"
+      - uses: ./.github/actions/casadata
 
       - name: Generate smoke MS
         run: pixi run --manifest-path pixi.toml python scripts/ci/generate_smoke_ms.py smoke.ms
 
       - name: Install plugin (isolated HOME)
         run: |
-          mkdir -p .scratch/ci-home
+          mkdir -p .scratch/ci-home/.casa/data
+          cp "$HOME/.casa/config.py" .scratch/ci-home/.casa/
           export HOME="$PWD/.scratch/ci-home"
           echo "HOME=$HOME" >> "$GITHUB_ENV"
-          mkdir -p "$HOME/.casa/data"
           claude plugin marketplace add ./
           claude plugin install radio-analyst@radio-analyst
 
@@ -208,8 +208,7 @@ jobs:
       - name: pixi install
         run: pixi install --manifest-path pixi.toml
 
-      - name: Prepare CASA measures data dir
-        run: mkdir -p "$HOME/.casa/data"
+      - uses: ./.github/actions/casadata
 
       - name: Generate smoke MS
         run: pixi run --manifest-path pixi.toml python scripts/ci/generate_smoke_ms.py smoke.ms
@@ -244,8 +243,7 @@ jobs:
       - name: pixi install
         run: pixi install --manifest-path pixi.toml
 
-      - name: Prepare CASA measures data dir
-        run: mkdir -p "$HOME/.casa/data"
+      - uses: ./.github/actions/casadata
 
       - name: Generate smoke MS
         run: pixi run --manifest-path pixi.toml python scripts/ci/generate_smoke_ms.py smoke.ms
