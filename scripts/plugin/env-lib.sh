@@ -40,7 +40,7 @@ RA_SUPPORTED_PLATFORMS=(Linux-x86_64 Darwin-arm64)
 # on macOS pixi cannot lock casatools, so it is installed with pip at this
 # version. Kept equal to the task schemas' casatasks_version by
 # tests/unit/test_casa_schemas.py.
-RA_CASA_VERSION=6.7.6.14
+RA_CASA_VERSION=6.7.7.19
 
 # ra_casa_check PYTHON-COMMAND...: exit 0 only when casatools imports and
 # casatools and casatasks are both RA_CASA_VERSION.

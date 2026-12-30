@@ -2,5 +2,5 @@
 # Linux: the manylinux_2_28 casatools wheel bundles its own OpenSSL. pip/uv would
 # pick the manylinux_2_34 wheel, which needs system OpenSSL >= 3.2 and fails to
 # import on Ubuntu 24.04 (OpenSSL 3.0). Keep the version equal to RA_CASA_VERSION.
-casatools @ https://files.pythonhosted.org/packages/e3/fe/29ffbf125acd6ae63f4465ba59878627fd41221fce2ab369748d5df9a190/casatools-6.7.6.14-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=f6db5ec590fb988799a614a0143391d4987d2c0650235b56fbedbdac33295e18 ; sys_platform == 'linux'
-casatools==6.7.6.14 ; sys_platform == 'darwin'
+casatools @ https://files.pythonhosted.org/packages/cf/a6/1ecaea0b8e36307a40c3274cc47a2b8e817e0cab573bcf6213bbd6499173/casatools-6.7.7.19-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=d60cc12897c8e0804920cee0cc2e24ca10f035de9855018912fe1a1a7473b92f ; sys_platform == 'linux'
+casatools==6.7.7.19 ; sys_platform == 'darwin'

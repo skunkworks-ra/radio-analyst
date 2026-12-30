@@ -123,9 +123,9 @@ claude plugin install radio-analyst@radio-analyst
 - [pixi](https://pixi.sh) on `PATH`: `curl -fsSL https://pixi.sh/install.sh | bash`.
   The plugin does not install pixi for you. CI uses pixi v0.81.0; `pixi.lock`
   is lockfile version 7, so use a pixi that reads it.
-- Linux x86_64 or macOS arm64 (the platforms `pixi.toml` targets). On macOS,
+- Linux x86_64 or macOS 15+ arm64 (the platforms `pixi.toml` targets). On macOS,
   casatools isn't in `pixi.lock`, so the environment build installs the pinned
-  version (6.7.6.14) with pip.
+  version (6.7.7.19) with pip.
 - Roughly 1 GB of free disk for the Python/CASA environment.
 
 **First run.** Start Claude Code. A `SessionStart` hook starts building the
@@ -264,7 +264,7 @@ Clone the repo and build the environment:
 ```bash
 git clone https://github.com/skunkworks-ra/radio-analyst.git
 cd radio-analyst
-pixi install && pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf
+pixi install && pixi run pip install "casatools==6.7.7.19" "casatasks==6.7.7.19" "bdsf==1.14.1" --only-binary=bdsf
 ```
 
 **Claude Desktop** launches each server itself and talks to it over stdio.
@@ -309,7 +309,7 @@ environment as above, then start opencode from the repo directory:
 
 ```bash
 cd radio-analyst
-pixi install && pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf   # once, before the first start
+pixi install && pixi run pip install "casatools==6.7.7.19" "casatasks==6.7.7.19" "bdsf==1.14.1" --only-binary=bdsf   # once, before the first start
 opencode
 ```
 
@@ -346,7 +346,7 @@ of the plugin install.
 git clone https://github.com/skunkworks-ra/radio-analyst.git
 cd radio-analyst
 pixi install
-pixi run pip install "casatools==6.7.6.14" "casatasks==6.7.6.14" "bdsf==1.14.1" --only-binary=bdsf   # first time only
+pixi run pip install "casatools==6.7.7.19" "casatasks==6.7.7.19" "bdsf==1.14.1" --only-binary=bdsf   # first time only
 pixi run install-mcp   # removes a plugin install first, if any
 ```
 

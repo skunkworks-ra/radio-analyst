@@ -33,8 +33,8 @@ dev = [
     "ruff>=0.4",
 ]
 casa = [
-    "casatools==6.7.6.14",
-    "casatasks==6.7.6.14",
+    "casatools==6.7.7.19",
+    "casatasks==6.7.7.19",
     "bdsf==1.14.1; sys_platform == 'darwin'",  # the base dependency is linux-only
 ]
 
