@@ -42,13 +42,37 @@ RA_SUPPORTED_PLATFORMS=(Linux-x86_64 Darwin-arm64)
 # tests/unit/test_casa_schemas.py.
 RA_CASA_VERSION=6.7.6.14
 
+# ra_casa_installed PYTHON-COMMAND...: exit 0 only when casatools, casatasks,
+# and casaconfig are present as non-namespace modules and casatools/casatasks
+# metadata match RA_CASA_VERSION. Does not import casatools or trigger
+# casaconfig network I/O. Output goes to stderr (stdout is the launchers'
+# JSON-RPC stream).
+ra_casa_installed() {
+    "$@" -c "import sys
+from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
+missing = [p for p in ('casatools', 'casatasks', 'casaconfig') if getattr(find_spec(p), 'origin', None) is None]
+vers = {}
+for p in ('casatools', 'casatasks'):
+    try:
+        vers[p] = version(p)
+    except PackageNotFoundError:
+        vers[p] = None
+ok = not missing and vers['casatools'] == vers['casatasks'] == '$RA_CASA_VERSION'
+if not ok:
+    t, k = vers['casatools'], vers['casatasks']
+    print(f'CASA $RA_CASA_VERSION not ready: casatools={t}, casatasks={k}, missing={missing}', file=sys.stderr)
+sys.exit(0 if ok else 1)" >&2
+}
+
 # ra_casa_check PYTHON-COMMAND...: exit 0 only when casatools imports and
-# casatools and casatasks are both RA_CASA_VERSION.
+# casatools and casatasks are both RA_CASA_VERSION. Output goes to stderr
+# (stdout is the launchers' JSON-RPC stream).
 ra_casa_check() {
     "$@" -c "from casaconfig import config; config.logfile = '/dev/null'
 import sys, casatools
 from importlib.metadata import version
-sys.exit(0 if version('casatools') == version('casatasks') == '$RA_CASA_VERSION' else 1)"
+sys.exit(0 if version('casatools') == version('casatasks') == '$RA_CASA_VERSION' else 1)" >&2
 }
 
 # ra_casa_install PYTHON-COMMAND...: pip install the pinned casatools and

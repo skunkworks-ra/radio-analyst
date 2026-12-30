@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import tomllib
@@ -404,14 +405,18 @@ def test_requirements_uv_linux_casatools_is_the_manylinux_2_28_wheel():
     assert "manylinux_2_28_x86_64.whl#sha256=" in linux[0], linux[0]
 
 
-def _fake_casa_site(tmp_path: Path, tools: str, tasks: str) -> Path:
-    """A site directory with importable stub casaconfig/casatools and the given versions."""
+def _fake_casa_site(tmp_path: Path, tools: str | None, tasks: str | None) -> Path:
+    """A site directory with importable stub casaconfig/casatools/casatasks and the given versions."""
     site = tmp_path / f"site-{tools}-{tasks}"
     (site / "casaconfig").mkdir(parents=True)
     (site / "casaconfig" / "__init__.py").write_text("class config:\n    logfile = None\n")
     (site / "casatools").mkdir()
     (site / "casatools" / "__init__.py").write_text("")
+    (site / "casatasks").mkdir()
+    (site / "casatasks" / "__init__.py").write_text("")
     for name, version in (("casatools", tools), ("casatasks", tasks)):
+        if version is None:
+            continue
         dist = site / f"{name}-{version}.dist-info"
         dist.mkdir()
         (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
@@ -447,6 +452,203 @@ def test_build_checks_and_installs_the_pinned_casa_version(tmp_path, plugin_env)
     # The check compares versions, so a reused environment with another CASA is reinstalled.
     assert f"== '{pin}'" in calls
     assert f"-m pip install casatools=={pin} casatasks=={pin} --quiet" in calls
+
+
+@pytest.mark.parametrize(
+    ("tools", "tasks", "rc"),
+    [
+        ("PIN", "PIN", 0),
+        ("6.7.0.31", "PIN", 1),
+        ("PIN", "6.7.0.31", 1),
+        ("6.7.0.31", "6.7.0.31", 1),
+        (None, "PIN", 1),
+        ("PIN", None, 1),
+    ],
+)
+def test_ra_casa_installed_checks_versions_without_importing_casatools(
+    tmp_path, plugin_env, tools, tasks, rc
+):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    site = _fake_casa_site(
+        tmp_path,
+        None if tools is None else tools.replace("PIN", pin),
+        None if tasks is None else tasks.replace("PIN", pin),
+    )
+    for pkg in ("casatools", "casatasks", "casaconfig"):
+        (site / pkg / "__init__.py").write_text(
+            'raise RuntimeError("RemoteError: must not import")\n'
+        )
+    venv = _bare_python(tmp_path)
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    proc = _lib(f'ra_casa_installed "{venv}/bin/python"', env)
+    assert proc.returncode == rc
+    assert proc.stdout == ""
+    if rc == 0:
+        assert proc.stderr == ""
+    else:
+        assert f"CASA {pin}" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("defect", "expected_pkg"),
+    [
+        ("missing_casaconfig", "casaconfig"),
+        ("namespace_casatools", "casatools"),
+        ("namespace_casatasks", "casatasks"),
+        ("namespace_casaconfig", "casaconfig"),
+    ],
+)
+def test_ra_casa_installed_rejects_missing_and_namespace_packages(
+    tmp_path, plugin_env, defect, expected_pkg
+):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    site = _fake_casa_site(tmp_path, pin, pin)
+    if defect == "missing_casaconfig":
+        shutil.rmtree(site / "casaconfig")
+    else:
+        (site / expected_pkg / "__init__.py").unlink()
+    venv = _bare_python(tmp_path)
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    proc = _lib(f'ra_casa_installed "{venv}/bin/python"', env)
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert expected_pkg in proc.stderr
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["ok", "fail"])
+def test_ra_casa_check_redirects_stdout_to_stderr(tmp_path, plugin_env, fail):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    site = _fake_casa_site(tmp_path, pin, pin)
+    body = 'print("measures data is not available")\n'
+    if fail:
+        body += 'raise RuntimeError("RemoteError")\n'
+    (site / "casatools" / "__init__.py").write_text(body)
+    venv = _bare_python(tmp_path)
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    proc = _lib(f'ra_casa_check "{venv}/bin/python"', env)
+    assert proc.returncode == (1 if fail else 0)
+    assert proc.stdout == ""
+    assert "measures data is not available" in proc.stderr
+    if fail:
+        assert "RemoteError" in proc.stderr
+
+
+def test_build_does_not_retry_pip_when_casa_installed_but_import_fails(tmp_path, plugin_env):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    fake = _fake_build_tools(tmp_path, casatools_ok=True)
+    python = tmp_path / "env" / "bin" / "python"
+    python.write_text(
+        f'#!/bin/sh\nprintf \'%s\\n\' "$*" >>"{tmp_path}/env/python.log"\n'
+        'case "$*" in\n'
+        '    *"import sys, casatools"*)\n'
+        '        echo "measures data is not available"\n'
+        '        echo "RemoteError: measures update failed" >&2\n'
+        "        exit 1\n"
+        "        ;;\n"
+        "esac\n"
+        "exit 0\n"
+    )
+    env = dict(
+        plugin_env, PATH=f"{fake}{os.pathsep}{plugin_env['PATH']}", HOME=str(tmp_path / "home")
+    )
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "ensure-env.sh"), "--build"], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode != 0
+    calls = (tmp_path / "env" / "python.log").read_text()
+    assert "-m pip install" not in calls
+    assert calls.count("import sys, casatools") == 1
+    assert "measures data is not available" in proc.stderr
+    assert "RemoteError: measures update failed" in proc.stderr
+    assert "measures data is not available" not in proc.stdout
+    assert "RemoteError: measures update failed" not in proc.stdout
+    assert (
+        f"CASA {pin} is installed but failed to import (see output above); build failed"
+        in proc.stderr
+    )
+    assert not (_data(plugin_env) / "env.stamp").exists()
+
+
+@pytest.mark.parametrize("casa_installed", [True, False], ids=["casa-present", "casa-missing"])
+def test_launcher_clone_path_checks_casa_without_importing_and_keeps_stdout_clean(
+    tmp_path, casa_installed
+):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    calls_log = tmp_path / "pixi.log"
+    casa_rc = 0 if casa_installed else 1
+    fake = _fake_bin(
+        tmp_path,
+        pixi=f'''printf '%s\\n' "$*" >>"{calls_log}"
+case "$1" in
+    install)
+        echo "pixi install stdout chatter"
+        exit 0
+        ;;
+    run)
+        case "$*" in
+            *find_spec*)
+                echo "casa installed stdout chatter"
+                exit {casa_rc}
+                ;;
+            *"-m pip install"*)
+                echo "pip install stdout chatter"
+                exit 0
+                ;;
+            *bdsf*)
+                echo "bdsf check stdout chatter"
+                exit 0
+                ;;
+            *" serve")
+                printf '{{"jsonrpc":"2.0","result":"ready"}}\\n'
+                exit 0
+                ;;
+            *)
+                echo "unexpected pixi run: $*" >&2
+                exit 99
+                ;;
+        esac
+        ;;
+    *)
+        echo "unexpected pixi call: $*" >&2
+        exit 99
+        ;;
+esac''',
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("CLAUDE_PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT", "HOME")
+    }
+    env["PATH"] = f"{fake}{os.pathsep}{env['PATH']}"
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "launch.sh"), "ms-inspect", "serve"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == '{"jsonrpc":"2.0","result":"ready"}\n'
+    assert "pixi install stdout chatter" in proc.stderr
+    calls = calls_log.read_text()
+    assert "find_spec" in calls
+    assert "import sys, casatools" not in calls
+    if casa_installed:
+        assert "-m pip install" not in calls
+    else:
+        assert f"-m pip install casatools=={pin} casatasks=={pin} --quiet" in calls
+        assert "pip install stdout chatter" in proc.stderr
 
 
 def _bdsf_pin() -> str:

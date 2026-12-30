@@ -122,18 +122,21 @@ run_build() {
     fi
 
     # casatools is locked for linux-64 only; elsewhere install it with pip at
-    # RA_CASA_VERSION. A reused environment can hold another CASA version, so
-    # the check compares versions, not only the import. An environment without
-    # the pinned CASA is a failed build: no stamp is written, so the next
-    # session retries.
-    mkdir -p "$HOME/.casa/data"
-    if ! ra_casa_check "$prefix/bin/python" 2>/dev/null; then
+    # RA_CASA_VERSION. Installation (metadata + module presence) is checked
+    # before runtime import so an import/casaconfig failure does not trigger a
+    # redundant pip install or double the import attempt. An environment
+    # without working pinned CASA is a failed build: no stamp is written, so
+    # the next session retries.
+    [[ -n "${HOME:-}" ]] && mkdir -p "$HOME/.casa/data" 2>/dev/null || true
+    if ! ra_casa_installed "$prefix/bin/python" 2>/dev/null; then
         echo "CASA $RA_CASA_VERSION not installed; trying pip install"
         ra_casa_install "$prefix/bin/python" ||
             echo "WARNING: pip install of casatools/casatasks $RA_CASA_VERSION failed"
-        ra_casa_check "$prefix/bin/python" ||
+        ra_casa_installed "$prefix/bin/python" ||
             { echo "ERROR: CASA $RA_CASA_VERSION still not installed; build failed" >&2; exit 1; }
     fi
+    ra_casa_check "$prefix/bin/python" ||
+        { echo "ERROR: CASA $RA_CASA_VERSION is installed but failed to import (see output above); build failed" >&2; exit 1; }
 
     # bdsf is locked for linux-64 only; elsewhere install it with pip at
     # RA_BDSF_VERSION. Only ms_make_mask needs it, and that tool reports a
