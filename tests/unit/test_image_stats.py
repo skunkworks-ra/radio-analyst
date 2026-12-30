@@ -440,7 +440,7 @@ class TestMinJyAndNegativeBowl:
         pb = np.full((32, 32, 1, 1), 0.02, dtype=float)
         pb[16:, :, :, :] = 0.8
 
-        img_dir = tmp_path / "target.image.pbcor"
+        img_dir = tmp_path / "target.image"
         pb_dir = tmp_path / "target.pb"
         img_dir.mkdir()
         pb_dir.mkdir()
@@ -1373,21 +1373,23 @@ class TestMultiStokesResidualStats:
 
         # --- Case A: IV image where V has a larger spike (0.20) than I (0.04) ---
         iv_img = tmp_path / "iv.image.pbcor"
+        iv_flat = tmp_path / "iv.image"
         iv_res = tmp_path / "iv.residual"
         iv_pb = tmp_path / "iv.pb"
-        for d in (iv_img, iv_res, iv_pb):
+        for d in (iv_img, iv_flat, iv_res, iv_pb):
             d.mkdir()
 
-        img_iv = np.zeros((24, 24, 2, 1), dtype=float)
-        img_iv[:, :, 0, 0] = rng.normal(0.0, 1.0e-3, size=(24, 24))
-        img_iv[:, :, 1, 0] = rng.normal(0.0, 1.0e-4, size=(24, 24))
-        img_iv[12, 12, 0, 0] = 0.040  # Stokes I peak = 40 mJy
-        img_iv[10, 10, 1, 0] = 0.200  # Larger Stokes V spike = 200 mJy
+        flat_iv = np.zeros((24, 24, 2, 1), dtype=float)
+        flat_iv[:, :, 0, 0] = rng.normal(0.0, 1.0e-3, size=(24, 24))
+        flat_iv[:, :, 1, 0] = rng.normal(0.0, 1.0e-4, size=(24, 24))
+        flat_iv[12, 12, 0, 0] = 0.040  # Stokes I flat-noise peak = 40 mJy
+        flat_iv[10, 10, 1, 0] = 0.200  # Larger Stokes V spike = 200 mJy
 
         res_iv = np.zeros((24, 24, 2, 1), dtype=float)
         res_iv[:, :, 0, 0] = rng.normal(0.0, 1.0e-3, size=(24, 24))  # I residual ~1 mJy
         res_iv[:, :, 1, 0] = rng.normal(0.0, 1.0e-4, size=(24, 24))  # V residual ~0.1 mJy
         pb_iv = np.full((24, 24, 1, 1), 0.8, dtype=float)
+        img_iv = flat_iv / pb_iv
 
         beam = {
             "major": {"value": 10.0, "unit": "arcsec"},
@@ -1415,21 +1417,29 @@ class TestMultiStokesResidualStats:
 
         iv_arrays = {
             "iv.image.pbcor": img_iv,
+            "iv.image": flat_iv,
             "iv.residual": res_iv,
             "iv.pb": pb_iv,
         }
 
         def fake_open_iv(path):
-            arr = iv_arrays[Path(path).name]
+            name = Path(path).name
+            arr = iv_arrays[name]
             ia = MagicMock()
             ia.shape.return_value = list(arr.shape)
             ia.getchunk.return_value = arr
             ia.coordsys.side_effect = lambda: _make_csys_stokes(["I", "V"])
             ia.restoringbeam.return_value = beam
-            ia.statistics.side_effect = [
-                {"medabsdevmed": [0.0005]},
-                {"max": [0.200], "min": [-0.003], "rms": [0.002]},
-            ]
+            if name == "iv.image":
+                ia.statistics.return_value = {
+                    "max": [float(np.max(arr))],
+                    "min": [float(np.min(arr))],
+                }
+            else:
+                ia.statistics.side_effect = [
+                    {"medabsdevmed": [0.0005]},
+                    {"max": [float(np.max(arr))], "min": [float(np.min(arr))], "rms": [0.002]},
+                ]
             cm = MagicMock()
             cm.__enter__.return_value = ia
             return cm
@@ -1439,9 +1449,12 @@ class TestMultiStokesResidualStats:
 
         d_iv = out_iv["data"]
         assert 7.0e-4 < d_iv["residual_rms_jy"]["value"] < 1.3e-3
-        # Must divide Stokes I peak (~0.04) by Stokes I residual RMS (~0.001) -> DR ~40, NOT ~200
+        # Must divide Stokes I flat-noise peak (~0.04) by Stokes I residual RMS (~0.001) -> DR ~40, NOT ~200
         assert 25.0 < d_iv["residual_dynamic_range"]["value"] < 60.0
-        assert d_iv["residual_dynamic_range"]["note"] == "Stokes I peak / residual_rms_jy"
+        assert (
+            d_iv["residual_dynamic_range"]["note"]
+            == "Stokes I flat_noise_peak_jy / residual_rms_jy"
+        )
         assert iv_csys_list and all(c.done.called for c in iv_csys_list)
 
         # --- Case B: All-signed QU image (no Stokes I) with negative Q = -50 mJy ---
@@ -1549,3 +1562,788 @@ class TestMultiStokesResidualStats:
         assert v_plane["dynamic_range"] > 10.0
         assert v_plane["flat_noise_dynamic_range"] < 5.0
         assert abs(v_plane["flat_noise_peak_jy"]) < 5.0e-4
+
+
+def _mock_beam() -> dict:
+    return {
+        "major": {"value": 3.0, "unit": "arcsec"},
+        "minor": {"value": 2.5, "unit": "arcsec"},
+        "positionangle": {"value": 10.0, "unit": "deg"},
+    }
+
+
+def _mock_csys_for(stokes_names: list[str], stokes_axis: int = 2, spec_axis: int = 3) -> MagicMock:
+    csys = MagicMock()
+    csys.stokes.return_value = stokes_names
+    csys.increment.return_value = {"numeric": [-1e-5, 1e-5, 1.0, 1e6]}
+    csys.units.return_value = ["rad", "rad", "", "Hz"]
+
+    def _find(kind: str):
+        if kind == "stokes":
+            return {"return": True, "pixel": [stokes_axis]}
+        if kind == "spectral":
+            return {"return": True, "pixel": [spec_axis]}
+        return {"return": False, "pixel": []}
+
+    csys.findcoordinate.side_effect = _find
+    return csys
+
+
+class TestPbcorDetectionAndMissingFlatSibling:
+    """PB-corrected inputs never mislabel .pbcor values as flat_noise_* when sibling .image is absent."""
+
+    def test_is_pbcor_image_and_sibling_flat_image_naming(self, tmp_path):
+        from ms_inspect.tools.image_stats import _is_pbcor_image, _sibling_flat_image
+
+        for name in (
+            "target.image.pbcor",
+            "target.image.pbcor.tt0",
+            "target.image.tt0.pbcor",
+            "target.image.pbcor.tt1",
+            "target.pbcor",
+            "target.pbcor.tt0",
+            "target.image.PBCOR",
+        ):
+            assert _is_pbcor_image(f"/data/{name}") is True
+
+        for name in (
+            "",
+            "/data/target.image",
+            "/data/target.image.tt0",
+            "/data/run1.pbcor.image",
+            "/data/src.pbcor.v2.image",
+            "/data/test_pbcor.image",
+            "/dir.pbcor/target.image",
+        ):
+            assert _is_pbcor_image(name) is False
+
+        # Case-insensitive sibling resolution symmetry
+        upper_pbcor = tmp_path / "src.IMAGE.PBCOR"
+        flat = tmp_path / "src.image"
+        upper_pbcor.mkdir()
+        flat.mkdir()
+        assert _sibling_flat_image(str(upper_pbcor)) == flat
+
+        # Flat-noise image with ".pbcor." in stem is NOT misclassified as PB-corrected
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        img_dir = tmp_path / "run1.pbcor.image"
+        pb_dir = tmp_path / "run1.pbcor.pb"
+        img_dir.mkdir()
+        pb_dir.mkdir()
+
+        arr = np.zeros((16, 16, 1, 1), dtype=float)
+        arr[8, 8, 0, 0] = 0.20
+        arr[9, 9, 0, 0] = -0.002
+        pb = np.full((16, 16, 1, 1), 0.8, dtype=float)
+
+        def fake_open(path):
+            a = pb if Path(path).name.endswith(".pb") else arr
+            ia = MagicMock()
+            ia.shape.return_value = list(a.shape)
+            ia.getchunk.return_value = a
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+            ia.restoringbeam.return_value = _mock_beam()
+            ia.statistics.side_effect = [
+                {"medabsdevmed": [0.001]},
+                {"max": [0.20], "min": [-0.002], "rms": [0.002]},
+            ]
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open):
+            res = image_stats.run(str(img_dir), pb_level=0.1)
+
+        assert res["data"]["flat_noise_peak_jy"]["flag"] == "COMPLETE"
+        assert res["data"]["flat_noise_peak_jy"]["value"] == pytest.approx(0.20)
+        assert res["data"]["negative_to_peak_ratio"]["flag"] == "COMPLETE"
+        assert res["data"]["negative_to_peak_ratio"]["value"] == pytest.approx(0.01)
+
+    @pytest.mark.parametrize(
+        "img_name,pb_name",
+        [
+            ("target.image.pbcor", "target.pb"),
+            ("target.image.pbcor.tt0", "target.pb.tt0"),
+            ("target.image.tt0.pbcor", "target.pb.tt0"),
+        ],
+    )
+    def test_pbcor_without_sibling_flat_image_marks_flat_noise_and_bowl_unavailable(
+        self, tmp_path, img_name, pb_name
+    ):
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        img = np.zeros((32, 32, 1, 1), dtype=float)
+        img[20, 20, 0, 0] = 0.20
+        img[17, 17, 0, 0] = -0.05  # PB-amplified edge negative inside PB >= 0.1
+        pb = np.full((32, 32, 1, 1), 0.02, dtype=float)
+        pb[16:, :, :, :] = 0.8
+        pb[17, 17, 0, 0] = 0.12
+
+        img_dir = tmp_path / img_name
+        pb_dir = tmp_path / pb_name
+        img_dir.mkdir()
+        pb_dir.mkdir()
+
+        def fake_open(path):
+            is_pb = Path(path).name == pb_name
+            a = pb if is_pb else img
+            ia = MagicMock()
+            ia.shape.return_value = list(a.shape)
+            ia.getchunk.return_value = a
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+            ia.restoringbeam.return_value = _mock_beam()
+            ia.statistics.side_effect = [
+                {"medabsdevmed": [0.001]},
+                {"max": [0.20], "min": [-0.05], "rms": [0.005]},
+            ]
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open):
+            res = image_stats.run(str(img_dir), pb_level=0.1)
+
+        d = res["data"]
+        assert d["peak_jy"]["flag"] == "COMPLETE"
+        assert d["peak_jy"]["value"] == pytest.approx(0.20)
+        assert d["min_jy"]["flag"] == "COMPLETE"
+        assert d["min_jy"]["value"] == pytest.approx(-0.05)
+        assert d["flat_noise_peak_jy"]["value"] is None
+        assert d["flat_noise_peak_jy"]["flag"] == "UNAVAILABLE"
+        assert d["flat_noise_min_jy"]["value"] is None
+        assert d["flat_noise_min_jy"]["flag"] == "UNAVAILABLE"
+        assert d["negative_to_peak_ratio"]["value"] is None
+        assert d["negative_to_peak_ratio"]["flag"] == "UNAVAILABLE"
+        assert any("flat-noise" in w for w in res["warnings"])
+
+    def test_pbcor_iquv_with_pb_without_sibling_flat_image_sets_per_plane_flat_noise_none(
+        self, tmp_path
+    ):
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        rng = np.random.default_rng(17)
+        shape = (24, 24, 4, 1)
+        pbcor_arr = rng.normal(0.0, 0.001, shape)
+        pbcor_arr[12, 12, 0, 0] = 0.25
+        pb_arr = np.full((24, 24, 1, 1), 0.7, dtype=float)
+
+        pbcor_dir = tmp_path / "cube.image.pbcor"
+        pb_dir = tmp_path / "cube.pb"
+        pbcor_dir.mkdir()
+        pb_dir.mkdir()
+
+        def fake_open(path):
+            a = pb_arr if Path(path).name.endswith(".pb") else pbcor_arr
+            ia = MagicMock()
+            ia.shape.return_value = list(a.shape)
+            ia.getchunk.return_value = a
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I", "Q", "U", "V"])
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        warns: list[str] = []
+        with (
+            patch.object(image_stats, "open_image", side_effect=fake_open),
+            fake_open(str(pbcor_dir)) as ia_pbcor,
+        ):
+            planes = image_stats._per_plane_stats(
+                ia_pbcor, [], warns, image_path=str(pbcor_dir), pb_level=0.1
+            )
+
+        assert planes is not None and len(planes) == 4
+        for p in planes:
+            assert p["rms_jy"] is not None
+            assert p["peak_jy"] is not None
+            assert p["flat_noise_rms_jy"] is None
+            assert p["flat_noise_peak_jy"] is None
+            assert p["flat_noise_dynamic_range"] is None
+        assert any("flat-noise" in w for w in warns)
+
+    def test_pbcor_no_pb_fallback_and_corrupt_sibling_flat_image(self, tmp_path):
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        # 1) _per_plane_stats no-PB fallback on .pbcor emits None + warning
+        pbcor_dir = tmp_path / "nopb.image.pbcor"
+        pbcor_dir.mkdir()
+        ia_cube = MagicMock()
+        ia_cube.shape.return_value = [16, 16, 2, 1]
+        ia_cube.coordsys.side_effect = lambda: _mock_csys_for(["I", "Q"])
+        ia_cube.statistics.side_effect = [
+            {"medabsdevmed": np.array([0.001, 0.001])},
+            {"max": np.array([0.1, 0.002]), "min": np.array([-0.01, -0.04])},
+        ]
+        warns: list[str] = []
+        planes = image_stats._per_plane_stats(ia_cube, [], warns, image_path=str(pbcor_dir))
+        assert planes is not None
+        assert all(p["flat_noise_rms_jy"] is None for p in planes)
+        assert all(p["flat_noise_peak_jy"] is None for p in planes)
+        assert all(p["flat_noise_dynamic_range"] is None for p in planes)
+        assert any("flat_noise_*" in w for w in warns)
+
+        # 2) Corrupt sibling .image on .pbcor input does NOT fall back to .pbcor extrema
+        corrupt_pbcor = tmp_path / "corrupt.image.pbcor"
+        corrupt_flat = tmp_path / "corrupt.image"
+        corrupt_pb = tmp_path / "corrupt.pb"
+        for d in (corrupt_pbcor, corrupt_flat, corrupt_pb):
+            d.mkdir()
+
+        img = np.zeros((16, 16, 1, 1), dtype=float)
+        img[8, 8, 0, 0] = 0.25
+        img[2, 2, 0, 0] = -0.10
+        pb = np.full((16, 16, 1, 1), 0.5, dtype=float)
+
+        def fake_open(path):
+            name = Path(path).name
+            if name == "corrupt.image":
+                raise RuntimeError("corrupt flat-noise image table")
+            a = pb if name == "corrupt.pb" else img
+            ia = MagicMock()
+            ia.shape.return_value = list(a.shape)
+            ia.getchunk.return_value = a
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+            ia.restoringbeam.return_value = _mock_beam()
+            ia.statistics.side_effect = [
+                {"medabsdevmed": [0.001]},
+                {"max": [0.25], "min": [-0.10], "rms": [0.005]},
+            ]
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open):
+            res = image_stats.run(str(corrupt_pbcor), pb_level=0.1)
+
+        d = res["data"]
+        assert d["flat_noise_peak_jy"]["value"] is None
+        assert d["flat_noise_peak_jy"]["flag"] == "UNAVAILABLE"
+        assert d["flat_noise_min_jy"]["value"] is None
+        assert d["flat_noise_min_jy"]["flag"] == "UNAVAILABLE"
+        assert d["negative_to_peak_ratio"]["value"] is None
+        assert d["negative_to_peak_ratio"]["flag"] == "UNAVAILABLE"
+        assert any("corrupt.image" in w for w in res["warnings"])
+
+
+class TestResidualDynamicRangeFlatFrame:
+    """residual_dynamic_range always divides flat-noise peak by flat-noise residual RMS."""
+
+    def test_edge_source_at_pb_01_does_not_inflate_residual_dr_10x(self, tmp_path):
+        """An edge source at PB=0.1 has pbcor peak 10x larger than flat-noise peak;
+        residual_dynamic_range must stay ~50 (flat/flat), not ~500 (pbcor/flat)."""
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        rng = np.random.default_rng(21)
+        shape = (32, 32, 1, 1)
+        pb = np.full(shape, 0.8, dtype=float)
+        pb[2, 2, 0, 0] = 0.10  # Edge pixel right at pb_level=0.1
+
+        res_arr = rng.normal(0.0, 0.001, shape)
+        flat_arr = res_arr.copy()
+        flat_arr[2, 2, 0, 0] = 0.050  # 50-sigma apparent source at PB=0.1
+        pbcor_arr = flat_arr / pb  # 0.500 Jy/beam in .pbcor (10x!)
+
+        pbcor_dir = tmp_path / "edge.image.pbcor"
+        flat_dir = tmp_path / "edge.image"
+        res_dir = tmp_path / "edge.residual"
+        pb_dir = tmp_path / "edge.pb"
+        for d in (pbcor_dir, flat_dir, res_dir, pb_dir):
+            d.mkdir()
+
+        arrays = {
+            "edge.image.pbcor": pbcor_arr,
+            "edge.image": flat_arr,
+            "edge.residual": res_arr,
+            "edge.pb": pb,
+        }
+
+        def fake_open(path):
+            name = Path(path).name
+            arr = arrays[name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+            ia.restoringbeam.return_value = _mock_beam()
+            ia.statistics.side_effect = lambda robust=False, **kw: (
+                {"medabsdevmed": [0.001]}
+                if robust
+                else {"max": [float(np.max(arr))], "min": [float(np.min(arr))], "rms": [0.005]}
+            )
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open):
+            res = image_stats.run(str(pbcor_dir), pb_level=0.1)
+
+        d = res["data"]
+        assert d["peak_jy"]["value"] == pytest.approx(0.50, abs=1e-4)
+        assert d["flat_noise_peak_jy"]["value"] == pytest.approx(0.05, abs=1e-4)
+        assert d["residual_dynamic_range"]["flag"] == "COMPLETE"
+        assert 35.0 < d["residual_dynamic_range"]["value"] < 70.0
+        assert d["residual_dynamic_range"]["note"] == "flat_noise_peak_jy / residual_rms_jy"
+
+    def test_residual_dr_single_stokes_image_and_pbcor_without_flat_sibling(self, tmp_path):
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        rng = np.random.default_rng(22)
+        shape = (32, 32, 1, 1)
+        pb = np.full(shape, 0.8, dtype=float)
+        res_arr = rng.normal(0.0, 0.001, shape)
+        flat_arr = res_arr.copy()
+        flat_arr[16, 16, 0, 0] = 0.060
+
+        # Case 1: flat-noise .image input -> COMPLETE
+        img_dir = tmp_path / "flatonly.image"
+        res_dir = tmp_path / "flatonly.residual"
+        pb_dir = tmp_path / "flatonly.pb"
+        for d in (img_dir, res_dir, pb_dir):
+            d.mkdir()
+        arrays_flat = {"flatonly.image": flat_arr, "flatonly.residual": res_arr, "flatonly.pb": pb}
+
+        def fake_open_flat(path):
+            arr = arrays_flat[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+            ia.restoringbeam.return_value = _mock_beam()
+            ia.statistics.side_effect = lambda robust=False, **kw: (
+                {"medabsdevmed": [0.0007]}
+                if robust
+                else {"max": [float(np.max(arr))], "min": [float(np.min(arr))], "rms": [0.001]}
+            )
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open_flat):
+            out_flat = image_stats.run(str(img_dir), pb_level=0.1)
+
+        assert out_flat["data"]["residual_dynamic_range"]["flag"] == "COMPLETE"
+        assert 40.0 < out_flat["data"]["residual_dynamic_range"]["value"] < 80.0
+        assert out_flat["data"]["residual_dynamic_range"]["note"] == (
+            "flat_noise_peak_jy / residual_rms_jy"
+        )
+
+        # Case 2: .image.pbcor WITHOUT sibling .image -> UNAVAILABLE (no mixed-frame division)
+        pbcor_dir = tmp_path / "noflat.image.pbcor"
+        res2_dir = tmp_path / "noflat.residual"
+        pb2_dir = tmp_path / "noflat.pb"
+        for d in (pbcor_dir, res2_dir, pb2_dir):
+            d.mkdir()
+        pbcor_arr = flat_arr / pb
+        arrays_noflat = {
+            "noflat.image.pbcor": pbcor_arr,
+            "noflat.residual": res_arr,
+            "noflat.pb": pb,
+        }
+
+        def fake_open_noflat(path):
+            arr = arrays_noflat[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+            ia.restoringbeam.return_value = _mock_beam()
+            ia.statistics.side_effect = lambda robust=False, **kw: (
+                {"medabsdevmed": [0.001]}
+                if robust
+                else {"max": [float(np.max(arr))], "min": [float(np.min(arr))], "rms": [0.002]}
+            )
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open_noflat):
+            out_noflat = image_stats.run(str(pbcor_dir), pb_level=0.1)
+
+        rdr = out_noflat["data"]["residual_dynamic_range"]
+        assert rdr["value"] is None
+        assert rdr["flag"] == "UNAVAILABLE"
+        assert "PB-corrected" in rdr["note"]
+
+    def test_residual_dr_iquv_all_three_variants(self, tmp_path):
+        """Multi-Stokes IQUV: .image (COMPLETE), .image.pbcor + .image with PB=0.1 edge source
+        and large V spike (COMPLETE, no 10x inflation), and .image.pbcor without .image (UNAVAILABLE)."""
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        rng = np.random.default_rng(23)
+        shape = (32, 32, 4, 1)
+        pb = np.full((32, 32, 1, 1), 0.8, dtype=float)
+        pb[2, 2, 0, 0] = 0.10
+
+        res_arr = np.zeros(shape, dtype=float)
+        res_arr[:, :, 0, 0] = rng.normal(0.0, 1.0e-3, (32, 32))
+        res_arr[:, :, 1:, 0] = rng.normal(0.0, 1.0e-4, (32, 32, 3))
+
+        flat_arr = res_arr.copy()
+        flat_arr[2, 2, 0, 0] = 0.050  # Stokes I edge source at PB=0.1 (pbcor = 0.500!)
+        flat_arr[16, 16, 3, 0] = 0.300  # Larger Stokes V spike (must be ignored for Stokes I DR)
+        pbcor_arr = flat_arr / pb
+
+        def _run_case(prefix: str, target_suffix: str, include_flat: bool):
+            target = tmp_path / f"{prefix}{target_suffix}"
+            res_d = tmp_path / f"{prefix}.residual"
+            pb_d = tmp_path / f"{prefix}.pb"
+            target.mkdir()
+            res_d.mkdir()
+            pb_d.mkdir()
+            arrays = {
+                f"{prefix}.residual": res_arr,
+                f"{prefix}.pb": pb,
+            }
+            if target_suffix == ".image":
+                arrays[f"{prefix}.image"] = flat_arr
+            else:
+                arrays[f"{prefix}{target_suffix}"] = pbcor_arr
+                if include_flat:
+                    flat_d = tmp_path / f"{prefix}.image"
+                    flat_d.mkdir()
+                    arrays[f"{prefix}.image"] = flat_arr
+
+            def fake_open(path):
+                arr = arrays[Path(path).name]
+                ia = MagicMock()
+                ia.shape.return_value = list(arr.shape)
+                ia.getchunk.return_value = arr
+                ia.coordsys.side_effect = lambda: _mock_csys_for(["I", "Q", "U", "V"])
+                ia.restoringbeam.return_value = _mock_beam()
+                ia.statistics.side_effect = lambda robust=False, **kw: (
+                    {"medabsdevmed": [0.0005]}
+                    if robust
+                    else {"max": [float(np.max(arr))], "min": [float(np.min(arr))], "rms": [0.002]}
+                )
+                cm = MagicMock()
+                cm.__enter__.return_value = ia
+                return cm
+
+            with patch.object(image_stats, "open_image", side_effect=fake_open):
+                return image_stats.run(str(target), pb_level=0.1)
+
+        # (a) IQUV .image (flat-noise)
+        out_img = _run_case("iquv_flat", ".image", include_flat=False)
+        assert out_img["data"]["residual_dynamic_range"]["flag"] == "COMPLETE"
+        assert 35.0 < out_img["data"]["residual_dynamic_range"]["value"] < 70.0
+        assert out_img["data"]["residual_dynamic_range"]["note"] == (
+            "Stokes I flat_noise_peak_jy / residual_rms_jy"
+        )
+
+        # (b) IQUV .image.pbcor + sibling .image (no 10x inflation from PB=0.1 edge source)
+        out_both = _run_case("iquv_both", ".image.pbcor", include_flat=True)
+        assert out_both["data"]["residual_dynamic_range"]["flag"] == "COMPLETE"
+        assert 35.0 < out_both["data"]["residual_dynamic_range"]["value"] < 70.0
+        assert out_both["data"]["residual_dynamic_range"]["note"] == (
+            "Stokes I flat_noise_peak_jy / residual_rms_jy"
+        )
+
+        # (c) IQUV .image.pbcor WITHOUT sibling .image -> UNAVAILABLE
+        out_noflat = _run_case("iquv_noflat", ".image.pbcor", include_flat=False)
+        assert out_noflat["data"]["residual_dynamic_range"]["value"] is None
+        assert out_noflat["data"]["residual_dynamic_range"]["flag"] == "UNAVAILABLE"
+        assert "PB-corrected" in out_noflat["data"]["residual_dynamic_range"]["note"]
+
+    def test_residual_dr_signed_qu_cube_and_zero_residual_rms(self, tmp_path):
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        rng = np.random.default_rng(24)
+        shape = (24, 24, 2, 1)
+        pb = np.full((24, 24, 1, 1), 0.5, dtype=float)
+        res_arr = rng.normal(0.0, 0.001, shape)
+        flat_arr = res_arr.copy()
+        flat_arr[12, 12, 0, 0] = -0.050  # Dominant negative Q signal
+        pbcor_arr = flat_arr / pb  # -0.100 in .pbcor
+
+        pbcor_dir = tmp_path / "qu_dr.image.pbcor"
+        flat_dir = tmp_path / "qu_dr.image"
+        res_dir = tmp_path / "qu_dr.residual"
+        pb_dir = tmp_path / "qu_dr.pb"
+        for d in (pbcor_dir, flat_dir, res_dir, pb_dir):
+            d.mkdir()
+
+        arrays = {
+            "qu_dr.image.pbcor": pbcor_arr,
+            "qu_dr.image": flat_arr,
+            "qu_dr.residual": res_arr,
+            "qu_dr.pb": pb,
+        }
+
+        def fake_open(path):
+            arr = arrays[Path(path).name]
+            ia = MagicMock()
+            ia.shape.return_value = list(arr.shape)
+            ia.getchunk.return_value = arr
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["Q", "U"])
+            ia.restoringbeam.return_value = _mock_beam()
+            ia.statistics.side_effect = lambda robust=False, **kw: (
+                {"medabsdevmed": [0.001]}
+                if robust
+                else {"max": [float(np.max(arr))], "min": [float(np.min(arr))], "rms": [0.002]}
+            )
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open):
+            out = image_stats.run(str(pbcor_dir), pb_level=0.1)
+
+        d = out["data"]
+        assert d["flat_noise_peak_jy"]["value"] == pytest.approx(-0.050)
+        assert d["residual_dynamic_range"]["flag"] == "COMPLETE"
+        assert 35.0 < d["residual_dynamic_range"]["value"] < 70.0
+
+        # Zero residual RMS -> UNAVAILABLE (no ZeroDivisionError)
+        arrays["qu_dr.residual"] = np.zeros(shape, dtype=float)
+        with patch.object(image_stats, "open_image", side_effect=fake_open):
+            out_zero = image_stats.run(str(pbcor_dir), pb_level=0.1)
+
+        assert out_zero["data"]["residual_rms_jy"]["value"] == pytest.approx(0.0)
+        assert out_zero["data"]["residual_dynamic_range"]["value"] is None
+        assert out_zero["data"]["residual_dynamic_range"]["flag"] == "UNAVAILABLE"
+        assert out_zero["data"]["residual_dynamic_range"]["note"] == "residual_rms_jy <= 0"
+
+
+class TestEdgeCaseHardening:
+    """Corrupt sibling residual/pb, all-masked images/planes, JSON safety, and pb_level checks."""
+
+    def test_corrupt_residual_and_corrupt_pb_degrade_cleanly(self, tmp_path):
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        # 1) Standalone image with missing .residual/.pb emits NO _residual_rms warning
+        standalone = tmp_path / "solo.image"
+        standalone.mkdir()
+        warns_solo: list[str] = []
+        rms, _reg, why = image_stats._residual_rms(str(standalone), 0.1, [], warns_solo)
+        assert rms is None
+        assert why is not None and "not found" in why
+        assert warns_solo == []
+
+        # 2) Corrupt .residual raises during open_image -> clean UNAVAILABLE + warning
+        img_dir = tmp_path / "badres.image"
+        res_dir = tmp_path / "badres.residual"
+        pb_dir = tmp_path / "badres.pb"
+        for d in (img_dir, res_dir, pb_dir):
+            d.mkdir()
+
+        img = np.zeros((16, 16, 1, 1), dtype=float)
+        img[8, 8, 0, 0] = 0.10
+        pb = np.full((16, 16, 1, 1), 0.8, dtype=float)
+
+        def fake_open_bad_res(path):
+            name = Path(path).name
+            if name == "badres.residual":
+                raise RuntimeError("corrupt residual table")
+            a = pb if name == "badres.pb" else img
+            ia = MagicMock()
+            ia.shape.return_value = list(a.shape)
+            ia.getchunk.return_value = a
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+            ia.restoringbeam.return_value = _mock_beam()
+            ia.statistics.side_effect = [
+                {"medabsdevmed": [0.001]},
+                {"max": [0.10], "min": [0.0], "rms": [0.002]},
+            ]
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with patch.object(image_stats, "open_image", side_effect=fake_open_bad_res):
+            out = image_stats.run(str(img_dir), pb_level=0.1)
+
+        assert out["status"] == "ok"
+        assert out["data"]["residual_rms_jy"]["value"] is None
+        assert out["data"]["residual_rms_jy"]["flag"] == "UNAVAILABLE"
+        assert "read failed" in out["data"]["residual_rms_jy"]["note"]
+        assert out["data"]["residual_dynamic_range"]["flag"] == "UNAVAILABLE"
+        assert any("badres.residual" in w for w in out["warnings"])
+
+        # 3) Corrupt .pb in _residual_rms also degrades cleanly
+        def fake_open_bad_pb(path):
+            if Path(path).name == "badres.pb":
+                raise RuntimeError("corrupt pb table")
+            return fake_open_bad_res(path)
+
+        warns_pb: list[str] = []
+        with patch.object(image_stats, "open_image", side_effect=fake_open_bad_pb):
+            rms2, _reg2, why2 = image_stats._residual_rms(str(img_dir), 0.1, [], warns_pb)
+        assert rms2 is None
+        assert why2 is not None and "read failed" in why2
+        assert any("badres.pb" in w for w in warns_pb)
+
+    def test_all_masked_image_no_index_error_or_nan_json(self, tmp_path):
+        import json
+
+        from ms_inspect.tools import image_stats
+
+        img_dir = tmp_path / "masked.image"
+        img_dir.mkdir()
+
+        ia = MagicMock()
+        ia.shape.return_value = [16, 16, 1, 1]
+        ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+        ia.restoringbeam.return_value = _mock_beam()
+        ia.statistics.side_effect = [
+            {"medabsdevmed": []},
+            {"max": [], "min": [], "rms": []},
+        ]
+        cm = MagicMock()
+        cm.__enter__.return_value = ia
+
+        with patch.object(image_stats, "open_image", return_value=cm):
+            res = image_stats.run(str(img_dir), pb_level=0.1)
+
+        d = res["data"]
+        assert res["status"] == "ok"
+        assert d["rms_jy"]["value"] is None and d["rms_jy"]["flag"] == "UNAVAILABLE"
+        assert d["peak_jy"]["value"] is None and d["peak_jy"]["flag"] == "UNAVAILABLE"
+        assert d["min_jy"]["value"] is None and d["min_jy"]["flag"] == "UNAVAILABLE"
+        assert d["flat_noise_peak_jy"]["value"] is None
+        assert d["dynamic_range"]["value"] is None and d["dynamic_range"]["flag"] == "UNAVAILABLE"
+        assert d["detection"]["value"] == "unknown" and d["detection"]["flag"] == "UNAVAILABLE"
+        # Strict JSON serialization rejects NaN / Infinity
+        json.dumps(res, allow_nan=False)
+
+        # Overflowing dynamic_range (1e308 / 1e-300 -> inf) also stays JSON-safe
+        ia_ov = MagicMock()
+        ia_ov.shape.return_value = [16, 16, 1, 1]
+        ia_ov.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+        ia_ov.restoringbeam.return_value = _mock_beam()
+        ia_ov.statistics.side_effect = [
+            {"medabsdevmed": [1e-300]},
+            {"max": [1e308], "min": [0.0], "rms": [1e-300]},
+        ]
+        cm_ov = MagicMock()
+        cm_ov.__enter__.return_value = ia_ov
+        with patch.object(image_stats, "open_image", return_value=cm_ov):
+            res_ov = image_stats.run(str(img_dir), pb_level=0.1)
+        assert res_ov["data"]["dynamic_range"]["value"] is None
+        assert res_ov["data"]["dynamic_range"]["flag"] == "UNAVAILABLE"
+        json.dumps(res_ov, allow_nan=False)
+
+    def test_all_masked_planes_pb_masked_and_no_pb_no_zero_or_nan_json(self, tmp_path):
+        import json
+
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        # 1) PB-masked branch: chan 1 is all-NaN -> must produce None, NOT 0.0
+        img_dir = tmp_path / "cube_masked.image"
+        pb_dir = tmp_path / "cube_masked.pb"
+        img_dir.mkdir()
+        pb_dir.mkdir()
+
+        cube = np.zeros((16, 16, 1, 2), dtype=float)
+        cube[:, :, 0, 0] = np.random.default_rng(3).normal(0.0, 0.001, (16, 16))
+        cube[8, 8, 0, 0] = 0.05
+        cube[:, :, 0, 1] = np.nan  # all-masked channel
+        pb = np.full((16, 16, 1, 2), 0.8, dtype=float)
+
+        def fake_open(path):
+            a = pb if Path(path).name.endswith(".pb") else cube
+            ia = MagicMock()
+            ia.shape.return_value = list(a.shape)
+            ia.getchunk.return_value = a
+            ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+            cm = MagicMock()
+            cm.__enter__.return_value = ia
+            return cm
+
+        with (
+            patch.object(image_stats, "open_image", side_effect=fake_open),
+            fake_open(str(img_dir)) as ia_img,
+        ):
+            planes_pb = image_stats._per_plane_stats(
+                ia_img, [], [], image_path=str(img_dir), pb_level=0.1
+            )
+
+        assert planes_pb is not None and len(planes_pb) == 2
+        assert planes_pb[0]["peak_jy"] == pytest.approx(0.05)
+        empty = planes_pb[1]
+        assert empty["rms_jy"] is None
+        assert empty["peak_jy"] is None
+        assert empty["dynamic_range"] is None
+        assert empty["detection"] == "unknown"
+        assert empty["flat_noise_rms_jy"] is None
+        assert empty["flat_noise_peak_jy"] is None
+        assert empty["flat_noise_dynamic_range"] is None
+        json.dumps(planes_pb, allow_nan=False)
+
+        # 2) No-PB fallback branch: NaN plane (including signed Stokes Q) -> None, never JSON NaN
+        ia_nopb = MagicMock()
+        ia_nopb.shape.return_value = [16, 16, 2, 1]
+        ia_nopb.coordsys.side_effect = lambda: _mock_csys_for(["I", "Q"])
+        ia_nopb.statistics.side_effect = [
+            {"medabsdevmed": np.array([0.001, np.nan])},
+            {"max": np.array([0.05, np.nan]), "min": np.array([-0.002, -0.05])},
+        ]
+        planes_nopb = image_stats._per_plane_stats(ia_nopb, [], [])
+        assert planes_nopb is not None and len(planes_nopb) == 2
+        q_plane = next(p for p in planes_nopb if p["stokes"] == "Q")
+        assert q_plane["rms_jy"] is None
+        assert q_plane["peak_jy"] is None
+        assert q_plane["dynamic_range"] is None
+        assert q_plane["detection"] == "unknown"
+        assert q_plane["flat_noise_rms_jy"] is None
+        assert q_plane["flat_noise_peak_jy"] is None
+        json.dumps(planes_nopb, allow_nan=False)
+
+    @pytest.mark.parametrize(
+        "bad_pb",
+        [0.0, -0.1, 1.01, float("nan"), float("inf"), float("-inf"), True, False, "0.1", None],
+    )
+    def test_pb_level_invalid_raises_computation_error(self, tmp_path, bad_pb):
+        from ms_inspect.exceptions import ComputationError
+        from ms_inspect.tools.image_stats import run
+
+        img_dir = tmp_path / "t.image"
+        img_dir.mkdir()
+        with pytest.raises(ComputationError, match="pb_level"):
+            run(str(img_dir), pb_level=bad_pb)  # type: ignore[arg-type]
+
+    def test_pb_level_accepts_one_and_numpy_float32(self, tmp_path):
+        import json
+
+        import numpy as np
+
+        from ms_inspect.tools import image_stats
+
+        img_dir = tmp_path / "t.image"
+        img_dir.mkdir()
+        ia = MagicMock()
+        ia.shape.return_value = [16, 16, 1, 1]
+        ia.coordsys.side_effect = lambda: _mock_csys_for(["I"])
+        ia.restoringbeam.return_value = _mock_beam()
+        cm = MagicMock()
+        cm.__enter__.return_value = ia
+
+        for valid_pb in (1.0, np.float32(0.1)):
+            ia.statistics.side_effect = [
+                {"medabsdevmed": [0.001]},
+                {"max": [0.1], "min": [0.0], "rms": [0.002]},
+            ]
+            with patch.object(image_stats, "open_image", return_value=cm):
+                res = image_stats.run(str(img_dir), pb_level=valid_pb)
+            assert res["status"] == "ok"
+            pb_val = res["data"]["rms_region"]["value"]["pb_level"]
+            assert type(pb_val) is float
+            json.dumps(res, allow_nan=False)

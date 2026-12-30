@@ -41,9 +41,12 @@ from __future__ import annotations
 
 import contextlib
 import math
+import numbers
+import re
 from itertools import product
 from pathlib import Path
 
+from ms_inspect.exceptions import ComputationError
 from ms_inspect.util.casa_context import open_image
 from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import response_envelope
@@ -103,6 +106,23 @@ _DEG_PER_UNIT: dict[str, float] = {
     '"': 1.0 / 3600.0,
     "''": 1.0 / 3600.0,
 }
+
+
+def _first_finite(stats: dict, key: str) -> float | None:
+    """Return the first finite float from a CASA statistics dict entry, or None."""
+    arr = stats.get(key)
+    if arr is None:
+        return None
+    import numpy as np
+
+    try:
+        flat = np.asarray(arr, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if flat.size == 0:
+        return None
+    val = float(flat[0])
+    return val if math.isfinite(val) else None
 
 
 def _select_peak(max_v: float, min_v: float | None, stokes: str | None) -> float:
@@ -368,23 +388,31 @@ def _per_plane_stats(
                         sl = (slice(None), slice(None), *combo)
                         plane_img = img_pix[sl]
                         plane_pb = pb_bcast[sl]
-                        vals = plane_img[(plane_pb >= pb_level) & np.isfinite(plane_img)]
+                        vals = plane_img[
+                            (plane_pb >= pb_level) & np.isfinite(plane_pb) & np.isfinite(plane_img)
+                        ]
+                        rms_v: float | None = None
+                        peak_v: float | None = None
+                        dr: float | None = None
                         if vals.size > 0:
                             med_v = float(np.median(vals))
                             mad_v = float(np.median(np.abs(vals - med_v)))
-                            rms_v = _MAD_TO_SIGMA * mad_v
+                            rms_cand = _MAD_TO_SIGMA * mad_v
+                            if math.isfinite(rms_cand):
+                                rms_v = rms_cand
                             max_v = float(np.max(vals))
                             min_v = float(np.min(vals))
-                            peak_v = _select_peak(max_v, min_v, lab.get("stokes"))
-                            dr = abs(peak_v) / rms_v if rms_v > 0 else None
-                        else:
-                            rms_v = 0.0
-                            peak_v = 0.0
-                            dr = None
+                            peak_cand = _select_peak(max_v, min_v, lab.get("stokes"))
+                            if math.isfinite(peak_cand):
+                                peak_v = peak_cand
+                            if peak_v is not None and rms_v is not None and rms_v > 0:
+                                dr_cand = abs(peak_v) / rms_v
+                                if math.isfinite(dr_cand):
+                                    dr = dr_cand
                         entry = dict(lab)
-                        entry["rms_jy"] = round(rms_v, 9)
+                        entry["rms_jy"] = round(rms_v, 9) if rms_v is not None else None
                         entry["residual_rms_jy"] = None
-                        entry["peak_jy"] = round(peak_v, 9)
+                        entry["peak_jy"] = round(peak_v, 9) if peak_v is not None else None
                         entry["dynamic_range"] = round(dr, 1) if dr is not None else None
                         entry["detection"] = _classify_detection(dr)
                         entry["flat_noise_rms_jy"] = None
@@ -409,14 +437,17 @@ def _per_plane_stats(
                                     plane_res = res_pix[sl]
                                     plane_pb = pb_bcast[sl]
                                     rvals = plane_res[
-                                        (plane_pb >= pb_level) & np.isfinite(plane_res)
+                                        (plane_pb >= pb_level)
+                                        & np.isfinite(plane_pb)
+                                        & np.isfinite(plane_res)
                                     ]
                                     if rvals.size > 0:
                                         rmed = float(np.median(rvals))
                                         rrms = _MAD_TO_SIGMA * float(
                                             np.median(np.abs(rvals - rmed))
                                         )
-                                        entry["residual_rms_jy"] = round(rrms, 9)
+                                        if math.isfinite(rrms):
+                                            entry["residual_rms_jy"] = round(rrms, 9)
                             else:
                                 warnings.append(
                                     f"Sibling residual shape {res_pix.shape} does not match "
@@ -428,6 +459,7 @@ def _per_plane_stats(
                                 f"Could not read sibling residual ({residual_path.name}) for "
                                 f"per-plane residual_rms_jy: {exc}"
                             )
+                    is_pbcor_input = _is_pbcor_image(image_path)
                     flat_path = _sibling_flat_image(image_path)
                     if flat_path is not None:
                         try:
@@ -443,21 +475,33 @@ def _per_plane_stats(
                                     plane_flat = flat_pix[sl]
                                     plane_pb = pb_bcast[sl]
                                     fvals = plane_flat[
-                                        (plane_pb >= pb_level) & np.isfinite(plane_flat)
+                                        (plane_pb >= pb_level)
+                                        & np.isfinite(plane_pb)
+                                        & np.isfinite(plane_flat)
                                     ]
                                     if fvals.size > 0:
                                         fmed = float(np.median(fvals))
-                                        frms = _MAD_TO_SIGMA * float(
+                                        frms_cand = _MAD_TO_SIGMA * float(
                                             np.median(np.abs(fvals - fmed))
                                         )
-                                        fpeak = _select_peak(
+                                        fpeak_cand = _select_peak(
                                             float(np.max(fvals)),
                                             float(np.min(fvals)),
                                             entry.get("stokes"),
                                         )
-                                        fdr = abs(fpeak) / frms if frms > 0 else None
-                                        entry["flat_noise_rms_jy"] = round(frms, 9)
-                                        entry["flat_noise_peak_jy"] = round(fpeak, 9)
+                                        frms = frms_cand if math.isfinite(frms_cand) else None
+                                        fpeak = fpeak_cand if math.isfinite(fpeak_cand) else None
+                                        fdr: float | None = None
+                                        if fpeak is not None and frms is not None and frms > 0:
+                                            fdr_cand = abs(fpeak) / frms
+                                            if math.isfinite(fdr_cand):
+                                                fdr = fdr_cand
+                                        entry["flat_noise_rms_jy"] = (
+                                            round(frms, 9) if frms is not None else None
+                                        )
+                                        entry["flat_noise_peak_jy"] = (
+                                            round(fpeak, 9) if fpeak is not None else None
+                                        )
                                         entry["flat_noise_dynamic_range"] = (
                                             round(fdr, 1) if fdr is not None else None
                                         )
@@ -473,11 +517,16 @@ def _per_plane_stats(
                                 f"Could not read sibling flat-noise image ({flat_path.name}) for "
                                 f"per-plane flat_noise stats: {exc}"
                             )
-                    else:
+                    elif not is_pbcor_input:
                         for entry in planes_pb:
                             entry["flat_noise_rms_jy"] = entry["rms_jy"]
                             entry["flat_noise_peak_jy"] = entry["peak_jy"]
                             entry["flat_noise_dynamic_range"] = entry["dynamic_range"]
+                    else:
+                        warnings.append(
+                            "Sibling flat-noise image not found for PB-corrected input "
+                            f"({Path(image_path).name}); per-plane flat_noise_* metrics set to None."
+                        )
                     return planes_pb
                 warnings.append(
                     f"Sibling PB shape {pb_pix.shape} incompatible with image shape "
@@ -496,8 +545,15 @@ def _per_plane_stats(
         warnings.append(f"Per-plane statistics failed: {exc}")
         return None
 
-    mad = np.asarray(sr.get("medabsdevmed"), dtype=float).reshape(-1)
-    mx = np.asarray(ss.get("max"), dtype=float).reshape(-1)
+    mad_raw = sr.get("medabsdevmed")
+    mx_raw = ss.get("max")
+    if mad_raw is None or mx_raw is None:
+        warnings.append(
+            "Per-plane statistics did not return medabsdevmed/max; skipping per-plane breakdown."
+        )
+        return None
+    mad = np.asarray(mad_raw, dtype=float).reshape(-1)
+    mx = np.asarray(mx_raw, dtype=float).reshape(-1)
     mn_raw = ss.get("min")
     mn = (
         np.asarray(mn_raw, dtype=float).reshape(-1)
@@ -511,17 +567,36 @@ def _per_plane_stats(
         )
         return None
 
-    is_pbcor_input = bool(image_path and ".pbcor" in Path(image_path).name)
+    is_pbcor_input = _is_pbcor_image(image_path)
+    if is_pbcor_input:
+        warnings.append(
+            f"Per-plane flat_noise_* metrics unavailable on PB-corrected input "
+            f"({Path(image_path).name}) without sibling .pb mask."
+        )
     planes: list[dict] = []
     for lab, mad_v, max_v, min_v in zip(labels, mad, mx, mn, strict=True):
-        rms_v = _MAD_TO_SIGMA * float(mad_v)
+        mad_f = float(mad_v)
+        max_f = float(max_v)
+        rms_v: float | None = None
+        if math.isfinite(mad_f):
+            rms_cand = _MAD_TO_SIGMA * mad_f
+            if math.isfinite(rms_cand):
+                rms_v = rms_cand
         min_opt = float(min_v) if math.isfinite(min_v) else None
-        peak_v = _select_peak(float(max_v), min_opt, lab.get("stokes"))
-        dr = abs(peak_v) / rms_v if rms_v > 0 else None
+        peak_v: float | None = None
+        if math.isfinite(max_f):
+            peak_cand = _select_peak(max_f, min_opt, lab.get("stokes"))
+            if math.isfinite(peak_cand):
+                peak_v = peak_cand
+        dr: float | None = None
+        if peak_v is not None and rms_v is not None and rms_v > 0:
+            dr_cand = abs(peak_v) / rms_v
+            if math.isfinite(dr_cand):
+                dr = dr_cand
         entry = dict(lab)
-        entry["rms_jy"] = round(rms_v, 9)
+        entry["rms_jy"] = round(rms_v, 9) if rms_v is not None else None
         entry["residual_rms_jy"] = None
-        entry["peak_jy"] = round(peak_v, 9)
+        entry["peak_jy"] = round(peak_v, 9) if peak_v is not None else None
         entry["dynamic_range"] = round(dr, 1) if dr is not None else None
         entry["detection"] = _classify_detection(dr)
         entry["flat_noise_rms_jy"] = None if is_pbcor_input else entry["rms_jy"]
@@ -774,16 +849,29 @@ def _siblings(image_path: str) -> tuple[Path, Path]:
     return p.parent / f"{name}.residual", p.parent / f"{name}.pb"
 
 
+_PBCOR_FLAT_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".image.pbcor.tt0", ".image.tt0"),
+    (".image.tt0.pbcor", ".image.tt0"),
+    (".image.pbcor", ".image"),
+)
+
+_PBCOR_NAME_RE = re.compile(r"\.pbcor(?:\.tt\d+)?$", re.IGNORECASE)
+
+
+def _is_pbcor_image(image_path: str) -> bool:
+    """Return True when image_path names a PB-corrected CASA image."""
+    if not image_path:
+        return False
+    return bool(_PBCOR_NAME_RE.search(Path(image_path).name))
+
+
 def _sibling_flat_image(image_path: str) -> Path | None:
     """Flat-noise .image (or .image.tt0) sibling when image_path is a .pbcor image."""
     p = Path(image_path).expanduser().resolve()
     name = p.name
-    for pbcor_suf, flat_suf in (
-        (".image.pbcor.tt0", ".image.tt0"),
-        (".image.tt0.pbcor", ".image.tt0"),
-        (".image.pbcor", ".image"),
-    ):
-        if name.endswith(pbcor_suf):
+    lower_name = name.lower()
+    for pbcor_suf, flat_suf in _PBCOR_FLAT_SUFFIXES:
+        if lower_name.endswith(pbcor_suf):
             cand = p.parent / f"{name[: -len(pbcor_suf)]}{flat_suf}"
             return cand if cand.exists() else None
     return None
@@ -888,7 +976,10 @@ def _pixel_to_sky_deg(ia_res, pixel_idx: tuple[int, ...]) -> tuple[float | None,
 
 
 def _residual_rms(
-    image_path: str, pb_level: float, casa_calls: list[str]
+    image_path: str,
+    pb_level: float,
+    casa_calls: list[str],
+    warnings: list[str] | None = None,
 ) -> tuple[float | None, dict, str | None]:
     """Robust RMS of the sibling .residual where the sibling .pb >= pb_level."""
     residual, pb = _siblings(image_path)
@@ -903,11 +994,18 @@ def _residual_rms(
         return None, region, f"not found: {', '.join(missing)}"
     import numpy as np
 
-    with open_image(str(pb)) as ia_pb:
-        pb_pix = np.asarray(ia_pb.getchunk(), dtype=float)
-    with open_image(str(residual)) as ia_res:
-        res_pix = np.asarray(ia_res.getchunk(), dtype=float)
-        stokes_sel = _stokes_i_selector(ia_res, res_pix.shape)
+    try:
+        with open_image(str(pb)) as ia_pb:
+            pb_pix = np.asarray(ia_pb.getchunk(), dtype=float)
+        with open_image(str(residual)) as ia_res:
+            res_pix = np.asarray(ia_res.getchunk(), dtype=float)
+            stokes_sel = _stokes_i_selector(ia_res, res_pix.shape)
+    except Exception as exc:
+        if warnings is not None:
+            warnings.append(
+                f"Could not read sibling residual/PB images ({residual.name}, {pb.name}): {exc}"
+            )
+        return None, region, f"read failed: {exc}"
     pb_bcast = _broadcast_pb(pb_pix, res_pix.shape)
     if pb_bcast is None:
         return None, region, f"shape mismatch: pb {pb_pix.shape}, residual {res_pix.shape}"
@@ -920,12 +1018,15 @@ def _residual_rms(
         + (" [Stokes I]" if stokes_sel is not None else "")
         + f" where {pb.name} >= {pb_level}"
     )
-    vals = res_pix[(pb_bcast >= pb_level) & np.isfinite(res_pix)]
+    vals = res_pix[(pb_bcast >= pb_level) & np.isfinite(pb_bcast) & np.isfinite(res_pix)]
     region["n_pixels"] = int(vals.size)
     if vals.size == 0:
         return None, region, f"no pixels with pb >= {pb_level}"
     mad = float(np.median(np.abs(vals - np.median(vals))))
-    return _MAD_TO_SIGMA * mad, region, None
+    rms = _MAD_TO_SIGMA * mad
+    if not math.isfinite(rms):
+        return None, region, "non-finite residual RMS"
+    return rms, region, None
 
 
 def _pb_masked_extrema(
@@ -968,7 +1069,7 @@ def _pb_masked_extrema(
                 f"whole-image on {img_name} (sibling .pb shape mismatch)",
             )
         casa_calls.append(f"ia.getchunk() on {img_name} where {pb_path.name} >= {pb_level} [{tag}]")
-        vals = img_pix[(pb_bcast >= pb_level) & np.isfinite(img_pix)]
+        vals = img_pix[(pb_bcast >= pb_level) & np.isfinite(pb_bcast) & np.isfinite(img_pix)]
         if vals.size == 0:
             return None, None, f"no finite pixels on {img_name} with {pb_path.name} >= {pb_level}"
         return (
@@ -1009,16 +1110,27 @@ def _flat_noise_extrema(
     casa_calls: list[str],
     warnings: list[str],
 ) -> tuple[float | None, float | None, str]:
-    """(peak, min, note) on sibling flat-noise .image inside PB >= pb_level, else image_path."""
+    """(max, min, note) on flat-noise image inside PB >= pb_level, or (None, None, note) if unavailable."""
     flat_path = _sibling_flat_image(image_path)
     if flat_path is None:
+        if _is_pbcor_image(image_path):
+            img_name = Path(image_path).name
+            warnings.append(
+                f"Sibling flat-noise image not found for PB-corrected input ({img_name}); "
+                "flat_noise_peak_jy, flat_noise_min_jy, and negative_to_peak_ratio marked UNAVAILABLE."
+            )
+            return (
+                None,
+                None,
+                f"sibling flat-noise image not found for PB-corrected input ({img_name})",
+            )
         return primary_max, primary_min, primary_note
 
     try:
         with open_image(str(flat_path)) as ia_flat:
             st = ia_flat.statistics()
-            fmax = float(st["max"][0]) if st.get("max") is not None and len(st["max"]) > 0 else None
-            fmin = float(st["min"][0]) if st.get("min") is not None and len(st["min"]) > 0 else None
+            fmax = _first_finite(st, "max")
+            fmin = _first_finite(st, "min")
             return _pb_masked_extrema(
                 ia_flat,
                 str(flat_path),
@@ -1032,9 +1144,9 @@ def _flat_noise_extrema(
     except Exception as exc:
         warnings.append(
             f"Could not read sibling flat-noise image ({flat_path.name}): {exc}; "
-            "falling back to image_path extrema."
+            "flat_noise_peak_jy, flat_noise_min_jy, and negative_to_peak_ratio marked UNAVAILABLE."
         )
-        return primary_max, primary_min, f"{primary_note} (flat-noise sibling read failed)"
+        return None, None, f"sibling flat-noise image ({flat_path.name}) read failed: {exc}"
 
 
 def _mask_partitioned_residual_stats(
@@ -1107,7 +1219,7 @@ def _mask_partitioned_residual_stats(
         f"where {pb.name} >= {pb_level}"
     )
 
-    valid = (pb_bcast >= pb_level) & np.isfinite(res_pix)
+    valid = (pb_bcast >= pb_level) & np.isfinite(pb_bcast) & np.isfinite(res_pix)
     n_valid = int(valid.sum())
     if n_valid == 0:
         return _unavailable_all(f"no finite pixels with {pb.name} >= {pb_level}")
@@ -1561,7 +1673,12 @@ def _in_model_residual_stats(
     casa_calls.append(
         f"ia.getchunk() on {residual.name}{stokes_tag} over |{model_path.name}| > 0 where {pb.name} >= {pb_level}"
     )
-    valid = (pb_bcast >= pb_level) & np.isfinite(res_pix) & np.isfinite(mod_bcast)
+    valid = (
+        (pb_bcast >= pb_level)
+        & np.isfinite(pb_bcast)
+        & np.isfinite(res_pix)
+        & np.isfinite(mod_bcast)
+    )
     in_mod = valid & (np.abs(mod_bcast) > 0.0)
     if not np.any(in_mod):
         return _unavail(f"no nonzero pixels in {model_path.name} inside {pb.name} >= {pb_level}")
@@ -1679,6 +1796,18 @@ def run(
         Standard response envelope with rms_jy, peak_jy, dynamic_range,
         beam_major_arcsec, beam_minor_arcsec, beam_pa_deg.
     """
+    if (
+        isinstance(pb_level, bool)
+        or not isinstance(pb_level, numbers.Real)
+        or not math.isfinite(float(pb_level))
+        or not (0.0 < float(pb_level) <= 1.0)
+    ):
+        raise ComputationError(
+            f"pb_level must be a finite number in (0.0, 1.0], got {pb_level!r}.",
+            ms_path=image_path,
+        )
+    pb_level = float(pb_level)
+
     casa_calls: list[str] = []
     warnings: list[str] = []
 
@@ -1690,23 +1819,30 @@ def run(
         stats_robust = ia.statistics(robust=True)
         casa_calls.append(f"ia.statistics(robust=True) on {Path(image_path).name}")
 
-        mad_arr = stats_robust.get("medabsdevmed")
-        if mad_arr is None or len(mad_arr) == 0:
+        stats_simple: dict | None = None
+        mad_v = _first_finite(stats_robust, "medabsdevmed")
+        if mad_v is None:
             warnings.append(
-                "ia.statistics(robust=True) did not return medabsdevmed; falling back to rms."
+                "ia.statistics(robust=True) did not return a finite medabsdevmed; "
+                "falling back to rms."
             )
             stats_simple = ia.statistics()
-            rms_val = float(stats_simple["rms"][0])
-            casa_calls.append("ia.statistics() fallback for rms")
+            casa_calls.append(f"ia.statistics() on {Path(image_path).name}")
+            rms_val = _first_finite(stats_simple, "rms")
         else:
-            rms_val = _MAD_TO_SIGMA * float(mad_arr[0])
+            rms_cand = _MAD_TO_SIGMA * mad_v
+            rms_val = rms_cand if math.isfinite(rms_cand) else None
 
         # Peak: use simple statistics for max/min pixel value.
-        stats_simple = ia.statistics()
-        casa_calls.append(f"ia.statistics() on {Path(image_path).name}")
-        max_val = float(stats_simple["max"][0])
-        min_arr = stats_simple.get("min")
-        min_val = float(min_arr[0]) if min_arr is not None and len(min_arr) > 0 else None
+        if stats_simple is None:
+            stats_simple = ia.statistics()
+            casa_calls.append(f"ia.statistics() on {Path(image_path).name}")
+        max_val = _first_finite(stats_simple, "max")
+        min_val = _first_finite(stats_simple, "min")
+        if max_val is None:
+            warnings.append(
+                "ia.statistics() did not return a finite max (image may be all-masked)."
+            )
 
         # Per-plane breakdown for cubes / multi-Stokes images (None otherwise).
         planes = _per_plane_stats(
@@ -1725,17 +1861,17 @@ def run(
             and all(p.get("stokes") in _SIGNED_STOKES for p in planes)
         ):
             peak_stokes = planes[0]["stokes"]
-        peak_val = _select_peak(
-            pb_max_val if pb_max_val is not None else max_val,
-            min_jy_val if min_jy_val is not None else min_val,
-            peak_stokes,
+        eff_max = pb_max_val if pb_max_val is not None else max_val
+        eff_min = min_jy_val if min_jy_val is not None else min_val
+        peak_val: float | None = (
+            _select_peak(eff_max, eff_min, peak_stokes) if eff_max is not None else None
         )
         min_jy_note = (
             f"whole-image min ({extrema_note})"
             if extrema_note.startswith("whole-image")
             else (f"min pixel {extrema_note}" if min_jy_val is not None else extrema_note)
         )
-        flat_peak_val, flat_min_val, flat_note = _flat_noise_extrema(
+        flat_max_val, flat_min_val, flat_note = _flat_noise_extrema(
             ia,
             image_path,
             pb_level,
@@ -1744,6 +1880,11 @@ def run(
             extrema_note,
             casa_calls,
             warnings,
+        )
+        flat_peak_val: float | None = (
+            _select_peak(flat_max_val, flat_min_val, peak_stokes)
+            if flat_max_val is not None
+            else None
         )
 
         # Beam from image header.
@@ -1779,10 +1920,18 @@ def run(
     # ------------------------------------------------------------------
     # Dynamic range and negative-to-peak ratio
     # ------------------------------------------------------------------
-    if rms_val > 0:
-        dynamic_range = abs(peak_val) / rms_val
+    dynamic_range: float | None = None
+    if rms_val is not None and rms_val > 0 and peak_val is not None:
+        dr_cand = abs(peak_val) / rms_val
+        if math.isfinite(dr_cand):
+            dynamic_range = dr_cand
+        else:
+            warnings.append("Dynamic range overflowed to a non-finite value.")
+    elif rms_val is None or peak_val is None:
+        warnings.append(
+            "RMS or peak is unavailable (image may be all-masked); dynamic range not computable."
+        )
     else:
-        dynamic_range = None
         warnings.append("RMS is zero or negative; dynamic range not computable.")
 
     has_signed_stokes = single_stokes in _SIGNED_STOKES or (
@@ -1797,21 +1946,38 @@ def run(
         )
     elif flat_min_val is None:
         neg_to_peak = None
-        neg_to_peak_note = "flat_noise_min_jy unavailable"
+        neg_to_peak_note = f"flat_noise_min_jy unavailable ({flat_note})"
     elif flat_peak_val is None or flat_peak_val <= 0:
         neg_to_peak = None
-        neg_to_peak_note = "flat_noise_peak_jy <= 0"
+        neg_to_peak_note = (
+            f"flat_noise_peak_jy unavailable ({flat_note})"
+            if flat_peak_val is None
+            else "flat_noise_peak_jy <= 0"
+        )
     else:
-        neg_to_peak = abs(min(0.0, flat_min_val)) / flat_peak_val
-        neg_to_peak_note = f"abs(min(0, flat_noise_min_jy)) / flat_noise_peak_jy ({flat_note})"
+        ratio_cand = abs(min(0.0, flat_min_val)) / flat_peak_val
+        if math.isfinite(ratio_cand):
+            neg_to_peak = ratio_cand
+            neg_to_peak_note = f"abs(min(0, flat_noise_min_jy)) / flat_noise_peak_jy ({flat_note})"
+        else:
+            neg_to_peak = None
+            neg_to_peak_note = "negative_to_peak_ratio overflowed to non-finite value"
 
     # ------------------------------------------------------------------
     # Build response
     # ------------------------------------------------------------------
     data: dict = {
         "image_path": fmt_field(str(Path(image_path).expanduser().resolve())),
-        "rms_jy": fmt_field(round(rms_val, 9)),
-        "peak_jy": fmt_field(round(peak_val, 9)),
+        "rms_jy": fmt_field(
+            round(rms_val, 9) if rms_val is not None else None,
+            flag="COMPLETE" if rms_val is not None else "UNAVAILABLE",
+            note="no finite/unmasked pixels in image" if rms_val is None else None,
+        ),
+        "peak_jy": fmt_field(
+            round(peak_val, 9) if peak_val is not None else None,
+            flag="COMPLETE" if peak_val is not None else "UNAVAILABLE",
+            note="no finite/unmasked pixels in image" if peak_val is None else None,
+        ),
         "min_jy": fmt_field(
             round(min_jy_val, 9) if min_jy_val is not None else None,
             flag="COMPLETE" if min_jy_val is not None else "UNAVAILABLE",
@@ -1852,27 +2018,65 @@ def run(
         ),
     }
 
-    res_rms, region, why = _residual_rms(image_path, pb_level, casa_calls)
+    is_pbcor_input = _is_pbcor_image(image_path)
+    res_rms, region, why = _residual_rms(image_path, pb_level, casa_calls, warnings)
     res_stokes_tag = " (Stokes I plane)" if region.get("stokes") == "I" else ""
     data["residual_rms_jy"] = fmt_field(
         round(res_rms, 9) if res_rms is not None else None,
         flag="COMPLETE" if res_rms is not None else "UNAVAILABLE",
         note=why or f"1.4826 x MAD of .residual{res_stokes_tag} where .pb >= pb_level",
     )
-    res_dr_peak = peak_val
-    res_dr_note = "peak_jy / residual_rms_jy"
-    if region.get("stokes") == "I" and planes:
-        i_peaks = [
-            float(p["peak_jy"])
-            for p in planes
-            if p.get("stokes") == "I" and p.get("peak_jy") is not None
-        ]
-        if i_peaks:
-            res_dr_peak = max(i_peaks)
-            res_dr_note = "Stokes I peak / residual_rms_jy"
+
+    res_dr_val: float | None = None
+    res_dr_note: str
+    if res_rms is None:
+        res_dr_note = why or "residual_rms_jy unavailable"
+    elif res_rms <= 0:
+        res_dr_note = "residual_rms_jy <= 0"
+    elif region.get("stokes") == "I":
+        i_flat_peaks = (
+            [
+                float(p["flat_noise_peak_jy"])
+                for p in planes
+                if p.get("stokes") == "I" and p.get("flat_noise_peak_jy") is not None
+            ]
+            if planes
+            else []
+        )
+        if i_flat_peaks:
+            res_dr_peak = max(i_flat_peaks)
+            cand = abs(res_dr_peak) / res_rms
+            if math.isfinite(cand):
+                res_dr_val = round(cand, 1)
+                res_dr_note = "Stokes I flat_noise_peak_jy / residual_rms_jy"
+            else:
+                res_dr_note = "residual_dynamic_range overflowed to non-finite value"
+        elif is_pbcor_input:
+            detail = f" ({flat_note})" if flat_peak_val is None else ""
+            res_dr_note = (
+                f"Stokes I flat_noise_peak_jy unavailable{detail}; "
+                "will not divide PB-corrected peak by flat-noise residual_rms_jy"
+            )
+        else:
+            res_dr_note = "Stokes I flat_noise_peak_jy unavailable"
+    elif flat_peak_val is not None:
+        cand = abs(flat_peak_val) / res_rms
+        if math.isfinite(cand):
+            res_dr_val = round(cand, 1)
+            res_dr_note = "flat_noise_peak_jy / residual_rms_jy"
+        else:
+            res_dr_note = "residual_dynamic_range overflowed to non-finite value"
+    elif is_pbcor_input:
+        res_dr_note = (
+            f"flat_noise_peak_jy unavailable ({flat_note}); "
+            "will not divide PB-corrected peak by flat-noise residual_rms_jy"
+        )
+    else:
+        res_dr_note = f"flat_noise_peak_jy unavailable ({flat_note})"
+
     data["residual_dynamic_range"] = fmt_field(
-        round(abs(res_dr_peak) / res_rms, 1) if res_rms else None,
-        flag="COMPLETE" if res_rms else "UNAVAILABLE",
+        res_dr_val,
+        flag="COMPLETE" if res_dr_val is not None else "UNAVAILABLE",
         note=res_dr_note,
     )
     data["rms_region"] = fmt_field(region)

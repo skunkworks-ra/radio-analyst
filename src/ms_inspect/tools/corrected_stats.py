@@ -24,9 +24,13 @@ import math
 import numpy as np
 
 from ms_inspect.util.casa_context import open_table, validate_ms_path
+from ms_inspect.util.formatting import (
+    CompletionFlag,
+    normalize_field_sel,
+    response_envelope,
+)
 from ms_inspect.util.formatting import field as fmt_field
-from ms_inspect.util.formatting import normalize_field_sel, response_envelope
-from ms_inspect.util.selection import parallel_corr_by_ddid
+from ms_inspect.util.selection import match_field_names, parallel_corr_by_ddid
 
 TOOL_NAME = "ms_corrected_stats"
 
@@ -48,6 +52,7 @@ def _collect_channel_averaged_vis(
     par_idx: list[int],
     chan_start: int | None,
     chan_end: int | None,
+    flag_row: np.ndarray | None = None,
 ) -> np.ndarray:
     """Vector-average parallel-hand unflagged visibilities across [chan_start:chan_end]."""
     cs = 0 if chan_start is None else max(0, chan_start)
@@ -55,7 +60,12 @@ def _collect_channel_averaged_vis(
     if cs >= ce or not par_idx:
         return np.empty(0, dtype=complex)
     d = data[par_idx, cs:ce, :]
-    good = ~flag[par_idx, cs:ce, :]
+    good = ~np.asarray(flag[par_idx, cs:ce, :], dtype=bool)
+    if flag_row is not None:
+        frow = np.asarray(flag_row, dtype=bool)
+        if frow.ndim != 1 or frow.shape[0] != d.shape[2]:
+            raise ValueError(f"flag_row must be 1D of length {d.shape[2]}, got shape {frow.shape}")
+        good = good & (~frow[np.newaxis, np.newaxis, :])
     cnt = good.sum(axis=1)  # [n_par, n_rows]
     dsum = np.where(good, d, 0).sum(axis=1)
     vavg = np.divide(dsum, cnt, out=np.full(dsum.shape, np.nan, dtype=complex), where=cnt > 0)
@@ -93,6 +103,7 @@ def _field_stats(
     par_idx: list[int],
     chan_start: int | None,
     chan_end: int | None,
+    flag_row: np.ndarray | None = None,
 ) -> dict:
     """
     Compute amplitude/phase stats for one field's visibility block.
@@ -103,6 +114,7 @@ def _field_stats(
         par_idx: parallel-hand correlation indices.
         chan_start, chan_end: inclusive/exclusive channel slice bounds
             (Python slice semantics); None means open-ended.
+        flag_row: optional 1D bool array [n_rows] (True = entire row flagged).
 
     The visibilities are vector-averaged over the channel range per
     (correlation, row) BEFORE computing statistics. This is essential: a single
@@ -113,7 +125,9 @@ def _field_stats(
 
     Returns a dict of plain Python floats/ints (no field() wrappers).
     """
-    return _stats_from_vis(_collect_channel_averaged_vis(data, flag, par_idx, chan_start, chan_end))
+    return _stats_from_vis(
+        _collect_channel_averaged_vis(data, flag, par_idx, chan_start, chan_end, flag_row=flag_row)
+    )
 
 
 def _corr_codes(ms_str: str) -> list[int]:
@@ -128,8 +142,35 @@ def _field_id_map(ms_str: str) -> dict[int, str]:
     from pathlib import Path
 
     with open_table(str(Path(ms_str) / "FIELD")) as tb:
-        names = list(tb.getcol("NAME"))
+        names = [str(n) for n in tb.getcol("NAME")] if int(tb.nrows()) > 0 else []
     return {i: n for i, n in enumerate(names)}
+
+
+def _resolve_field_tokens(names: list[str], field_sel: str) -> tuple[list[int], list[str], bool]:
+    """Resolve a CASA field selection into (target_ids, not_found, explicit).
+
+    Supports comma-separated exact names, integer FIELD_IDs ('0'), ID ranges
+    ('0~2'), and shell wildcards ('SRC_*') via match_field_names, falling back
+    to exact name matching for fields whose literal NAME is numeric or contains
+    glob metacharacters. Unmatched tokens are collected in `not_found` rather
+    than raising so callers receive partial results and structured warnings.
+    """
+    tokens = [tok.strip() for tok in field_sel.split(",") if tok.strip()]
+    if not tokens:
+        return list(range(len(names))), [], False
+
+    matched: set[int] = set()
+    not_found: set[str] = set()
+    for tok in tokens:
+        try:
+            matched.update(match_field_names(names, tok))
+        except ValueError:
+            exact = [i for i, nm in enumerate(names) if nm == tok]
+            if exact:
+                matched.update(exact)
+            else:
+                not_found.add(tok)
+    return sorted(matched), sorted(not_found), True
 
 
 def run(
@@ -163,24 +204,32 @@ def run(
 
     name_map = _field_id_map(ms_str)
     casa_calls.append("tb.open(FIELD) → NAME")
-    wanted_names = {n.strip() for n in field.split(",") if n.strip()}
-    target_ids = [fid for fid, nm in name_map.items() if (not wanted_names or nm in wanted_names)]
-    not_found = sorted(wanted_names - set(name_map.values()))
+    field_names = [name_map[i] for i in range(len(name_map))]
+    target_ids, not_found, explicit = _resolve_field_tokens(field_names, field)
     if not_found:
+        available = ", ".join(sorted(set(name_map.values()))) or "none"
         warnings.append(
-            f"Not in the FIELD table, not measured: {', '.join(not_found)} "
-            f"(fields: {', '.join(sorted(set(name_map.values())))})."
+            f"Not in the FIELD table, not measured: {', '.join(not_found)} (fields: {available})."
         )
     if not target_ids:
+        empty_table_unselected = not name_map and not explicit
+        pf_note = (
+            "FIELD table is empty."
+            if empty_table_unselected
+            else f"No fields matched selection '{field}'."
+        )
+        fnm_note = "FIELD table is empty" if empty_table_unselected else "not in the FIELD table"
+        if empty_table_unselected:
+            warnings.append("FIELD table is empty; no fields measured.")
         return response_envelope(
             tool_name=TOOL_NAME,
             ms_path=ms_path,
             data={
-                "per_field": fmt_field(
-                    [], flag="UNAVAILABLE", note=f"No fields matched selection '{field}'."
-                ),
-                "fields_not_measured": not_found,
+                "per_field": fmt_field([], flag="UNAVAILABLE", note=pf_note),
+                "fields_not_measured": fmt_field(not_found, flag="UNAVAILABLE", note=fnm_note),
                 "datacolumn": datacolumn,
+                "chan_start": chan_start,
+                "chan_end": chan_end,
             },
             warnings=warnings,
             casa_calls=casa_calls,
@@ -193,7 +242,8 @@ def run(
     )
 
     per_field: list[dict] = []
-    no_rows: list[str] = []
+    measured_names: set[str] = set()
+    no_rows_raw: list[str] = []
     par_idx = par_idx_by_dd[0] if par_idx_by_dd else []
     with open_table(ms_str) as tb:
         col_names = set(tb.colnames())
@@ -204,6 +254,8 @@ def run(
                 f"{datacolumn} column not present in {ms_path}.",
                 ms_path=ms_path,
             )
+        has_flag_row = "FLAG_ROW" in col_names
+        cols_read = f"{datacolumn}, FLAG, FLAG_ROW" if has_flag_row else f"{datacolumn}, FLAG"
         for fid in target_ids:
             sub = tb.query(f"FIELD_ID == {fid}")
             try:
@@ -212,7 +264,7 @@ def run(
             finally:
                 sub.close()
             if n_rows == 0:
-                no_rows.append(name_map[fid])
+                no_rows_raw.append(name_map[fid])
                 continue
             step = max(1, -(-n_rows // max_rows))
             if step > 1:
@@ -231,18 +283,23 @@ def run(
                         continue
                     data = dsub.getcol(datacolumn, rowincr=step)
                     flag = dsub.getcol("FLAG", rowincr=step)
+                    flag_row = dsub.getcol("FLAG_ROW", rowincr=step) if has_flag_row else None
                 finally:
                     dsub.close()
                 vis_parts.append(
-                    _collect_channel_averaged_vis(data, flag, par_idx, chan_start, chan_end)
+                    _collect_channel_averaged_vis(
+                        data, flag, par_idx, chan_start, chan_end, flag_row=flag_row
+                    )
                 )
             pooled = np.concatenate(vis_parts) if vis_parts else np.empty(0, dtype=complex)
             stats = _stats_from_vis(pooled)
             casa_calls.append(
                 f"tb.query(FIELD_ID=={fid} && DATA_DESC_ID in {dd_ids}) -> "
-                f"{datacolumn}, FLAG (rowincr={step})"
+                f"{cols_read} (rowincr={step})"
             )
             flagged = stats["amp_median"] is None
+            val_flag: CompletionFlag = "UNAVAILABLE" if flagged else "COMPLETE"
+            measured_names.add(name_map[fid])
             per_field.append(
                 {
                     "field_id": fid,
@@ -250,16 +307,19 @@ def run(
                     "n_samples": fmt_field(stats["n_samples"]),
                     "amp_median": fmt_field(
                         stats["amp_median"],
-                        flag="UNAVAILABLE" if flagged else "COMPLETE",
+                        flag=val_flag,
                         note="all data flagged" if flagged else None,
                     ),
-                    "amp_robust_std": fmt_field(stats["amp_robust_std"]),
-                    "amp_p95": fmt_field(stats["amp_p95"]),
-                    "phase_rms_deg": fmt_field(stats["phase_rms_deg"]),
+                    "amp_robust_std": fmt_field(stats["amp_robust_std"], flag=val_flag),
+                    "amp_p95": fmt_field(stats["amp_p95"], flag=val_flag),
+                    "phase_rms_deg": fmt_field(stats["phase_rms_deg"], flag=val_flag),
                 }
             )
 
-    data_out = {
+    # Deduplicate 0-row field names and exclude any name measured via another FIELD_ID.
+    unmeasured_no_rows = list(dict.fromkeys(nm for nm in no_rows_raw if nm not in measured_names))
+
+    data_out: dict = {
         "datacolumn": datacolumn,
         "chan_start": chan_start,
         "chan_end": chan_end,
@@ -267,16 +327,33 @@ def run(
         "averaging": "vector-averaged over the channel range per (corr, row) before stats",
         "per_field": per_field,
     }
-    if no_rows:
-        warnings.append(f"No rows for field(s): {', '.join(no_rows)}.")
     if not per_field:
         data_out["per_field"] = fmt_field(
-            [], flag="UNAVAILABLE", note="selected fields have no rows"
+            [],
+            flag="UNAVAILABLE",
+            note="selected fields have no rows" if explicit else "no fields in the MS have rows",
         )
-    if not_found or no_rows:
-        data_out["fields_not_measured"] = fmt_field(
-            not_found + no_rows, flag="PARTIAL", note="not in the FIELD table, or no rows"
-        )
+
+    if explicit or not per_field:
+        reported_no_rows = unmeasured_no_rows
+    else:
+        reported_no_rows = []
+        if unmeasured_no_rows:
+            # Unused setup FIELD rows under field="" should not downgrade completeness.
+            data_out["empty_fields"] = unmeasured_no_rows
+
+    if reported_no_rows:
+        warnings.append(f"No rows for field(s): {', '.join(reported_no_rows)}.")
+    if not_found or reported_no_rows:
+        missing = list(dict.fromkeys(not_found + reported_no_rows))
+        fnm_flag: CompletionFlag = "UNAVAILABLE" if not per_field else "PARTIAL"
+        if not_found and reported_no_rows:
+            fnm_note = "not in the FIELD table, or no rows"
+        elif not_found:
+            fnm_note = "not in the FIELD table"
+        else:
+            fnm_note = "no rows"
+        data_out["fields_not_measured"] = fmt_field(missing, flag=fnm_flag, note=fnm_note)
     return response_envelope(
         tool_name=TOOL_NAME,
         ms_path=ms_path,
