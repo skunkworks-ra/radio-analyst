@@ -1,0 +1,21 @@
+version: 2
+updates:
+  # Security updates only, in one PR. They edit requirements-uv.txt alone:
+  # update pixi.lock to match, then run `pixi run lock-uv`.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/*"]
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
