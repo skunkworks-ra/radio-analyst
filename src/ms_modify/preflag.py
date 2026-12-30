@@ -313,8 +313,8 @@ def run(
     casa_calls: list[str] = []
     warnings: list[str] = []
 
-    cal_fields = normalize_field_sel(cal_fields).strip()
-    spw = normalize_spw_sel(spw).strip()
+    cal_fields = normalize_field_sel(cal_fields or "").strip()
+    spw = normalize_spw_sel(spw or "").strip()
     if do_split and not cal_fields:
         from ms_inspect.exceptions import ComputationError
 
@@ -360,6 +360,15 @@ def run(
             "it will not be updated."
         )
 
+    active_debug_tasks = (
+        ("flagdata", "mstransform")
+        if (do_split and spw)
+        else (("flagdata", "split") if do_split else ("flagdata",))
+    )
+    _debug = debug_mode.validate(debug, debug_params, active_debug_tasks)
+    if _debug:
+        warnings.append(debug_mode.note(_debug))
+
     # Always write the flag command list
     cmds_content = _build_cmds_content(
         online_flag_file, shadow_tolerance_m, do_tfcrop, quack_interval_s
@@ -381,10 +390,6 @@ def run(
         spw=spw,
         do_split=do_split,
     )
-    active_debug_tasks = DEBUG_TASKS if do_split else ("flagdata",)
-    _debug = debug_mode.validate(debug, debug_params, active_debug_tasks)
-    if _debug:
-        warnings.append(debug_mode.note(_debug))
     write_script(script_path, script_content)
     debug_mode.inject_file(script_path, _debug)
     casa_calls.append(f"write_script → {script_path}")
@@ -478,10 +483,16 @@ def run(
         ) from exc
 
     if do_split:
-        casa_calls.append(
-            f"casatasks.split(field='{cal_fields}', outputvis='{cal_ms}', "
-            f"datacolumn='data', keepflags=False)"
-        )
+        if spw:
+            casa_calls.append(
+                f"casatasks.mstransform(field={cal_fields!r}, spw={spw!r}, "
+                f"outputvis={cal_ms!r}, datacolumn='data', keepflags=False, reindex=False)"
+            )
+        else:
+            casa_calls.append(
+                f"casatasks.split(field={cal_fields!r}, outputvis={cal_ms!r}, "
+                f"datacolumn='data', keepflags=False)"
+            )
         try:
             _archive_cal_ms(cal_ms, ms_str, str(workdir_path))
             split_kwargs: dict = {
@@ -492,7 +503,6 @@ def run(
                 "keepflags": False,
             }
             if spw:
-                casa_calls.append(f"casatasks.mstransform(spw='{spw}', reindex=False)")
                 mstransform(**split_kwargs, spw=spw, reindex=False)
             else:
                 split(**split_kwargs)
@@ -500,7 +510,7 @@ def run(
             from ms_inspect.exceptions import ComputationError
 
             raise ComputationError(
-                f"split to calibrators.ms failed: {exc}",
+                f"{'mstransform' if spw else 'split'} to calibrators.ms failed: {exc}",
                 ms_path=ms_path,
             ) from exc
 

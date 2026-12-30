@@ -403,28 +403,39 @@ from casatasks import {task}
 _result = {task}(**PARAMS)
 with open({result_path!r}, "w") as _fh:
     json.dump(_json_safe(_result), _fh, default=_json_default)
-{record_block}print("Done: {task}. Return value in {result_path}")
+{record_block}print("Done:", {task!r}, "Return value in:", {result_path!r})
 """
 
 
-def _active_stage_log_ms_paths(workdir_path: Path) -> set[Path]:
-    """Resolved MS paths already operated on by this reduction in stage_log.jsonl."""
-    from contextlib import suppress
+def _normalize_ms_path(raw: Any) -> Path | None:
+    """Return a resolved Path when ``raw`` names a .ms/.mms dataset, else None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().rstrip("/\\")
+    if not cleaned or Path(cleaned).suffix.lower() not in {".ms", ".mms"}:
+        return None
+    try:
+        return Path(cleaned).expanduser().resolve()
+    except Exception:
+        return None
 
+
+def _active_stage_log_ms_paths(workdir_path: Path) -> set[Path]:
+    """Resolved MS paths from completed (exists=True) entries in stage_log.jsonl."""
     from ms_inspect.util.stage_log import read_stage_log
 
     paths: set[Path] = set()
     for entry in read_stage_log(workdir_path):
-        prod = entry.get("product")
-        if isinstance(prod, str) and prod.strip().endswith(".ms"):
-            with suppress(Exception):
-                paths.add(Path(prod).expanduser().resolve())
+        if entry.get("exists") is not True:
+            continue
+        prod_path = _normalize_ms_path(entry.get("product"))
+        if prod_path is not None:
+            paths.add(prod_path)
         ep = entry.get("params")
         if isinstance(ep, dict):
-            mp = ep.get("ms_path")
-            if isinstance(mp, str) and mp.strip().endswith(".ms"):
-                with suppress(Exception):
-                    paths.add(Path(mp).expanduser().resolve())
+            ms_path = _normalize_ms_path(ep.get("ms_path"))
+            if ms_path is not None:
+                paths.add(ms_path)
     return paths
 
 

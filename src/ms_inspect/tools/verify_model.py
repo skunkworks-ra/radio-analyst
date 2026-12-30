@@ -8,11 +8,14 @@ model that was actually written, or like an untouched / clobbered one?"
 It measures — it does not decide. Three smell tests per field, each surfaced as
 a CompletionFlag on a numeric field; the skill reasons about what to do:
 
-  1. Default-pinned — an unwritten model sits at CASA's default MODEL_DATA=1+0j:
-     parallel-hand amplitude ~1.0 AND near-zero phase scatter. This is the exact
+  1. Default-pinned — an unwritten model sits at CASA's default MODEL_DATA=1+0j
+     (parallel hands = 1+0j, cross hands = 0+0j): parallel-hand amplitude
+     within tight tolerance of 1.0, flat phase around 0 deg, zero amplitude
+     spread across channels/SPWs, and zero cross-hands. This is the exact
      signature of the flux-scale trap (a field left at 1 Jy makes fluxscale come
-     out order-of-magnitude low). Gated on BOTH amp≈1 and flat phase, because a
-     genuine calibrator can legitimately be ~1 Jy.
+     out order-of-magnitude low). Gated tightly on amp, phase, amplitude spread,
+     and absent cross-hands so genuine ~1 Jy point-source calibrators (e.g.
+     3C48 / 3C138 at Ka-band) do not false-positive.
   2. Plausibility band — parallel-hand amplitude outside a physical Jy range is
      SUSPECT. A weak backstop for gross corruption only.
   3. Polarization presence — for fields the caller marks as pol-angle calibrators
@@ -39,6 +42,9 @@ from ms_inspect.util.selection import corr_codes_by_ddid
 TOOL_NAME = "ms_verify_model"
 
 _DEFAULT_MAX_ROWS = 200_000
+_DEFAULT_AMP_TOL = 1e-5
+_DEFAULT_PHASE_RMS_DEG = 1e-3
+_DEFAULT_AMP_STD_TOL = 1e-5
 # CASA Stokes codes: parallel-hand RR/LL/XX/YY and cross-hand RL/LR/XY/YX.
 _PARALLEL_CODES = {5, 8, 9, 12}
 _CROSSHAND_CODES = {6, 7, 10, 11}
@@ -83,28 +89,42 @@ def _model_metrics(
 def _collect(
     data: np.ndarray, flag: np.ndarray, par_idx: list[int], cross_idx: list[int]
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Unflagged non-zero parallel-hand samples, and unflagged cross-hand samples
-    (None when this data description has no cross-hand correlations).
+    """Unflagged finite non-zero parallel-hand samples, and unflagged finite
+    cross-hand samples (None when this data description has no cross-hand
+    correlations).
 
     Zero cross-hand samples are intentionally retained so partial-band or
     full-band Stokes-I clobbers (RL = LR = 0) are visible in the median and
     per-DDID checks rather than stripped away.
     """
     pvis = data[par_idx, :, :][~flag[par_idx, :, :]]
-    pvis = pvis[np.abs(pvis) > 0]
+    pvis = pvis[np.isfinite(pvis)]
+    pvis = pvis[(pvis.real != 0) | (pvis.imag != 0)]
     cvis = None
     if cross_idx:
         cvis = data[cross_idx, :, :][~flag[cross_idx, :, :]]
+        cvis = cvis[np.isfinite(cvis)]
     return pvis, cvis
 
 
 def _metrics_from(pvis: np.ndarray, cvis: np.ndarray | None) -> dict:
     n_par = int(pvis.size)
     if n_par == 0:
-        return {"n_par": 0, "par_amp": None, "par_phase_rms": None, "cross_amp": None}
+        return {
+            "n_par": 0,
+            "par_amp": None,
+            "par_amp_std": None,
+            "par_phase_rms": None,
+            "cross_amp": None,
+        }
 
-    par_amp = float(np.median(np.abs(pvis)))
-    phase = np.angle(pvis) * (180.0 / math.pi)
+    # Cast to complex128 before magnitude/phase so large complex64 arrays
+    # neither overflow near 3e38 nor suffer float32 accumulation error in std.
+    pvis64 = pvis.astype(np.complex128, copy=False)
+    amps = np.abs(pvis64)
+    par_amp = float(np.median(amps))
+    par_amp_std = float(np.std(amps))
+    phase = np.angle(pvis64) * (180.0 / math.pi)
     par_phase_rms = float(np.sqrt(np.mean(phase**2)))
 
     cross_amp: float | None = None
@@ -112,12 +132,15 @@ def _metrics_from(pvis: np.ndarray, cvis: np.ndarray | None) -> dict:
         # Median over ALL unflagged cross-hand samples (including exact zeros so
         # partial-band clobbering is not masked). If cross_idx exists and all
         # cross-hand samples were flagged, cvis is empty -> 0.0.
-        cross_amp = float(np.median(np.abs(cvis))) if cvis.size else 0.0
+        cross_amp = (
+            float(np.median(np.abs(cvis.astype(np.complex128, copy=False)))) if cvis.size else 0.0
+        )
 
     return {
         "n_par": n_par,
         "par_amp": round(par_amp, 6),
-        "par_phase_rms": round(par_phase_rms, 3),
+        "par_amp_std": round(par_amp_std, 6),
+        "par_phase_rms": round(par_phase_rms, 4),
         "cross_amp": None if cross_amp is None else round(cross_amp, 6),
     }
 
@@ -134,6 +157,8 @@ def classify(
     crosshand_ratio_thresh: float,
     unpolarized_spws: list[int] | None = None,
     n_spws_checked: int = 0,
+    par_amp_std: float | None = None,
+    default_amp_std_tol: float = _DEFAULT_AMP_STD_TOL,
 ) -> tuple[str, float | None, list[str]]:
     """Pure classification of one field's MODEL metrics.
 
@@ -142,15 +167,35 @@ def classify(
     """
     reasons: list[str] = []
 
-    if abs(par_amp - 1.0) <= default_amp_tol and par_phase_rms <= default_phase_rms_deg:
-        reasons.append("pinned at MODEL=1 Jy default (amp~1, flat phase) -- model likely unwritten")
-    if par_amp < plausible_min_jy or par_amp > plausible_max_jy:
+    is_default_pinned = (
+        math.isfinite(par_amp)
+        and math.isfinite(par_phase_rms)
+        and abs(par_amp - 1.0) <= default_amp_tol
+        and 0.0 <= par_phase_rms <= default_phase_rms_deg
+        and (
+            par_amp_std is None
+            or (math.isfinite(par_amp_std) and 0.0 <= par_amp_std <= default_amp_std_tol)
+        )
+        and (
+            cross_amp is None or (math.isfinite(cross_amp) and 0.0 <= cross_amp <= default_amp_tol)
+        )
+    )
+    if is_default_pinned:
+        reasons.append(
+            "pinned at MODEL=1 Jy default (amp~1, flat phase, zero spread) -- model likely unwritten"
+        )
+    if not math.isfinite(par_amp) or par_amp < plausible_min_jy or par_amp > plausible_max_jy:
         reasons.append(
             f"par_amp {par_amp} Jy outside plausible band [{plausible_min_jy}, {plausible_max_jy}]"
         )
 
     ratio: float | None = None
-    if cross_amp is not None and par_amp > 0:
+    if (
+        cross_amp is not None
+        and math.isfinite(cross_amp)
+        and math.isfinite(par_amp)
+        and par_amp > 0
+    ):
         ratio = round(cross_amp / par_amp, 6)
     if is_polcal:
         bad_spws = sorted(set(unpolarized_spws or []))
@@ -179,12 +224,13 @@ def run(
     ms_path: str,
     field: str = "",
     polcal_fields: str = "",
-    default_amp_tol: float = 0.05,
-    default_phase_rms_deg: float = 1.0,
+    default_amp_tol: float = _DEFAULT_AMP_TOL,
+    default_phase_rms_deg: float = _DEFAULT_PHASE_RMS_DEG,
     plausible_min_jy: float = 0.1,
     plausible_max_jy: float = 100.0,
     crosshand_ratio_thresh: float = 0.001,
     max_rows: int = _DEFAULT_MAX_ROWS,
+    default_amp_std_tol: float = _DEFAULT_AMP_STD_TOL,
 ) -> dict:
     """
     Probe MODEL_DATA for untouched-default, out-of-band, and missing-polarization
@@ -199,20 +245,25 @@ def run(
                                 ms_setjy_polcal). Only these get the pol-presence
                                 check; a Stokes-I flux cal or phase cal legitimately
                                 has zero cross-hands, so it is never flagged for that.
-        default_amp_tol:        |par_amp − 1.0| ≤ this AND flat phase ⇒ pinned at
-                                the MODEL=1 Jy default (default 0.05).
+        default_amp_tol:        |par_amp − 1.0| ≤ this AND flat phase AND zero
+                                amplitude spread ⇒ pinned at the MODEL=1 Jy default
+                                (default 1e-5).
         default_phase_rms_deg:  Phase RMS ≤ this counts as "flat" for the default
-                                check (default 1.0°).
+                                check (default 1e-3 deg).
         plausible_min_jy/max_jy: Physical amplitude band; outside ⇒ SUSPECT
                                 (defaults 0.1 / 100 Jy). Weak backstop.
         crosshand_ratio_thresh: cross_amp / par_amp ≥ this ⇒ polarization present
                                 (default 0.001).
         max_rows:               Per-field row cap; rows sampled uniformly above it.
+        default_amp_std_tol:    Parallel-hand amplitude std ≤ this counts as zero
+                                spectral/channel spread for the default check
+                                (default 1e-5).
 
     Returns:
         Standard envelope with a per_field array. Each entry carries par_amp,
-        par_phase_rms, cross_amp, crosshand_ratio, and a `status` field flagged
-        COMPLETE / SUSPECT / UNAVAILABLE with the reason in its note.
+        par_amp_std, par_phase_rms_deg, cross_amp, crosshand_ratio, and a
+        `status` field flagged COMPLETE / SUSPECT / UNAVAILABLE with the reason
+        in its note.
     """
     field = normalize_field_sel(field)
     polcal_fields = normalize_field_sel(polcal_fields)
@@ -314,9 +365,12 @@ def run(
                         "field_name": fname,
                         "is_polcal_field": is_polcal,
                         "par_amp": fmt_field(None, flag="UNAVAILABLE", note="all data flagged"),
+                        "par_amp_std": fmt_field(None, flag="UNAVAILABLE"),
                         "par_phase_rms_deg": fmt_field(None, flag="UNAVAILABLE"),
                         "cross_amp": fmt_field(None, flag="UNAVAILABLE"),
                         "crosshand_ratio": fmt_field(None, flag="UNAVAILABLE"),
+                        "n_spws_checked": fmt_field(n_spws_checked),
+                        "unpolarized_spws": fmt_field(None, flag="UNAVAILABLE"),
                         "status": fmt_field(
                             "UNAVAILABLE", flag="UNAVAILABLE", note="no unflagged MODEL samples"
                         ),
@@ -338,6 +392,8 @@ def run(
                 crosshand_ratio_thresh,
                 unpolarized_spws=bad_spws,
                 n_spws_checked=n_spws_checked,
+                par_amp_std=m["par_amp_std"],
+                default_amp_std_tol=default_amp_std_tol,
             )
             if is_polcal and bad_spws:
                 warnings.append(
@@ -352,6 +408,7 @@ def run(
                     "field_name": fname,
                     "is_polcal_field": is_polcal,
                     "par_amp": fmt_field(par_amp),
+                    "par_amp_std": fmt_field(m["par_amp_std"]),
                     "par_phase_rms_deg": fmt_field(m["par_phase_rms"]),
                     "cross_amp": fmt_field(
                         m["cross_amp"],
@@ -379,6 +436,7 @@ def run(
             "thresholds": {
                 "default_amp_tol": default_amp_tol,
                 "default_phase_rms_deg": default_phase_rms_deg,
+                "default_amp_std_tol": default_amp_std_tol,
                 "plausible_min_jy": plausible_min_jy,
                 "plausible_max_jy": plausible_max_jy,
                 "crosshand_ratio_thresh": crosshand_ratio_thresh,

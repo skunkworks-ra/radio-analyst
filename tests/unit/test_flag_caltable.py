@@ -299,3 +299,139 @@ class TestManualMode:
         assert result["data"]["reason"] == "ea05 amp 40% low on 3C286"
         assert result["data"]["solution_intervals"] == FEW
         assert "antenna='ea05'" in (work / "flag_caltable.py").read_text()
+
+
+class TestSummaryDatacolumnAndFparamTables:
+    @pytest.mark.parametrize(
+        ("mode", "selection", "reason"),
+        [
+            ("rflag", None, ""),
+            ("tfcrop", None, ""),
+            ("manual", {"antenna": "ea05"}, "bad antenna"),
+        ],
+    )
+    def test_summary_calls_omit_datacolumn_in_generated_script(self, mode, selection, reason):
+        import ast
+
+        s = _build_script("cal.K", mode, "CPARAM", 5.0, True, selection=selection, reason=reason)
+        compile(s, "flag_caltable.py", "exec")
+        tree = ast.parse(s)
+        summary_calls = []
+        apply_calls = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "flagdata"
+            ):
+                kw_map = {kw.arg: kw.value for kw in node.keywords}
+                mode_node = kw_map.get("mode")
+                if isinstance(mode_node, ast.Constant) and mode_node.value == "summary":
+                    summary_calls.append(kw_map)
+                else:
+                    apply_calls.append(kw_map)
+        assert len(summary_calls) == 2
+        for kw_map in summary_calls:
+            assert "datacolumn" not in kw_map
+        assert len(apply_calls) == 1
+        if mode == "manual":
+            assert "datacolumn" not in s
+            assert "datacolumn" not in apply_calls[0]
+        else:
+            assert "datacolumn" in apply_calls[0]
+
+    def test_kcross_uppercase_and_kantpos_refused_for_auto_route(self):
+        with pytest.raises(ComputationError, match="delay/position"):
+            _resolve_mode("KCROSS", None)
+        with pytest.raises(ComputationError, match="delay/position"):
+            _resolve_mode("KAntPos", None)
+
+    @pytest.mark.parametrize("viscal", ["K", "Kcross", "KCROSS", "KAntPos"])
+    def test_fparam_tables_auto_default_to_fparam_in_non_manual_modes(
+        self, tmp_path, monkeypatch, viscal
+    ):
+        import sys
+        import types
+
+        import ms_modify.flag_caltable as mod
+
+        monkeypatch.setattr(mod, "_read_viscal_type", lambda _p: viscal)
+        monkeypatch.setattr(mod, "_read_intervals", lambda _p: summarize_intervals([], [], [], []))
+        ct = tmp_path / f"cal_{viscal}.K"
+        ct.mkdir()
+        (ct / "table.info").write_text("Type = Calibration\n")
+        work = tmp_path / "work"
+        work.mkdir()
+
+        calls: list[dict] = []
+
+        def fake_flagdata(**kw):
+            calls.append(dict(kw))
+            return {"flagged": 2, "total": 20} if kw.get("mode") == "summary" else None
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(flagdata=fake_flagdata))
+
+        res = mod.run(str(ct), str(work), mode="rflag", execute=True)
+        assert res["data"]["datacolumn"] == "FPARAM"
+        assert any("FPARAM" in w for w in res["warnings"])
+        script = Path(res["data"]["script_path"]["value"]).read_text()
+        assert "datacolumn='FPARAM'" in script
+        assert "datacolumn='CPARAM'" not in script
+        assert len(calls) == 3
+        assert "datacolumn" not in calls[0]
+        assert calls[1]["datacolumn"] == "FPARAM"
+        assert "datacolumn" not in calls[2]
+
+        # Explicit FPARAM produces no switch warning.
+        calls.clear()
+        res_explicit = mod.run(str(ct), str(work), mode="rflag", datacolumn="FPARAM", execute=True)
+        assert res_explicit["data"]["datacolumn"] == "FPARAM"
+        assert not any("FPARAM" in w for w in res_explicit["warnings"])
+
+    def test_manual_mode_execute_true_on_k_table_omits_datacolumn_everywhere(
+        self, tmp_path, monkeypatch
+    ):
+        import sys
+        import types
+
+        import ms_modify.flag_caltable as mod
+
+        monkeypatch.setattr(mod, "_read_viscal_type", lambda _p: "KCROSS")
+        monkeypatch.setattr(mod, "_read_intervals", lambda _p: summarize_intervals([], [], [], []))
+        ct = tmp_path / "kcross.K"
+        ct.mkdir()
+        (ct / "table.info").write_text("Type = Calibration\n")
+        work = tmp_path / "work"
+        work.mkdir()
+
+        calls: list[dict] = []
+
+        def fake_flagdata(**kw):
+            calls.append(dict(kw))
+            return {"flagged": 1, "total": 10} if kw.get("mode") == "summary" else None
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(flagdata=fake_flagdata))
+        res = mod.run(
+            str(ct),
+            str(work),
+            mode="manual",
+            antenna="ea05",
+            reason="bad delay antenna",
+            execute=True,
+        )
+        assert res["status"] == "ok"
+        assert not any("FPARAM" in w for w in res["warnings"])
+        assert len(calls) == 3
+        assert all("datacolumn" not in c for c in calls)
+        script = Path(res["data"]["script_path"]["value"]).read_text()
+        assert "datacolumn" not in script
+
+    @pytest.mark.parametrize("viscal", ["", "   "])
+    def test_blank_and_whitespace_viscal_type_never_raises_index_error(self, viscal):
+        from ms_modify.flag_caltable import _resolve_datacolumn
+
+        assert check_intervals(viscal, None, FEW, 10) is None
+        assert _resolve_datacolumn(viscal, "rflag", "CPARAM") == ("CPARAM", None)
+        assert _resolve_mode(viscal, "rflag") == "rflag"
+        with pytest.raises(ComputationError, match="auto-route"):
+            _resolve_mode(viscal, None)

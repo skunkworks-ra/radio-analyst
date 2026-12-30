@@ -72,7 +72,8 @@ def run(
     Verify prior calibration tables exist and are non-empty.
 
     Args:
-        ms_path:     Path to the MS (used for provenance only).
+        ms_path:     Path to the MS (used for provenance and
+                     OBSERVATION.TELESCOPE_NAME resolution).
         workdir:     Directory where ms_generate_priorcals wrote its tables.
         table_names: Specific table filenames to check (default: all four
                      standard tables: gain_curves.gc, opacities.opac,
@@ -108,20 +109,46 @@ def run(
     n_missing = sum(1 for r in results if not r["exists"])
     all_valid = n_missing == 0 and all(r["valid"] for r in results)
 
-    if n_missing > 0:
-        warnings.append(
-            f"{n_missing} table(s) not found on disk. Run priorcals.py first, then re-verify."
-        )
-
     priorcals_list = [r["path"] for r in results if r["valid"]]
+
+    casa_calls.append("tb.open(OBSERVATION) → getcol(TELESCOPE_NAME)")
+    telescope_name: str | None = None
     try:
         profile = resolve_telescope(ms_path)
-        telescope_name = profile.canonical if profile else "UNKNOWN"
-    except Exception:
-        telescope_name = "UNKNOWN"
+        if profile is not None:
+            telescope_name = profile.canonical
+            telescope_field = fmt_field(telescope_name)
+        else:
+            telescope_field = fmt_field(
+                None,
+                flag="UNAVAILABLE",
+                note="OBSERVATION.TELESCOPE_NAME missing or unrecognised",
+            )
+            warnings.append(
+                "Could not resolve telescope from OBSERVATION subtable "
+                "(TELESCOPE_NAME missing or unrecognised)."
+            )
+    except Exception as exc:
+        telescope_field = fmt_field(
+            None,
+            flag="UNAVAILABLE",
+            note=f"OBSERVATION read failed: {exc}",
+        )
+        warnings.append(f"Could not read telescope from OBSERVATION subtable: {exc}")
+
+    if n_missing > 0:
+        if telescope_name is not None and telescope_name != "VLA":
+            warnings.append(
+                f"{n_missing} table(s) not found on disk (expected for {telescope_name}, "
+                "where VLA gencal prior tables are skipped)."
+            )
+        else:
+            warnings.append(
+                f"{n_missing} table(s) not found on disk. Run priorcals.py first, then re-verify."
+            )
 
     data = {
-        "telescope": telescope_name,
+        "telescope": telescope_field,
         "all_valid": fmt_field(all_valid),
         "n_checked": fmt_field(len(results)),
         "n_valid": fmt_field(n_valid),

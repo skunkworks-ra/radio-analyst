@@ -292,7 +292,11 @@ class VerifyImportInput(BaseModel):
 
 class VerifyPriorcalsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    ms_path: str = Field(..., description="Path to the MS (for provenance).", min_length=1)
+    ms_path: str = Field(
+        ...,
+        description="Path to the MS (provenance and OBSERVATION.TELESCOPE_NAME resolution).",
+        min_length=1,
+    )
     workdir: str = Field(
         ...,
         description="Directory where ms_generate_priorcals wrote its tables.",
@@ -380,12 +384,19 @@ class VerifyModelInput(BaseModel):
         ),
     )
     default_amp_tol: float = Field(
-        default=0.05,
-        description="|par_amp − 1.0| ≤ this AND flat phase ⇒ pinned at MODEL=1 Jy default.",
+        default=1e-5,
+        description="|par_amp - 1.0| <= this AND flat phase AND zero amp spread => MODEL=1 Jy default (default 1e-5).",
         ge=0.0,
     )
     default_phase_rms_deg: float = Field(
-        default=1.0, description="Phase RMS ≤ this counts as 'flat' for the default check.", ge=0.0
+        default=1e-3,
+        description="Phase RMS <= this (deg) counts as flat for the default check (default 1e-3).",
+        ge=0.0,
+    )
+    default_amp_std_tol: float = Field(
+        default=1e-5,
+        description="Parallel-hand amp std <= this counts as zero spread for the default check (default 1e-5).",
+        ge=0.0,
     )
     plausible_min_jy: float = Field(
         default=0.1, description="Lower physical amplitude bound; below ⇒ SUSPECT.", ge=0.0
@@ -783,8 +794,8 @@ async def ms_scan_intent_summary(params: MSPathInput) -> ToolResult:
 @mcp.tool(
     name="ms_spectral_window_list",
     description=(
-        "Per-SpW frequency, channel count, bandwidth, correlation products, band name. "
-        "Emits suggested.center_channels_string and wide_channels_string for gaincal/bandpass."
+        "Per-SpW frequency, spw_name, channel count, bandwidth, correlations, band name. "
+        "Emits suggested.center_channels_string, wide_channels_string, and ALMA science_spw_selection."
     ),
     annotations={
         "title": "Spectral Window List",
@@ -798,18 +809,21 @@ async def ms_spectral_window_list(params: MSPathInput) -> ToolResult:
     """
     Layer 1, Tool 5: Return frequency and channel structure for all spectral windows.
 
-    For each SpW returns: centre frequency, bandwidth, channel count, channel width,
-    frequency range, correlation products (XX/YY, RR/LL, etc.), and band name
-    (e.g. 'L-band (1-2 GHz)' for VLA).
+    For each SpW returns: spw_name (trimmed SPECTRAL_WINDOW.NAME), centre frequency,
+    bandwidth, channel count, channel width, frequency range, correlation products
+    (XX/YY, RR/LL, etc.), and band name (e.g. 'L-band (1-2 GHz)' for VLA).
 
-    Band name requires telescope name from OBSERVATION subtable.
-    Warns on single-channel (frequency-averaged) SpWs and non-uniform channel widths.
+    For ALMA MSs, restricts suggested channel strings to science windows and returns
+    `science_spw_selection` + `suggested.science_spw_string`. Band name requires
+    telescope name from OBSERVATION subtable. Warns on single-channel SpWs and
+    non-uniform channel widths.
 
     Args:
         params.ms_path: Path to the Measurement Set.
 
     Returns:
-        JSON array of SpW records with completeness flags.
+        JSON with n_spw, telescope, spectral_windows (including spw_name),
+        suggested channel strings, and optional science_spw_selection.
     """
     return await _run_tool(spectral.run_spectral_window_list, params.ms_path)
 
@@ -817,8 +831,9 @@ async def ms_spectral_window_list(params: MSPathInput) -> ToolResult:
 @mcp.tool(
     name="ms_correlator_config",
     description=(
-        "Correlator dump time and polarization basis (circular/linear/stokes/mixed). "
-        "Emits corrstring_casa ('RR,LL' or 'XX,YY') ready for CASA selection strings."
+        "Correlator dump time and polarization basis (circular/linear/stokes/mixed) "
+        "from active MAIN DATA_DESC_ID/DATA_DESCRIPTION rows (excludes unreferenced "
+        "POLARIZATION rows). Emits corrstring_casa ('RR,LL' or 'XX,YY')."
     ),
     annotations={
         "title": "Correlator Configuration",
@@ -832,15 +847,16 @@ async def ms_correlator_config(params: MSPathInput) -> ToolResult:
     """
     Layer 1, Tool 6: Return correlator dump time and polarization basis.
 
-    Returns: dump_time_s (integration time per visibility), polarization_basis
-    (circular/linear/stokes/mixed), full_stokes flag, and counts of fields/scans/SpWs.
+    Filters POLARIZATION rows to those referenced by active MAIN.DATA_DESC_ID /
+    DATA_DESCRIPTION rows so unreferenced rows retained by split/mstransform
+    do not pollute polarization_basis, full_stokes, or n_pol_setups.
 
     Args:
         params.ms_path: Path to the Measurement Set.
 
     Returns:
-        JSON with dump_time_s, polarization_basis, correlation_products, full_stokes,
-        n_pol_setups, n_fields, n_scans, n_spw.
+        JSON with dump_time_s, polarization_basis, correlation_products,
+        corrstring_casa, full_stokes, n_pol_setups, n_fields, n_scans, n_spw.
     """
     return await _run_tool(spectral.run_correlator_config, params.ms_path)
 
@@ -1075,8 +1091,9 @@ async def ms_antenna_flag_fraction(params: AntennaFlagFractionInput) -> ToolResu
 @mcp.tool(
     name="ms_refant",
     description=(
-        "Ranked reference antenna list. Combines geometry (distance from array centre) "
-        "and flagging (unflagged fraction) heuristics. Returns top pick + full ranking."
+        "Ranked reference antenna list combining geometry (distance_from_centre_m, "
+        "max_distance_m) and flagging heuristics (null score when disabled/unavailable; "
+        "refant=None/UNAVAILABLE when unscored or empty)."
     ),
     annotations={
         "title": "Reference Antenna Selection",
@@ -1093,10 +1110,14 @@ async def ms_refant(params: RefAntInput) -> ToolResult:
     Scores each antenna on two independent criteria (each normalised to
     [0, n_antennas]) and returns a full ranked list:
 
-      Geometry score: antennas closest to the array centre score highest.
-      Flagging score: antennas with the most unflagged data score highest.
+      Geometry score: antennas closest to the array centre score highest
+      (accompanied by raw distance_from_centre_m and top-level max_distance_m).
+      Flagging score: antennas with the most unflagged data score highest
+      (falls back to null flag_score with warning if flagdata summary is unavailable).
 
-    Combined score = geo_score + flag_score (when both enabled).
+    Combined score = geo_score + flag_score (when both enabled). When neither
+    heuristic is available or ANTENNA is empty, returns refant=None,
+    refant_list=[], and flag='UNAVAILABLE'.
 
     Args:
         params.ms_path:      Path to the Measurement Set.
@@ -1105,8 +1126,8 @@ async def ms_refant(params: RefAntInput) -> ToolResult:
         params.use_flagging: Include flagging score (default True).
 
     Returns:
-        JSON with refant (top-ranked antenna name), refant_list (full ranked list),
-        and ranked array with per-antenna geo_score, flag_score, combined_score.
+        JSON with refant, refant_list, max_distance_m, and ranked array with
+        per-antenna distance_from_centre_m, geo_score, flag_score, combined_score.
     """
     return await _run_tool(
         refant.run,
@@ -1292,9 +1313,9 @@ async def ms_flag_summary(params: FlagSummaryInput) -> ToolResult:
 @mcp.tool(
     name="ms_pol_cal_conditions",
     description=(
-        "Polarisation-calibration conditions: which pol calibrators were observed, "
-        "their catalogued properties at the observed band, and the parallactic-angle "
-        "spread of every field, ranked. Measures only — no go/no-go verdict."
+        "Polarisation-calibration conditions: observed pol calibrators at active-DDID "
+        "band_centre_ghz, spin-2 (mod-180 deg) PA spread per field (0.0 deg on "
+        "equatorial mounts) with mount flags, and PA reference levels. Measures only."
     ),
     annotations={
         "title": "Polarisation Calibration Conditions",
@@ -1308,23 +1329,27 @@ async def ms_pol_cal_conditions(params: PolCalConditionsInput) -> ToolResult:
     """
     Measure the polarisation-calibration conditions of this dataset.
 
-    Cross-matches observed fields against the bundled VLA pol calibrator catalogue
-    (3C286, 3C138, 3C48, 3C147, 3C84, and Category B secondaries), interpolates
-    their polarisation properties to the observed frequency, and computes the
-    parallactic-angle spread of every field across its observed scans.
+    Computes band_centre_ghz as the median across active full-Stokes SPWs
+    (falling back to active SPWs), cross-matches observed fields against the
+    bundled VLA pol calibrator catalogue (3C286, 3C138, 3C48, 3C147, 3C84, and
+    Category B secondaries), interpolates their properties to band_centre_ghz,
+    and computes the effective spin-2 (modulo 180 deg) parallactic-angle spread
+    0.5 * circular_span(2 * PA) in [0, 180) deg per field (0.0 deg for
+    equatorial mounts; PARTIAL/INFERRED flags and warnings for mixed or
+    non-standard mounts).
 
     Whether polarisation calibration should proceed, and with which leakage
-    calibrator, is the skill's decision: see 09-polcal-execution.md for the
-    consequence at each level of PA coverage.
+    calibrator, is the skill's decision: see 09-polcal-execution.md.
 
     Args:
         params.ms_path: Path to the Measurement Set.
 
     Returns:
-        JSON with band_centre_ghz, pol_angle_calibrator (source, frac_pol, PA,
-        stable_pa), leakage_calibrator (effective_role_at_band, pa_spread_deg,
-        n_calibrator_scans), leakage_cal_candidates ranked by PA spread,
-        recommended_df_poltype with its basis, and the PA reference levels.
+        JSON with band_centre_ghz, pol_angle_calibrator (source, frac_pol_pct,
+        pol_angle_deg, stable_pa, variability_warning), leakage_calibrator
+        (effective_role_at_band, pa_spread_deg, pa_spread_note, n_calibrator_scans),
+        leakage_cal_candidates ranked by spin-2 PA spread, recommended_df_poltype
+        with its basis, and pa_spread_reference_levels.
     """
     return await _run_tool(
         pol_cal_conditions.run,
@@ -1372,8 +1397,8 @@ async def ms_online_flag_stats(params: OnlineFlagStatsInput) -> ToolResult:
 @mcp.tool(
     name="ms_verify_priorcals",
     description=(
-        "Check prior caltables after ms_generate_priorcals. "
-        "Emits priorcals_list (paths) ready to pass into gaincal/bandpass/applycal."
+        "Check prior caltables after ms_generate_priorcals and resolve canonical "
+        "telescope from OBSERVATION. Emits priorcals_list for gaincal/bandpass/applycal."
     ),
     annotations={
         "title": "Verify Prior Calibration Tables",
@@ -1388,16 +1413,19 @@ async def ms_verify_priorcals(params: VerifyPriorcalsInput) -> ToolResult:
     Verify prior calibration tables from ms_generate_priorcals exist and are non-empty.
 
     Checks each expected table (gain_curves.gc, opacities.opac, requantizer.rq,
-    antpos.ap by default) for filesystem presence and CASA table row count.
-    No casatasks required.
+    antpos.ap by default) for filesystem presence and CASA table row count, and
+    resolves canonical `telescope` from OBSERVATION.TELESCOPE_NAME (or None /
+    UNAVAILABLE). On non-VLA telescopes (e.g. MeerKAT, uGMRT), missing VLA gencal
+    tables are noted as expected. No casatasks required.
 
     Args:
-        params.ms_path:     Path to the MS (for provenance).
+        params.ms_path:     Path to the MS (provenance and OBSERVATION.TELESCOPE_NAME).
         params.workdir:     Directory where ms_generate_priorcals wrote its tables.
         params.table_names: Specific table filenames to check (default: all four).
 
     Returns:
-        JSON with all_valid, n_checked, n_valid, n_missing, and per-table check results.
+        JSON with telescope, all_valid, n_checked, n_valid, n_missing, tables,
+        and priorcals_list.
     """
     return await _run_tool(
         priorcals_check.run,
@@ -1410,11 +1438,9 @@ async def ms_verify_priorcals(params: VerifyPriorcalsInput) -> ToolResult:
 @mcp.tool(
     name="ms_corrected_stats",
     description=(
-        "Per-field parallel-hand amplitude (median / robust std / p95) and phase "
-        "RMS of a data column (CORRECTED_DATA by default) over a channel range. "
-        "Post-applycal calibration sanity check: a clean point-source calibrator "
-        "sits at its flux density with low amplitude scatter and near-zero phase. "
-        "Pass chan_start/chan_end to exclude band edges. Measures only."
+        "Per-field parallel-hand amplitude (median/robust std/p95) and phase RMS "
+        "over [chan_start:chan_end], honoring FLAG_ROW per DATA_DESC_ID. Reports "
+        "empty_fields and fields_not_measured. Measures only."
     ),
     annotations={
         "title": "Corrected Data Statistics",
@@ -1428,6 +1454,12 @@ async def ms_corrected_stats(params: CorrectedStatsInput) -> ToolResult:
     """
     Per-field amplitude/phase stats of a visibility column on parallel hands.
 
+    Queries per DATA_DESC_ID (safe on mixed-correlation and mixed-channel MSs)
+    and honors FLAG_ROW alongside FLAG. Pass chan_start/chan_end to exclude band
+    edges. Under field='', zero-row setup fields are surfaced in empty_fields
+    without downgrading completeness; missing or empty explicit fields appear in
+    fields_not_measured.
+
     Args:
         params.ms_path:    Path to the MS.
         params.field:      CASA field-name selection or '' for all.
@@ -1437,7 +1469,8 @@ async def ms_corrected_stats(params: CorrectedStatsInput) -> ToolResult:
         params.max_rows:   Per-field row cap (default 500 000).
 
     Returns:
-        JSON with per_field amp_median, amp_robust_std, amp_p95, phase_rms_deg.
+        JSON with per_field amp_median, amp_robust_std, amp_p95, phase_rms_deg,
+        plus optional empty_fields and fields_not_measured.
     """
     return await _run_tool(
         corrected_stats.run,
@@ -1453,12 +1486,9 @@ async def ms_corrected_stats(params: CorrectedStatsInput) -> ToolResult:
 @mcp.tool(
     name="ms_verify_model",
     description=(
-        "Per-field sanity probe of MODEL_DATA after setjy / setjy_polcal. Flags "
-        "models pinned at the MODEL=1 Jy default (unwritten → flux-scale trap), "
-        "amplitudes outside a physical Jy band, and — for fields named in "
-        "polcal_fields — missing polarization (zero cross-hands, i.e. a Stokes-I "
-        "model or a polarized model clobbered by a later plain setjy). Requires "
-        "the physical MODEL_DATA column (usescratch=True). Measures only."
+        "Per-field MODEL_DATA probe (usescratch=True): flags 1 Jy default (tight "
+        "amp/phase/par_amp_std + zero cross-hands), out-of-band amp, and missing or "
+        "partial-band polarization on polcal_fields (unpolarized_spws). Measures only."
     ),
     annotations={
         "title": "Verify MODEL_DATA",
@@ -1470,21 +1500,28 @@ async def ms_corrected_stats(params: CorrectedStatsInput) -> ToolResult:
 )
 async def ms_verify_model(params: VerifyModelInput) -> ToolResult:
     """
-    Probe MODEL_DATA for untouched-default, out-of-band, and missing-polarization
-    models after a setjy / setjy_polcal step.
+    Probe MODEL_DATA for untouched-default, out-of-band, and missing/partial-band
+    polarization models after a setjy / setjy_polcal step.
+
+    Default-pinned detection gates tightly on amp (1e-5), phase RMS (1e-3 deg),
+    parallel-hand amplitude spread par_amp_std (1e-5), and zero cross-hands so
+    genuine ~1 Jy point-source calibrators do not false-positive.
 
     Args:
-        params.ms_path:        Path to the MS (MODEL_DATA / usescratch=True).
-        params.field:          CASA field-name selection or '' for all.
-        params.polcal_fields:  Fields expected to carry a polarized model.
-        params.default_amp_tol / default_phase_rms_deg: default-pinned thresholds.
-        params.plausible_min_jy / plausible_max_jy:      physical amplitude band.
-        params.crosshand_ratio_thresh:                   polarization-present cut.
-        params.max_rows:       Per-field row cap (default 200 000).
+        params.ms_path:               Path to the MS (MODEL_DATA / usescratch=True).
+        params.field:                 CASA field-name selection or '' for all.
+        params.polcal_fields:         Fields expected to carry a polarized model.
+        params.default_amp_tol:       |par_amp - 1.0| tolerance (default 1e-5).
+        params.default_phase_rms_deg: Phase RMS tolerance in deg (default 1e-3).
+        params.default_amp_std_tol:   Parallel-hand amp std tolerance (default 1e-5).
+        params.plausible_min_jy / plausible_max_jy: physical amplitude band.
+        params.crosshand_ratio_thresh: polarization-present cut.
+        params.max_rows:              Per-field row cap (default 200 000).
 
     Returns:
-        JSON with per_field par_amp, par_phase_rms_deg, cross_amp, crosshand_ratio,
-        and a status field flagged COMPLETE / SUSPECT / UNAVAILABLE.
+        JSON with per_field par_amp, par_amp_std, par_phase_rms_deg, cross_amp,
+        crosshand_ratio, n_spws_checked, unpolarized_spws, and status flagged
+        COMPLETE / SUSPECT / UNAVAILABLE, plus thresholds.
     """
     return await _run_tool(
         verify_model.run,
@@ -1497,6 +1534,7 @@ async def ms_verify_model(params: VerifyModelInput) -> ToolResult:
         params.plausible_max_jy,
         params.crosshand_ratio_thresh,
         params.max_rows,
+        default_amp_std_tol=params.default_amp_std_tol,
     )
 
 
@@ -1604,8 +1642,9 @@ async def ms_antenna_amp_stats(params: AntennaAmpStatsInput) -> ToolResult:
 @mcp.tool(
     name="ms_vis_amp_time_stats",
     description=(
-        "Compact per-integration parallel-hand visibility amplitude statistics vs time "
-        "(median_amp, robust_sigma_amp, median_npts, top_outliers with npts). Read-only."
+        "Compact per-integration parallel-hand amplitude stats vs time (per-DDID "
+        "chunked, honoring FLAG_ROW): median_amp, robust_sigma_amp, median_npts, "
+        "and top_outliers ranked by per-field ratio_to_median with amp_median/amp_p95."
     ),
     annotations={
         "title": "Visibility Amplitude vs Time Statistics",
@@ -1616,7 +1655,12 @@ async def ms_antenna_amp_stats(params: AntennaAmpStatsInput) -> ToolResult:
     },
 )
 async def ms_vis_amp_time_stats(params: VisAmpTimeStatsInput) -> ToolResult:
-    """Compute per-integration parallel-hand visibility amplitude statistics vs time."""
+    """Compute per-integration parallel-hand visibility amplitude statistics vs time.
+
+    Reads per DATA_DESC_ID in bounded row chunks honoring FLAG_ROW, computes
+    per-field baselines so multi-pointing mosaics do not false-trigger, and
+    returns top_outliers with exact amp_median, amp_p95, npts, and ratio_to_median.
+    """
     return await _run_tool(
         vis_amp_time_stats.run,
         params.ms_path,
@@ -1630,9 +1674,9 @@ async def ms_vis_amp_time_stats(params: VisAmpTimeStatsInput) -> ToolResult:
 @mcp.tool(
     name="ms_calsol_stats",
     description=(
-        "Caltable (G/B/K/Kcross/Df/Xf) per-(antenna, SpW, field) SNR, amplitude, phase, "
-        "flagged fraction. Emits outliers block (low_snr + amp_outliers) for go/no-go gates, "
-        "plus table-wide amp_median (complex tables) and delay_abs_max_ns (delay tables)."
+        "Caltable (G/B/K/Kcross/Df/Xf) diagnostics: active_flagged_frac (+ *_by_field), "
+        "antennas_lost (+ *_by_field), outliers, amp_median/phase_mean_abs_max_deg "
+        "(complex), delay_median_ns/delay_abs_max_ns (delay, KCROSS corr 0), npz_path."
     ),
     annotations={
         "title": "Calibration Solution Statistics",
@@ -1644,22 +1688,26 @@ async def ms_vis_amp_time_stats(params: VisAmpTimeStatsInput) -> ToolResult:
 )
 async def ms_calsol_stats(params: CalsolStatsInput) -> ToolResult:
     """
-    Inspect a CASA calibration table and return per-(antenna, SPW, field) diagnostics.
+    Inspect a CASA calibration table and return per-antenna or per-(antenna, SPW, field) diagnostics.
 
-    Supports G Jones (complex gain), B Jones (bandpass), and K Jones (delay) tables.
-    Returns flagged fractions, SNR, amplitude/phase stats, and — for B tables — the
-    full per-channel amplitude array. Used by the skill to make go/no-go decisions
-    after a calibration solve.
-
-    Stats arrays have shape [n_ant, n_spw, n_field]. Use ant_names, spw_ids,
-    field_ids, and field_names to map indices back to physical labels.
+    Supports G, B, K, Kcross, Df/D, and Xf/X tables. Compact mode (default) returns
+    per-antenna rollups (with signed max-abs phase_mean_deg and delay_ns),
+    overall_flagged_frac, active_flagged_frac, active_flagged_frac_by_field,
+    antennas_lost, antennas_lost_by_field, outliers, table-wide amp_median /
+    phase_mean_abs_max_deg (complex) or delay_median_ns / delay_rms_ns /
+    delay_abs_max_ns (delay; corr 0 only for KCROSS), and writes full arrays to
+    `npz_path` for ms_calsol_stats_detail.
 
     Args:
         params.caltable_path: Path to the caltable directory.
+        params.snr_min:       SNR threshold for low_snr outliers (default 3.0).
+        params.amp_sigma:     Robust-sigma threshold for amp_outliers (default 5.0).
+        params.verbosity:     'compact' (default) or 'full'.
+        params.workdir:       Optional writable workdir for NPZ sidecar.
 
     Returns:
-        JSON with table_type, axis metadata, flagged_frac, snr_mean, amplitude/phase
-        stats (G/B), delay_ns and delay_rms_ns (K), and scalar summaries.
+        JSON with table_type, axis metadata, active/overall flagged fractions,
+        antennas_lost (+ *_by_field), outliers, scalar summaries, and npz_path.
     """
     return await _run_tool(
         calsol_stats.run,
@@ -1822,15 +1870,12 @@ async def ms_verify_import(params: VerifyImportInput) -> ToolResult:
 @mcp.tool(
     name="ms_workflow_status",
     description=(
-        "State probe over MS + workdir. Stage completion comes from "
-        "workdir/stage_log.jsonl, which the generated scripts append to as they "
-        "finish; a workdir with no stage log reads as nothing done. Returns "
-        "ms_valid, stage_log_present, stages_completed, products_recorded, "
-        "intents_populated, calibrators_ms_present, final_solves_completed, "
-        "corrected_populated_target and corrected_populated_calibrators "
-        "(reported separately — calibration runs on calibrators.ms), stokes, and "
-        "next_recommended_step (categorical label). With stokes='IQUV' it also "
-        "returns polcal_solves_completed and pol_applied_target."
+        "State probe over MS + workdir/stage_log.jsonl: ms_valid, stages_completed, "
+        "products_recorded, intents_populated, calibrators_ms_present, "
+        "missing_precal_steps, initial_rflag_mode, final_solves_completed, "
+        "fluxscale_required, corrected_populated_{target,calibrators}, "
+        "target_{fields,applied_all_fields,spectrum_checked}, stokes, "
+        "next_recommended_step (plus polcal_solves_completed/pol_applied_target for IQUV)."
     ),
     annotations={
         "title": "Workflow Status",
@@ -1841,7 +1886,12 @@ async def ms_verify_import(params: VerifyImportInput) -> ToolResult:
     },
 )
 async def ms_workflow_status(params: WorkflowStatusInput) -> ToolResult:
-    """State probe over MS + workdir for pipeline resumption."""
+    """State probe over MS + workdir for pipeline resumption.
+
+    Tracks completed stages from workdir/stage_log.jsonl (including flagmanager
+    restore invalidation and single-calibrator calmode='ap' completion) alongside
+    live MS probes (intents, CORRECTED_DATA, target field coverage).
+    """
     return await _run_tool(workflow_status.run, params.ms_path, params.workdir, params.stokes)
 
 
@@ -1876,10 +1926,10 @@ async def ms_gaincal_snr_predict(params: GaincalSnrPredictInput) -> ToolResult:
 @mcp.tool(
     name="ms_image_stats",
     description=(
-        "Image quality metrics from a CASA image: MAD-based robust RMS, peak, "
-        "flat-noise min/negative_to_peak_ratio, dynamic range, restoring beam, "
-        "and residual_rms_jy (plus inside/outside-mask residual RMS/peak/SNR) "
-        "from sibling .residual/.mask where .pb >= pb_level. png_path writes plane 0."
+        "CASA image quality metrics: robust RMS, peak, sibling flat-noise peak/min/"
+        "negative_to_peak_ratio, dynamic_range, residual_dynamic_range (flat-noise "
+        "only on .pbcor), beam, pixels_per_beam_minor, edge_pb_max, mask/model "
+        "residual ratios, residual_outer_pb_peak_*, .model positivity, cube planes."
     ),
     annotations={
         "title": "Image Statistics",
@@ -1893,20 +1943,24 @@ async def ms_image_stats(params: ImageStatsInput) -> ToolResult:
     """
     Phase 3, Tool 1: Quality metrics for a CASA image produced by tclean.
 
-    Computes a robust RMS (MAD-based, insensitive to residual source flux),
-    peak pixel value, dynamic range, and restoring beam parameters.
-
-    Used by the imaging skill (11-imaging.md Step 9) to check whether the
-    first-pass image meets quality gates before proceeding to self-calibration.
+    Returns whole-image MAD-based robust RMS, peak, min, dynamic_range,
+    detection label, restoring beam, pixels_per_beam_minor, edge_pb_max,
+    sibling flat-noise .image peak/min/negative_to_peak_ratio (never mixing
+    PB-corrected peak with flat-noise residual_rms_jy on .pbcor inputs),
+    mask-partitioned and |model|>0 residual stats inside .pb >= pb_level,
+    outer-PB residual peak stats, .model positivity metrics, optional PSF beam
+    cross-check, per-plane `planes` for cubes/multi-Stokes, and optional PNG.
 
     Args:
         params.image_path: Path to the CASA image (e.g. imagename.image.pbcor).
         params.psf_path:   Optional path to the PSF image for beam cross-check.
+        params.pb_level:   PB cutoff for science-region residual/flat-noise stats (default 0.1).
+        params.png_path:   Optional output PNG path for plane 0.
+        params.mask_path:  Optional CASA .mask path (auto-discovers sibling .mask).
 
     Returns:
-        JSON envelope with rms_jy, peak_jy, dynamic_range,
-        beam_major_arcsec, beam_minor_arcsec, beam_pa_deg.
-        If psf_path provided, also psf_beam_major_arcsec etc.
+        JSON envelope with image, flat-noise, residual, mask, model-positivity,
+        beam, sampling, and (for cubes/multi-Stokes) per-plane metrics.
     """
     return await _run_tool(
         image_stats.run,

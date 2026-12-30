@@ -15,6 +15,7 @@ against a table.info-only stub.
 
 from __future__ import annotations
 
+import os
 import sys
 import types
 from pathlib import Path
@@ -63,7 +64,16 @@ def _exec_script_with_stubs(script: str, monkeypatch) -> list[tuple[str, dict]]:
     """Compile and execute a generated script against stubbed casatasks."""
     calls = _make_fake_casatasks(monkeypatch)
     code = compile(script, "<initial_bandpass>", "exec")
-    exec(code, {})
+    saved_env = dict(os.environ)
+    try:
+        exec(code, {})
+    finally:
+        for k in list(os.environ):
+            if k not in saved_env:
+                del os.environ[k]
+        for k, v in saved_env.items():
+            if os.environ.get(k) != v:
+                os.environ[k] = v
     return calls
 
 

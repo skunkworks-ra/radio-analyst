@@ -400,6 +400,179 @@ class TestPreflagRun:
                 debug=True,
                 debug_params={"split": {"keepflags": True}},
             )
+        with pytest.raises(ComputationError, match="mstransform"):
+            run(
+                ms_path=str(ms_fake),
+                workdir=str(workdir),
+                do_split=False,
+                debug=True,
+                debug_params={"mstransform": {"keepflags": True}},
+            )
+
+    @pytest.mark.parametrize("spw_val", ["", "   "])
+    def test_active_debug_tasks_without_spw_rejects_mstransform_and_allows_split(
+        self, tmp_path, spw_val
+    ):
+        from ms_inspect.exceptions import ComputationError
+        from ms_modify.preflag import run
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        with pytest.raises(ComputationError, match="mstransform"):
+            run(
+                ms_path=str(ms_fake),
+                workdir=str(workdir),
+                cal_fields="3C147",
+                spw=spw_val,
+                do_split=True,
+                debug=True,
+                debug_params={"mstransform": {"keepflags": True}},
+            )
+        assert not (workdir / "preflag_cmds.txt").exists()
+        assert not (workdir / "preflag.py").exists()
+
+        res = run(
+            ms_path=str(ms_fake),
+            workdir=str(workdir),
+            cal_fields="3C147",
+            spw=spw_val,
+            do_split=True,
+            debug=True,
+            debug_params={"split": {"keepflags": True}},
+        )
+        assert res["status"] == "ok"
+        assert not any(
+            "casatasks.split" in c or "casatasks.mstransform" in c
+            for c in res["provenance"]["casa_calls"]
+        )
+
+    def test_active_debug_tasks_with_spw_rejects_split_and_protected_reindex(self, tmp_path):
+        from ms_inspect.exceptions import ComputationError
+        from ms_modify.preflag import run
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        with pytest.raises(ComputationError, match="split"):
+            run(
+                ms_path=str(ms_fake),
+                workdir=str(workdir),
+                cal_fields="3C147",
+                spw="1~4",
+                do_split=True,
+                debug=True,
+                debug_params={"split": {"keepflags": True}},
+            )
+
+        with pytest.raises(ComputationError, match="may not override"):
+            run(
+                ms_path=str(ms_fake),
+                workdir=str(workdir),
+                cal_fields="3C147",
+                spw="1~4",
+                do_split=True,
+                debug=True,
+                debug_params={"mstransform": {"reindex": True}},
+            )
+
+        res = run(
+            ms_path=str(ms_fake),
+            workdir=str(workdir),
+            cal_fields="3C147",
+            spw="1~4",
+            do_split=True,
+            debug=True,
+            debug_params={"mstransform": {"keepflags": True}},
+        )
+        assert res["status"] == "ok"
+
+    def test_execute_true_casa_calls_records_only_actual_copy_task(self, tmp_path, monkeypatch):
+        import sys
+        import types
+        from unittest.mock import MagicMock
+
+        from ms_modify.preflag import run
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+
+        # Case 1: spw given -> mstransform runs, split must NOT be called or logged
+        wd1 = tmp_path / "work_spw"
+        wd1.mkdir()
+        mt_calls: list[dict] = []
+
+        def fake_mt(**kw):
+            mt_calls.append(kw)
+            Path(kw["outputvis"]).mkdir(exist_ok=True)
+
+        fake_casa_1 = types.SimpleNamespace(
+            flagdata=MagicMock(
+                side_effect=lambda **kw: (
+                    {"flagged": 5, "total": 100} if kw.get("mode") == "summary" else None
+                )
+            ),
+            flagmanager=MagicMock(),
+            mstransform=fake_mt,
+            split=MagicMock(side_effect=AssertionError("split must not run when spw is set")),
+        )
+        monkeypatch.setitem(sys.modules, "casatasks", fake_casa_1)
+        res1 = run(
+            ms_path=str(ms_fake),
+            workdir=str(wd1),
+            cal_fields="3C147",
+            spw="1~4",
+            do_split=True,
+            execute=True,
+        )
+        assert len(mt_calls) == 1
+        assert mt_calls[0]["spw"] == "1~4"
+        assert mt_calls[0]["reindex"] is False
+        calls1 = res1["provenance"]["casa_calls"]
+        assert any("casatasks.mstransform(" in c for c in calls1)
+        assert not any("casatasks.split(" in c for c in calls1)
+
+        # Case 2: spw whitespace-only -> split runs, mstransform must NOT be called or logged
+        wd2 = tmp_path / "work_nospw"
+        wd2.mkdir()
+        sp_calls: list[dict] = []
+
+        def fake_split(**kw):
+            sp_calls.append(kw)
+            Path(kw["outputvis"]).mkdir(exist_ok=True)
+
+        fake_casa_2 = types.SimpleNamespace(
+            flagdata=MagicMock(
+                side_effect=lambda **kw: (
+                    {"flagged": 5, "total": 100} if kw.get("mode") == "summary" else None
+                )
+            ),
+            flagmanager=MagicMock(),
+            mstransform=MagicMock(
+                side_effect=AssertionError("mstransform must not run when spw is empty")
+            ),
+            split=fake_split,
+        )
+        monkeypatch.setitem(sys.modules, "casatasks", fake_casa_2)
+        res2 = run(
+            ms_path=str(ms_fake),
+            workdir=str(wd2),
+            cal_fields="3C147",
+            spw="   ",
+            do_split=True,
+            execute=True,
+        )
+        assert len(sp_calls) == 1
+        calls2 = res2["provenance"]["casa_calls"]
+        assert any("casatasks.split(" in c for c in calls2)
+        assert not any("casatasks.mstransform(" in c for c in calls2)
 
 
 # ---------------------------------------------------------------------------

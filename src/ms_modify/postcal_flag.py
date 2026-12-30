@@ -36,6 +36,8 @@ Script output:
 
 from __future__ import annotations
 
+import math
+from numbers import Real
 from pathlib import Path
 
 from ms_inspect.util.casa_context import validate_ms_path
@@ -58,9 +60,36 @@ _DATACOL_MAP = {
     "model": "MODEL_DATA",
 }
 
-# A MODEL pinned at the CASA default: amplitude ~1 Jy with flat phase.
-_DEFAULT_MODEL_AMP_TOL = 0.05
-_DEFAULT_MODEL_PHASE_RMS_DEG = 1.0
+# Unwritten CASA MODEL_DATA is exact float32 1.0 + 0.0j across every channel,
+# SpW, baseline, and parallel hand. Tight tolerances plus an amplitude-spread
+# check distinguish genuine ~1 Jy point-source calibrators (e.g. 3C48 ~ 1.00 Jy,
+# 3C138 ~ 0.96 Jy at Ka-band) from unwritten defaults.
+_DEFAULT_MODEL_AMP_TOL = 1e-5
+_DEFAULT_MODEL_PHASE_RMS_DEG = 1e-3
+_DEFAULT_MODEL_AMP_STD_TOL = 1e-5
+
+
+def _is_finite_real(val: object) -> bool:
+    return isinstance(val, Real) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _is_pos_finite_real(val: object) -> bool:
+    return _is_finite_real(val) and float(val) > 0.0
+
+
+def _format_pos_float(val: float) -> float:
+    """Round to 6 decimal places without underflowing tiny positive values to 0.0."""
+    rounded = round(val, 6)
+    if val > 0.0 and rounded <= 0.0:
+        return float(f"{val:.6g}")
+    return rounded
+
+
+def _valid_nonzero_complex(arr, np):
+    """Finite, non-zero complex samples promoted to complex128 without overflow."""
+    finite = arr[np.isfinite(arr)]
+    nonzero = finite[(finite.real != 0) | (finite.imag != 0)]
+    return nonzero.astype(np.complex128, copy=False)
 
 
 def _parse_spw_ids(spw_sel: str) -> list[int]:
@@ -90,9 +119,13 @@ def _parse_spw_ids(spw_sel: str) -> list[int]:
 
 
 def check_clip_policy(datacolumn: str, clip_sigma: float | None, clipmax: float | None) -> None:
-    """Raise ValueError if an amplitude clip is requested on a non-residual column."""
+    """Raise ValueError if an amplitude clip is invalid or requested on a non-residual column."""
     if clip_sigma is None and clipmax is None:
         return
+    if clip_sigma is not None and not _is_pos_finite_real(clip_sigma):
+        raise ValueError(f"clip_sigma must be finite and > 0; got {clip_sigma!r}.")
+    if clipmax is not None and not _is_pos_finite_real(clipmax):
+        raise ValueError(f"clipmax must be finite and > 0; got {clipmax!r}.")
     if datacolumn.lower() not in ("residual", "residual_data"):
         raise ValueError(
             f"amplitude clip requested on datacolumn={datacolumn!r}. A clip is only "
@@ -102,37 +135,60 @@ def check_clip_policy(datacolumn: str, clip_sigma: float | None, clipmax: float 
         )
 
 
-def model_is_default(par_amp: float, par_phase_rms_deg: float) -> bool:
-    """True if a field's MODEL looks like the unwritten 1 Jy CASA default. CASA-free."""
+def model_is_default(
+    par_amp: float,
+    par_phase_rms_deg: float,
+    par_amp_std: float | None = None,
+) -> bool:
+    """True if a field's MODEL matches the unwritten constant 1+0j CASA default. CASA-free.
+
+    Requires amplitude within 1e-5 of 1.0 Jy, RMS phase around 0 deg within
+    1e-3 deg, and (when supplied) amplitude std across channels/SpWs within
+    1e-5 Jy. ``par_amp_std`` defaults to None for 2-argument callers.
+    """
+    if not (_is_finite_real(par_amp) and _is_finite_real(par_phase_rms_deg)):
+        return False
+    if par_amp_std is not None and not (
+        _is_finite_real(par_amp_std) and 0.0 <= float(par_amp_std) <= _DEFAULT_MODEL_AMP_STD_TOL
+    ):
+        return False
     return (
-        abs(par_amp - 1.0) <= _DEFAULT_MODEL_AMP_TOL
-        and par_phase_rms_deg <= _DEFAULT_MODEL_PHASE_RMS_DEG
+        abs(float(par_amp) - 1.0) <= _DEFAULT_MODEL_AMP_TOL
+        and 0.0 <= float(par_phase_rms_deg) <= _DEFAULT_MODEL_PHASE_RMS_DEG
     )
 
 
 def _robust_clip_thresholds(
     ms_str: str,
     field_sel: str,
-    keep_spw_ids: list[int],
+    keep_spw_ids: list[int] | None,
     clip_sigma: float,
     floor_spw_ids: list[int] | None = None,
     max_samples: int = 20_000,
-) -> tuple[dict, dict, list[str]]:
+) -> tuple[
+    dict[tuple[str, int, str], float],
+    dict[tuple[str, int, str], float | None],
+    list[str],
+]:
     """Per-(field, SpW, corr) clip ceiling on |CORRECTED - MODEL|.
 
-    sigma = 1.4826 * MAD of Re(residual) on unflagged samples (parallel hands,
-    rows sampled to ~max_samples per field/SpW). Ceiling = clip_sigma * sigma.
-    With floor_spw_ids, each (field, corr) uses the median sigma over those SpWs
-    (a thermal floor from known-clean windows) for every kept SpW instead of the
-    SpW's own sigma, which inflates when RFI occupies most of the SpW.
+    sigma = 1.4826 * MAD of Re(residual) on unflagged finite samples (parallel
+    hands, rows sampled to ~max_samples per field/SpW). Ceiling = clip_sigma * sigma.
+    With ``keep_spw_ids=None``, all SpWs listed in DATA_DESCRIPTION are checked.
+    With floor_spw_ids, each (field, corr) uses the median positive sigma over
+    those SpWs (a thermal floor from known-clean windows) for every kept SpW
+    instead of the SpW's own sigma, which inflates when RFI occupies most of the SpW.
 
     Raises ValueError if the selection matches nothing or any selected field's
     MODEL is the unwritten 1 Jy default. Returns (thresholds, sigmas, warnings),
-    keyed 'field|spw|corr'.
+    keyed by tuple (field_name, spw_id, corr).
     """
     import numpy as np
 
     from ms_inspect.util.casa_context import open_table
+
+    if not _is_pos_finite_real(clip_sigma):
+        raise ValueError(f"clip_sigma must be finite and > 0; got {clip_sigma!r}.")
 
     warnings: list[str] = []
     with open_table(ms_str + "/FIELD") as tb:
@@ -141,9 +197,16 @@ def _robust_clip_thresholds(
     with open_table(ms_str + "/DATA_DESCRIPTION") as tb:
         dd_to_spw = [int(x) for x in tb.getcol("SPECTRAL_WINDOW_ID")]
     corr_by_dd = parallel_corr_by_ddid(ms_str)
-    want = set(keep_spw_ids) | set(floor_spw_ids or [])
+    resolved_keep = sorted(set(dd_to_spw)) if keep_spw_ids is None else sorted(set(keep_spw_ids))
+    want = set(resolved_keep) | set(floor_spw_ids or [])
 
     sigmas: dict[tuple[str, int, str], float] = {}
+    active_spws_by_field: dict[str, set[int]] = {}
+    seen_corrs_by_field: dict[str, set[str]] = {}
+    for fid in field_ids:
+        active_spws_by_field.setdefault(names[fid], set())
+        seen_corrs_by_field.setdefault(names[fid], set())
+
     no_model: list[str] = []
     with open_table(ms_str) as tb:
         cols = set(tb.colnames())
@@ -153,10 +216,11 @@ def _robust_clip_thresholds(
                     f"{need} not present; a residual clip needs both CORRECTED and MODEL."
                 )
         for fid in field_ids:
-            par_amps: list[float] = []
-            phase_rms: list[float] = []
+            fname = names[fid]
+            mod_unflagged_parts: list = []
+            mod_all_parts: list = []
             for ddid, spw in enumerate(dd_to_spw):
-                if spw not in want or not corr_by_dd[ddid]:
+                if ddid >= len(corr_by_dd) or spw not in want or not corr_by_dd[ddid]:
                     continue
                 sub = tb.query(
                     f"DATA_DESC_ID == {ddid} && FIELD_ID == {fid} && ANTENNA1 != ANTENNA2"
@@ -165,6 +229,7 @@ def _robust_clip_thresholds(
                     n = int(sub.nrows())
                     if n == 0:
                         continue
+                    active_spws_by_field[fname].add(spw)
                     step = max(1, n // max(1, max_samples // 64))
                     c = sub.getcol("CORRECTED_DATA", startrow=0, nrow=-1, rowincr=step)
                     m = sub.getcol("MODEL_DATA", startrow=0, nrow=-1, rowincr=step)
@@ -172,48 +237,91 @@ def _robust_clip_thresholds(
                 finally:
                     sub.close()
                 for ci, cname in corr_by_dd[ddid]:
+                    seen_corrs_by_field[fname].add(cname)
                     mod = m[ci]
-                    par_amps.append(float(np.median(np.abs(mod))))
-                    phase_rms.append(float(np.degrees(np.std(np.angle(mod)))))
-                    r = (c[ci] - mod)[~f[ci]].real
+                    unflagged_valid = _valid_nonzero_complex(mod[~f[ci]], np)
+                    if unflagged_valid.size:
+                        mod_unflagged_parts.append(unflagged_valid)
+                    elif not mod_unflagged_parts:
+                        all_valid = _valid_nonzero_complex(mod, np)
+                        if all_valid.size:
+                            mod_all_parts.append(all_valid)
+
+                    res = (c[ci] - mod)[~f[ci]]
+                    r = res[np.isfinite(res)].real.astype(np.float64, copy=False)
                     if r.size < 100:
                         continue
-                    sigmas[(names[fid], spw, cname)] = float(
-                        1.4826 * np.median(np.abs(r - np.median(r)))
+                    sigma = float(1.4826 * np.median(np.abs(r - np.median(r))))
+                    if math.isfinite(sigma):
+                        sigmas[(fname, spw, cname)] = sigma
+            mod_parts = mod_unflagged_parts or mod_all_parts
+            if mod_parts:
+                all_mod = np.concatenate(mod_parts)
+                mod_amps = np.abs(all_mod)
+                par_amp = float(np.median(mod_amps))
+                par_phase_rms = float(
+                    np.sqrt(
+                        np.mean(
+                            (np.angle(all_mod) * (180.0 / math.pi)) ** 2,
+                            dtype=np.float64,
+                        )
                     )
-            if par_amps and model_is_default(
-                float(np.median(par_amps)), float(np.median(phase_rms))
-            ):
-                no_model.append(names[fid])
+                )
+                par_amp_std = float(np.std(mod_amps, dtype=np.float64))
+                if model_is_default(par_amp, par_phase_rms, par_amp_std):
+                    no_model.append(fname)
     if no_model:
         raise ValueError(
             f"field(s) {no_model} have MODEL at the 1 Jy default (no real model); a residual "
             "clip there clips the sky. Restrict the clip to fields with a setjy/polcal model."
         )
 
-    thresholds: dict[str, float] = {}
-    sig_out: dict[str, float] = {}
+    thresholds: dict[tuple[str, int, str], float] = {}
+    sig_out: dict[tuple[str, int, str], float | None] = {}
     for fid in field_ids:
         fname = names[fid]
-        for cname in sorted({k[2] for k in sigmas if k[0] == fname}):
+        target_spws = sorted(active_spws_by_field[fname]) if keep_spw_ids is None else resolved_keep
+        for cname in sorted(seen_corrs_by_field[fname]):
             floor = None
             if floor_spw_ids:
                 fl = [
-                    sigmas[(fname, s, cname)] for s in floor_spw_ids if (fname, s, cname) in sigmas
+                    sigmas[(fname, s, cname)]
+                    for s in floor_spw_ids
+                    if (fname, s, cname) in sigmas
+                    and math.isfinite(sigmas[(fname, s, cname)])
+                    and sigmas[(fname, s, cname)] > 0.0
                 ]
                 if fl:
                     floor = float(np.median(fl))
                 else:
                     warnings.append(f"{fname}/{cname}: no floor_spw data; using per-SpW sigma.")
-            for spw in sorted(keep_spw_ids):
+            for spw in target_spws:
                 own = sigmas.get((fname, spw, cname))
                 sg = floor if floor is not None else own
                 if sg is None:
-                    warnings.append(f"{fname} SpW {spw} {cname}: no unflagged residual; no clip.")
+                    warnings.append(
+                        f"{fname} SpW {spw} {cname}: no unflagged finite residual; no clip."
+                    )
                     continue
-                key = f"{fname}|{spw}|{cname}"
-                thresholds[key] = round(clip_sigma * sg, 6)
-                sig_out[key] = round(own, 6) if own is not None else None
+                if not math.isfinite(sg) or sg <= 0.0:
+                    warnings.append(
+                        f"{fname} SpW {spw} {cname}: residual MAD is zero or non-finite; "
+                        "skipping clip to avoid flagging all nonzero data."
+                    )
+                    continue
+                raw_thresh = float(clip_sigma) * sg
+                if not math.isfinite(raw_thresh) or raw_thresh <= 0.0:
+                    warnings.append(
+                        f"{fname} SpW {spw} {cname}: non-positive or non-finite clip "
+                        f"threshold ({raw_thresh}); skipping clip."
+                    )
+                    continue
+                key = (fname, spw, cname)
+                thresholds[key] = _format_pos_float(raw_thresh)
+                if own is None or not math.isfinite(own):
+                    sig_out[key] = None
+                else:
+                    sig_out[key] = _format_pos_float(own)
     return thresholds, sig_out, warnings
 
 
@@ -223,7 +331,7 @@ def _build_flag_calls(
     drop_spw: str,
     datacolumn: str,
     clipmax: float | None,
-    clip_thresholds: dict[str, float] | None,
+    clip_thresholds: dict[tuple[str, int, str], float] | dict[str, float] | None,
     uvrange: str,
     timedevscale: float,
     freqdevscale: float,
@@ -234,33 +342,57 @@ def _build_flag_calls(
 
     Order is significant: clip(s) first so tfcrop/rflag compute statistics on
     clipped data, then the manual drop-tier flag last. clip_thresholds is keyed
-    'field|spw|corr' (from _robust_clip_thresholds). Every call carries
-    action='apply' and flagbackup=False (one shared flagmanager save is issued
-    by the caller). Rendered to script text and executed from the same spec.
+    by tuple ``(field, spw, corr)`` (from ``_robust_clip_thresholds``) or legacy
+    ``'field|spw|corr'`` strings. Every call carries action='apply' and
+    flagbackup=False (one shared flagmanager save is issued by the caller).
+    Rendered to script text and executed from the same spec.
     """
     calls: list[dict] = []
-    if clip_thresholds:
-        # One clip per 'field|spw|corr' key, each with its own ceiling.
-        for key in sorted(clip_thresholds):
-            fname, spw_id, corr = key.split("|")
+    if clip_thresholds is not None:
+        # One clip per (field, spw, corr) key, each with its own ceiling.
+        # Legacy string keys are split from the right so '|' inside field names stays intact.
+        parsed: list[tuple[tuple[str, str, str], float]] = []
+        for key, val in clip_thresholds.items():
+            if isinstance(key, tuple):
+                if len(key) != 3:
+                    raise ValueError(
+                        f"clip_thresholds tuple key must be (field, spw, corr); got {key!r}."
+                    )
+                fname, spw_id, corr = str(key[0]), str(key[1]), str(key[2])
+            else:
+                parts = str(key).rsplit("|", 2)
+                if len(parts) != 3:
+                    raise ValueError(
+                        f"clip_thresholds string key must be 'field|spw|corr'; got {key!r}."
+                    )
+                fname, spw_id, corr = parts
+            if not _is_pos_finite_real(val):
+                raise ValueError(
+                    f"clip threshold for {(fname, spw_id, corr)!r} must be finite and > 0; "
+                    f"got {val!r}."
+                )
+            parsed.append(((fname, spw_id, corr), float(val)))
+        for (fname, spw_id, corr), ceiling in sorted(parsed, key=lambda item: item[0]):
             kw = {
                 "mode": "clip",
                 "field": fname,
                 "spw": spw_id,
                 "correlation": corr,
                 "datacolumn": datacolumn,
-                "clipminmax": [0.0, clip_thresholds[key]],
+                "clipminmax": [0.0, ceiling],
                 "clipoutside": True,
             }
             if uvrange:
                 kw["uvrange"] = uvrange
             calls.append(kw)
     elif clipmax is not None:
+        if not _is_pos_finite_real(clipmax):
+            raise ValueError(f"clipmax must be finite and > 0; got {clipmax!r}.")
         kw = {
             "mode": "clip",
             "field": field,
             "datacolumn": datacolumn,
-            "clipminmax": [0.0, clipmax],
+            "clipminmax": [0.0, float(clipmax)],
             "clipoutside": True,
         }
         if uvrange:
@@ -454,8 +586,8 @@ def run(
 
     # Residual clip thresholds per field / SpW / parallel-hand correlation.
     # Takes precedence over the flat clipmax fallback.
-    clip_thresholds: dict[str, float] | None = None
-    clip_sigmas: dict[str, float] | None = None
+    clip_thresholds: dict[tuple[str, int, str], float] | None = None
+    clip_sigmas: dict[tuple[str, int, str], float | None] | None = None
     if clip_sigma is not None:
         keep_ids = _parse_spw_ids(keep_spw)
         if not keep_ids:
@@ -478,8 +610,10 @@ def run(
         )
     elif clipmax is not None:
         # Flat residual clip: still needs real models on every selected field.
+        # Pass None when keep_spw is empty or channel-scoped so all SpWs in
+        # DATA_DESCRIPTION are checked instead of assuming SpW 0 exists.
         try:
-            _robust_clip_thresholds(ms_str, field, _parse_spw_ids(keep_spw) or [0], 1.0)
+            _robust_clip_thresholds(ms_str, field, _parse_spw_ids(keep_spw) or None, 1.0)
         except ValueError as exc:
             raise ComputationError(str(exc), ms_path=ms_path) from None
 
@@ -505,6 +639,16 @@ def run(
     debug_mode.inject_file(script_path, _debug)
     casa_calls.append(f"write_script → {script_path}")
 
+    json_thresholds = (
+        {f"{fn}|{spw}|{corr}": val for (fn, spw, corr), val in clip_thresholds.items()}
+        if clip_thresholds is not None
+        else None
+    )
+    json_sigmas = (
+        {f"{fn}|{spw}|{corr}": val for (fn, spw, corr), val in clip_sigmas.items()}
+        if clip_sigmas is not None
+        else None
+    )
     base_data: dict = {
         "script_path": fmt_field(script_path),
         "field": fmt_field(field),
@@ -512,8 +656,8 @@ def run(
         "drop_spw": drop_spw,
         "datacolumn": datacolumn,
         "clip_sigma": clip_sigma,
-        "clip_thresholds": clip_thresholds,
-        "clip_residual_sigma": clip_sigmas,
+        "clip_thresholds": json_thresholds,
+        "clip_residual_sigma": json_sigmas,
         "floor_spw": floor_spw,
         "clipmax": clipmax,
         "uvrange": uvrange,

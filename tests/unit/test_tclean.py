@@ -13,6 +13,7 @@ absent (real_ms_raw).
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -921,7 +922,16 @@ class TestTcleanHygieneAndArchive:
 
         monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(tclean=fake_tclean))
         ns: dict = {}
-        exec(compile(script_path.read_text(), str(script_path), "exec"), ns)
+        saved_env = dict(os.environ)
+        try:
+            exec(compile(script_path.read_text(), str(script_path), "exec"), ns)
+        finally:
+            for k in list(os.environ):
+                if k not in saved_env:
+                    del os.environ[k]
+            for k, v in saved_env.items():
+                if os.environ.get(k) != v:
+                    os.environ[k] = v
 
         assert not (wd / "img.image").exists()
         q_img = wd / "rejected" / "img.attempt1.image"

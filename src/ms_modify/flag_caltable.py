@@ -69,8 +69,17 @@ _MODE_BY_TYPE: dict[str, str] = {
     "Dgen": "rflag",
 }
 
-# Delay / antenna-position tables: one value per antenna, nothing to autoflag.
+# Delay / antenna-position tables: one value per antenna, nothing to autoflag;
+# they store real-valued solutions in FPARAM (no CPARAM column).
 _REFUSED_TYPES = {"K", "Kcross", "KAntPos"}
+_FPARAM_TYPES_LOWER = {t.lower() for t in _REFUSED_TYPES}
+
+
+def _first_viscal_token(viscal_type: str) -> str:
+    """First whitespace-delimited token of VisCal type, or '' if blank."""
+    tokens = (viscal_type or "").split()
+    return tokens[0] if tokens else ""
+
 
 # Types flagged along the time axis: need enough solution intervals per antenna.
 _TIME_AXIS_TYPES = {"G", "T"}
@@ -142,7 +151,7 @@ def check_intervals(
 
     if mode_override == "manual":
         return None
-    first = viscal_type.split()[0] if viscal_type else ""
+    first = _first_viscal_token(viscal_type)
     med = intervals.get("median")
     if first not in _TIME_AXIS_TYPES or med is None or med >= min_intervals:
         return None
@@ -173,8 +182,8 @@ def _resolve_mode(viscal_type: str, mode_override: str | None) -> str:
             )
         return mode_override
 
-    first = viscal_type.split()[0] if viscal_type else ""
-    if first in _REFUSED_TYPES:
+    first = _first_viscal_token(viscal_type)
+    if first.lower() in _FPARAM_TYPES_LOWER:
         raise ComputationError(
             f"VisCal type '{viscal_type}' is a delay/position table (one value per "
             "antenna). Autoflagging its solutions is not meaningful — skip it. Inspect "
@@ -188,6 +197,22 @@ def _resolve_mode(viscal_type: str, mode_override: str | None) -> str:
             ms_path="",
         )
     return _MODE_BY_TYPE[first]
+
+
+def _resolve_datacolumn(viscal_type: str, mode: str, datacolumn: str) -> tuple[str, str | None]:
+    """Resolve the solution column for flagdata; auto-map default CPARAM -> FPARAM
+    on real-valued K/KCROSS/KAntPos tables in non-manual modes. CASA-free."""
+    col = (datacolumn or "").strip() or "CPARAM"
+    if mode == "manual":
+        return col, None
+    first = _first_viscal_token(viscal_type).lower()
+    if first in _FPARAM_TYPES_LOWER and col.upper() == "CPARAM":
+        return (
+            "FPARAM",
+            f"VisCal type '{viscal_type}' stores real solutions in FPARAM (no CPARAM column); "
+            "using datacolumn='FPARAM' instead of default 'CPARAM'.",
+        )
+    return col, None
 
 
 def check_selection(mode: str, selection: dict[str, str], reason: str) -> dict[str, str]:
@@ -277,7 +302,7 @@ def _frac(summary):
     return (summary.get("flagged", 0) / tot) if tot else 0.0
 
 
-before = flagdata(vis=caltable, mode="summary", datacolumn={datacolumn!r})
+before = flagdata(vis=caltable, mode="summary")
 print(f"Flagged fraction before: {{_frac(before):.4f}}")
 
 flagdata(
@@ -288,7 +313,7 @@ flagdata(
     flagbackup={flagbackup!r},
 )
 
-after = flagdata(vis=caltable, mode="summary", datacolumn={datacolumn!r})
+after = flagdata(vis=caltable, mode="summary")
 print(f"Flagged fraction after:  {{_frac(after):.4f}}")
 print(f"Delta: {{_frac(after) - _frac(before):.4f}}"){record_call}
 """
@@ -367,6 +392,9 @@ def run(
     viscal_type = _read_viscal_type(caltable_str)
     casa_calls.append(f"tb.getkeywords() → VisCal='{viscal_type} Jones'")
     resolved_mode = _resolve_mode(viscal_type, mode)
+    resolved_datacolumn, datacol_warn = _resolve_datacolumn(viscal_type, resolved_mode, datacolumn)
+    if datacol_warn:
+        warnings.append(datacol_warn)
     selection = dict(
         antenna=antenna,
         spw=spw,
@@ -386,7 +414,7 @@ def run(
     script_content = _build_script(
         caltable_str=caltable_str,
         mode=resolved_mode,
-        datacolumn=datacolumn,
+        datacolumn=resolved_datacolumn,
         sigma=sigma,
         flagbackup=flagbackup,
         selection=sel,
@@ -404,7 +432,7 @@ def run(
         "script_path": fmt_field(script_path),
         "viscal_type": fmt_field(viscal_type),
         "mode": fmt_field(resolved_mode),
-        "datacolumn": datacolumn,
+        "datacolumn": resolved_datacolumn,
         "sigma": sigma,
         "solution_intervals": intervals,
         "min_intervals": min_intervals,
@@ -451,10 +479,10 @@ def run(
 
     flag_kwargs = _flag_kwargs(resolved_mode, sigma, sel)
     if resolved_mode != "manual":
-        flag_kwargs["datacolumn"] = datacolumn
+        flag_kwargs["datacolumn"] = resolved_datacolumn
 
     try:
-        before = flagdata(vis=caltable_str, mode="summary", datacolumn=datacolumn)
+        before = flagdata(vis=caltable_str, mode="summary")
         casa_calls.append("casatasks.flagdata(mode='summary') [before]")
         flagdata(
             vis=caltable_str,
@@ -466,7 +494,7 @@ def run(
         casa_calls.append(
             f"casatasks.flagdata(mode={resolved_mode!r}, action='apply', {flag_kwargs})"
         )
-        after = flagdata(vis=caltable_str, mode="summary", datacolumn=datacolumn)
+        after = flagdata(vis=caltable_str, mode="summary")
         casa_calls.append("casatasks.flagdata(mode='summary') [after]")
     except Exception as exc:
         raise ComputationError(

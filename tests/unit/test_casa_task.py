@@ -446,3 +446,113 @@ def test_flagmanager_restore_allowed_on_active_stage_log_ms_outside_workdir(work
     script_text = Path(res["data"]["script_path"]["value"]).read_text()
     assert "'mode': 'restore'" in script_text
     assert "'versionname': 'applycal_1'" in script_text
+
+
+def test_active_stage_log_ms_paths_filters_exists_and_normalizes_extensions(work, tmp_path):
+    """Only exists=True entries whitelist external MS/MMS paths; failed/missing-exists
+    entries and bare dotfiles are excluded, while caltable products still whitelist
+    normalized params.ms_path (.MS, .mms, trailing slashes)."""
+    import json
+
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+    from ms_modify.casa_task import _active_stage_log_ms_paths, run
+
+    failed_ms = _ms(tmp_path / "failed.ms")
+    missing_exists_ms = _ms(tmp_path / "no_exists.ms")
+    nonbool_exists_ms = _ms(tmp_path / "str_exists.ms")
+    upper_ms = _ms(tmp_path / "upper.MS")
+    mms_from_params = _ms(tmp_path / "multi.mms")
+    mms_from_product = _ms(tmp_path / "prod.MMS")
+
+    entries = [
+        {
+            "stage": "applycal",
+            "product": str(failed_ms),
+            "exists": False,
+            "params": {"ms_path": str(failed_ms)},
+        },
+        {
+            "stage": "applycal",
+            "product": str(missing_exists_ms),
+            "params": {"ms_path": str(missing_exists_ms)},
+        },
+        {
+            "stage": "applycal",
+            "product": str(nonbool_exists_ms),
+            "exists": "true",
+            "params": {"ms_path": str(nonbool_exists_ms)},
+        },
+        {
+            "stage": "applycal",
+            "product": str(tmp_path / ".ms"),
+            "exists": True,
+            "params": {"ms_path": str(tmp_path / ".mms") + "/"},
+        },
+        {
+            "stage": "gaincal",
+            "product": str(work / "gain.G"),
+            "exists": True,
+            "params": {"ms_path": f"  {upper_ms}/  "},
+        },
+        {
+            "stage": "bandpass",
+            "product": str(work / "bp.B"),
+            "exists": True,
+            "params": {"ms_path": f"{mms_from_params}///"},
+        },
+        {
+            "stage": "postcal_flag",
+            "product": f"{mms_from_product}/",
+            "exists": True,
+        },
+    ]
+    (work / STAGE_LOG_NAME).write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+
+    active = _active_stage_log_ms_paths(work)
+    assert active == {
+        upper_ms.resolve(),
+        mms_from_params.resolve(),
+        mms_from_product.resolve(),
+    }
+
+    for rejected in (failed_ms, missing_exists_ms, nonbool_exists_ms):
+        with pytest.raises(ComputationError, match="not strictly inside workdir"):
+            run(
+                "flagmanager",
+                {"vis": str(rejected), "mode": "restore", "versionname": "v1"},
+                str(work),
+            )
+
+    for allowed in (upper_ms, mms_from_params, mms_from_product):
+        res = run(
+            "flagmanager",
+            {"vis": str(allowed) + "/", "mode": "restore", "versionname": "v1"},
+            str(work),
+        )
+        assert res["status"] == "ok"
+
+
+def test_build_script_compiles_with_adversarial_result_path(tmp_path):
+    """Quotes, backslashes, braces, triple quotes, and newlines in result_path
+    never break generated script syntax or trigger SyntaxWarning."""
+    import warnings
+
+    from ms_modify.casa_task import _build_script
+
+    adv_dir = str(tmp_path / 'w\'a"b\\x1{x}"""\n')
+    adv_result = adv_dir + "/casa_task_statwt.py.result.json"
+    script = _build_script(
+        task="statwt",
+        params={"vis": adv_dir + "/a.ms"},
+        workdir=adv_dir,
+        caltables=[],
+        product=adv_dir + "/a.ms",
+        result_path=adv_result,
+        flag_backup_vis="",
+        measurement={"modifies_in_place": [adv_dir + "/a.ms"]},
+        should_record=True,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        compile(script, "<casa_task_test>", "exec")
+    assert f'print("Done:", \'statwt\', "Return value in:", {adv_result!r})' in script

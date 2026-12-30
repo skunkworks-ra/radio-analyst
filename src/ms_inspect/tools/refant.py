@@ -38,6 +38,8 @@ integration coverage.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from ms_inspect.util.casa_context import open_table, validate_ms_path
@@ -49,6 +51,23 @@ TOOL_NAME = "ms_refant"
 # ---------------------------------------------------------------------------
 # Score helpers — pure Python / numpy, no CASA dependency
 # ---------------------------------------------------------------------------
+
+
+def _finite_float(val: object) -> float | None:
+    """Convert val to a finite float, rejecting bool, None, non-numeric, NaN, and Inf."""
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _pos_finite(val: object) -> bool:
+    """Return True if val converts to a strictly positive finite float."""
+    f = _finite_float(val)
+    return f is not None and f > 0.0
 
 
 def _geo_distances(positions: np.ndarray, flagged_rows: list[bool]) -> tuple[np.ndarray, float]:
@@ -71,9 +90,10 @@ def _geo_distances(positions: np.ndarray, flagged_rows: list[bool]) -> tuple[np.
         antenna including flagged ones; max_dist is the maximum over unflagged
         antennas only (0.0 if none are unflagged).
     """
+    n_ant = len(flagged_rows)
     active = np.array([not f for f in flagged_rows], dtype=bool)
-    if not active.any():
-        return np.zeros(positions.shape[1], dtype=np.float64), 0.0
+    if n_ant == 0 or not active.any():
+        return np.zeros(n_ant, dtype=np.float64), 0.0
 
     # positions shape: (3, n_ant) → transpose to (n_ant, 3)
     pos_t = positions.T  # (n_ant, 3)
@@ -93,12 +113,12 @@ def _geo_score(positions: np.ndarray, flagged_rows: list[bool]) -> np.ndarray:
     Returns:
         scores: Shape (n_ant,) float64. Flagged antennas score 0.0.
     """
-    n_ant = positions.shape[1]
+    n_ant = len(flagged_rows)
     scores = np.zeros(n_ant, dtype=np.float64)
 
     active = np.array([not f for f in flagged_rows], dtype=bool)
-    if not active.any():
-        return scores  # all flagged — return zeros
+    if n_ant == 0 or not active.any():
+        return scores  # empty or all flagged — return zeros
 
     distances, max_dist = _geo_distances(positions, flagged_rows)
 
@@ -129,20 +149,23 @@ def _flag_score(
     """
     n_ant = len(ant_names)
     scores = np.zeros(n_ant, dtype=np.float64)
+    if n_ant == 0:
+        return scores
 
-    ant_summary: dict = flagdata_summary.get("antenna", {})
-    if not ant_summary:
+    ant_summary = flagdata_summary.get("antenna", {}) if isinstance(flagdata_summary, dict) else {}
+    if not isinstance(ant_summary, dict) or not ant_summary:
         return scores
 
     good = np.zeros(n_ant, dtype=np.float64)
     for i, name in enumerate(ant_names):
-        if name in ant_summary:
-            stats = ant_summary[name]
-            total = float(stats.get("total", 0))
-            flagged = float(stats.get("flagged", 0))
-            good[i] = total - flagged
+        stats = ant_summary.get(name)
+        if isinstance(stats, dict):
+            total = _finite_float(stats.get("total", 0))
+            flagged = _finite_float(stats.get("flagged", 0))
+            if total is not None and flagged is not None and total > 0.0:
+                good[i] = max(0.0, total - flagged)
 
-    max_good = good.max()
+    max_good = float(good.max())
     if max_good > 0:
         scores = (good / max_good) * n_ant
 
@@ -220,7 +243,14 @@ def run(
     # Flagging score
     # ------------------------------------------------------------------
     flag_scores = np.zeros(n_ant, dtype=np.float64)
-    if use_flagging:
+    if n_ant == 0:
+        use_flagging = False
+    elif use_flagging:
+        fallback_msg = (
+            "Falling back to geometry-only scoring."
+            if use_geometry
+            else "No scoring heuristic remains available."
+        )
         try:
             from casatasks import flagdata  # type: ignore[import]
 
@@ -238,45 +268,78 @@ def run(
             casa_calls.append(
                 f"casatasks.flagdata(vis=..., mode='summary', field='{field_sel_str}')"
             )
-            flag_scores = _flag_score(ant_names, summary)
+            ant_summary = summary.get("antenna") if isinstance(summary, dict) else None
+            has_antenna_stats = isinstance(ant_summary, dict) and any(
+                isinstance(ant_summary.get(name), dict)
+                and _pos_finite(ant_summary[name].get("total"))
+                for name in ant_names
+            )
+            if not has_antenna_stats:
+                warnings.append(
+                    f"flagdata(mode='summary') returned no per-antenna statistics for "
+                    f"field='{field_sel_str}'. {fallback_msg}"
+                )
+                use_flagging = False
+            else:
+                flag_scores = _flag_score(ant_names, summary)
 
         except ImportError:
             warnings.append(
-                "casatasks not available — flagging score skipped. Geometry score only."
+                "casatasks not available — flagging score skipped. "
+                + (
+                    "Geometry score only."
+                    if use_geometry
+                    else "No scoring heuristic remains available."
+                )
             )
             use_flagging = False
         except Exception as e:
-            warnings.append(
-                f"flagdata(mode='summary') failed ({e}). Falling back to geometry-only scoring."
-            )
+            warnings.append(f"flagdata(mode='summary') failed ({e}). {fallback_msg}")
             use_flagging = False
 
     # ------------------------------------------------------------------
     # Combined score and ranking
     # ------------------------------------------------------------------
+    scored = use_geometry or use_flagging
     combined = geo_scores + flag_scores
-    rank_order = np.argsort(combined)[::-1]  # descending
+    rank_order = np.argsort(combined)[::-1] if scored else np.arange(n_ant)
 
     ranked = []
     for rank_idx, ant_idx in enumerate(rank_order):
         ranked.append(
             {
                 "antenna": ant_names[ant_idx],
-                "distance_from_centre_m": round(float(geo_distances[ant_idx]), 2),
-                "geo_score": round(float(geo_scores[ant_idx]), 4),
+                "distance_from_centre_m": (
+                    round(float(geo_distances[ant_idx]), 2) if use_geometry else None
+                ),
+                # null, not 0.0: 0.0 means maximally distant / flagged, null means not measured
+                "geo_score": round(float(geo_scores[ant_idx]), 4) if use_geometry else None,
                 # null, not 0.0: 0.0 means 100% flagged, null means not measured
                 "flag_score": round(float(flag_scores[ant_idx]), 4) if use_flagging else None,
-                "combined_score": round(float(combined[ant_idx]), 4),
-                "rank": rank_idx + 1,
+                "combined_score": round(float(combined[ant_idx]), 4) if scored else None,
+                "rank": (rank_idx + 1) if scored else None,
                 "flag_row": bool(flag_row[ant_idx]),
             }
         )
 
-    refant_list = [r["antenna"] for r in ranked]
+    refant_list = [r["antenna"] for r in ranked] if scored else []
     best = refant_list[0] if refant_list else None
 
-    # Completeness flag: COMPLETE if both heuristics used, INFERRED if only one
-    if use_geometry and use_flagging:
+    # Completeness flag: UNAVAILABLE when empty or unscored, COMPLETE if both
+    # heuristics used, PARTIAL/INFERRED when only one ran.
+    refant_note: str | None = None
+    if n_ant == 0:
+        refant_flag = "UNAVAILABLE"
+        refant_note = "ANTENNA subtable has no rows."
+        warnings.append("ANTENNA subtable is empty — no reference antenna available.")
+    elif not scored:
+        refant_flag = "UNAVAILABLE"
+        refant_note = "Neither geometry nor flagging scoring was available; ranking is unscored."
+        if not any("No scoring heuristic remains available" in w for w in warnings):
+            warnings.append(
+                "Both geometry and flagging heuristics are disabled — ranking is unscored."
+            )
+    elif use_geometry and use_flagging:
         refant_flag = "COMPLETE"
     elif excluded:
         refant_flag = "PARTIAL"
@@ -284,14 +347,16 @@ def run(
         refant_flag = "INFERRED"
 
     data = {
-        "refant": fmt_field(best, flag=refant_flag),
-        "refant_list": fmt_field(refant_list, flag=refant_flag),
+        "refant": fmt_field(best, flag=refant_flag, note=refant_note),
+        "refant_list": fmt_field(refant_list, flag=refant_flag, note=refant_note),
         "n_antennas": n_ant,
         # geo_score is (1 - distance/max_distance_m) * n_antennas, so it
         # saturates near 1 * n_antennas for the whole core whenever
         # max_distance_m is large. These two fields are that computation's
         # inputs; use them when the top of the ranking is closely spaced.
-        "max_distance_m": round(float(max_distance_m), 2),
+        "max_distance_m": (
+            round(float(max_distance_m), 2) if (use_geometry and n_ant > 0) else None
+        ),
         "use_geometry": use_geometry,
         "use_flagging": use_flagging,
         "field_selection": field if field else "<all fields>",
