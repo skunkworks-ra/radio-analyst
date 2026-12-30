@@ -55,6 +55,8 @@ jobs:
           frozen: true
           cache: true
 
+      - uses: ./.github/actions/casadata
+
       # Test the casatools that users get. On linux-64 that is the version in
       # pixi.lock (6.7.6.14), resolved by pixi alongside its own openssl; the
       # old step pip-installed 6.7.0.31 over it, so CI tested a version no user
@@ -103,6 +105,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/casadata
 
       - name: Install uv (no pixi on this runner)
         run: |

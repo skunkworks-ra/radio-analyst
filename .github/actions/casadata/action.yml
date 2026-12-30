@@ -1,0 +1,29 @@
+name: CASA data from PyPI
+description: >-
+  Install the casadata wheel and point CASA at it, with auto-updates off.
+  casatools otherwise downloads its data from NRAO on import, which is offline.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: ~/casadata.whl
+        key: casadata-2025.9.22-${{ runner.os }}
+
+    - name: Install casadata and write ~/.casa/config.py
+      shell: bash
+      env:
+        URL: https://files.pythonhosted.org/packages/36/08/128213d83d7a0b160ad1420378e1fc9ba70ec0fbec303e08a681a712bcd2/casadata-2025.9.22-py3-none-any.whl
+        SHA256: 9e2a35120c09c2f6cda24e6d293089972ea9ddeeac3d24671501de21bf8b1bf6
+      run: |
+        whl="$HOME/casadata.whl"
+        [ -f "$whl" ] || curl -fsSL --retry 3 -o "$whl" "$URL"
+        python3 -c "import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() != sys.argv[2])" "$whl" "$SHA256"
+        mkdir -p "$HOME/.casa/data"
+        python3 -m zipfile -e "$whl" "$HOME/casadata"
+        cat > "$HOME/.casa/config.py" <<EOF
+        measurespath = "$HOME/casadata/casadata/__data__"
+        data_auto_update = False
+        measures_auto_update = False
+        EOF
