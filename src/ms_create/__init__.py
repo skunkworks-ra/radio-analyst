@@ -1,6 +1,6 @@
 """ms-create — Radio interferometric Measurement Set ingestion utilities."""
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 # Before anything imports casatools: keep CASA's log out of the cwd.
 from ms_inspect.util.logs import configure_casa_log  # noqa: E402

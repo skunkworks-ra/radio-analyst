@@ -149,6 +149,29 @@ is already built). Install pixi, restart Claude Code, and the build starts.
 **Check it works:** `/mcp` lists `ms-inspect`, `ms-modify` and `ms-create` as
 connected. Then ask *"What's in <path to an MS>?"*.
 
+**While the NRAO data server is offline.** CASA downloads its data from NRAO the
+first time it runs, so on a machine with no CASA data the build fails with
+`measures data is not available`. If `~/.casa/data` already holds CASA data, you
+don't need this. Otherwise, get the data from PyPI (349 MB download, about
+850 MB on disk):
+
+```bash
+mkdir -p ~/.casa
+curl -fL -o ~/.casa/casadata.whl https://files.pythonhosted.org/packages/36/08/128213d83d7a0b160ad1420378e1fc9ba70ec0fbec303e08a681a712bcd2/casadata-2025.9.22-py3-none-any.whl
+unzip -q ~/.casa/casadata.whl -d ~/.casa/casadata && rm ~/.casa/casadata.whl
+cat >> ~/.casa/config.py <<EOF
+measurespath = "$HOME/.casa/casadata/casadata/__data__"
+data_auto_update = False
+measures_auto_update = False
+EOF
+```
+
+Then restart Claude Code and the build runs again. This data does not update.
+Its Earth orientation tables have measured values to 2 August 2025 and
+predictions to 20 December 2025, so do not rely on it for later observations.
+When NRAO is back, delete those three lines from `~/.casa/config.py` to return
+to the normal data.
+
 **Update / remove.** The plugin carries a version number (`plugin.json`), so
 `claude plugin update` moves you only when a release bumps it, not on every
 commit to `main`.
@@ -169,6 +192,7 @@ Third-party marketplaces don't auto-update by default. To turn that on, open
 | *"this machine is …"* at session start | The environment builds only on Linux x86_64 and macOS arm64 (the platforms `pixi.toml` targets). On other platforms the skills load but no tool can run. |
 | Servers fail with *"still being built"* | Expected on the first run and after some updates. Wait for `build complete` in `build.log`, then reconnect with `/mcp`. |
 | Servers fail with *"build failed"* | Read `build.log` (the message gives its path; the build before it is in `build.log.prev`). Reconnecting with `/mcp` retries the build. |
+| `build.log` ends with *"measures data is not available"* | The NRAO data server is offline. See "While the NRAO data server is offline" above. |
 | Tools return `CASA_NOT_AVAILABLE` | casatools didn't install or import. Look for `WARNING` lines in `build.log`. |
 | `INSUFFICIENT_METADATA` on a tool | The MS lacks a telescope name or antenna table. The error includes the exact repair command. |
 
