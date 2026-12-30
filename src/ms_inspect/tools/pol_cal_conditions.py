@@ -7,29 +7,34 @@ science goal (how small a fractional polarisation is being claimed) and on the
 risk tolerance, neither of which is visible from the MS.
 
 What it reports:
-1. Band centre frequency (median of SPW 0 channel frequencies).
+1. Band centre frequency (median across active full-Stokes SPWs, falling back
+   to active SPWs).
 2. Which observed fields match the bundled VLA pol calibrator catalogue, and
    their polarisation properties interpolated to the observed frequency.
 3. The effective role of each catalogued source AT the observing band — a
    source's role is frequency-dependent, not fixed.
-4. Parallactic-angle spread and scan count for every field, ranked, so the
-   skill can pick a leakage calibrator under its own tolerance.
+4. Effective spin-2 (modulo 180 deg) parallactic-angle spread and scan count
+   for every field, ranked, so the skill can pick a leakage calibrator under
+   its own tolerance (0.0 deg on equatorial mounts where feeds do not rotate
+   with hour angle).
 5. The PA reference levels in circulation, as labelled constants with
    provenance, so a caller can apply whichever one it wants.
 
 PA convention note:
-  Δ(PA) is identical in sky-frame and feed-frame because the offset between
-  them is a constant per mount type. Only the absolute zero-point shifts.
-  The tool reports Δ only and annotates this in pa_spread_note.
+  Δ(PA) is identical in sky-frame and feed-frame for standard ALT-AZ mounts
+  because the offset between them is constant. Linear polarization rotates as
+  exp(±2i χ), so pa_spread_deg reports the spin-2 span 0.5 * circular_span(2 χ)
+  in [0, 180) deg (and 0.0 deg for equatorial mounts).
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 from ms_inspect.tools.geometry import circular_span_deg
 from ms_inspect.util.casa_context import open_msmd, open_table, validate_ms_path
-from ms_inspect.util.conversions import ecef_to_geodetic, mjd_seconds_to_unix
+from ms_inspect.util.conversions import bundled_iers, ecef_to_geodetic, mjd_seconds_to_unix
 from ms_inspect.util.formatting import field, response_envelope
 from ms_inspect.util.pol_calibrators import (
     LOW_POL_FRAC_PCT,
@@ -65,18 +70,71 @@ POL_DATA_SOURCE = (
 )
 
 
+_DATA_DESC_CHUNK_ROWS = 200_000
+_STANDARD_ALTAZ_MOUNTS = frozenset({"ALT-AZ", "ALTAZ", "ALT_AZ"})
+
+
+@dataclass(frozen=True)
+class _MountInfo:
+    primary_mount: str | None
+    unique_mounts: tuple[str, ...]
+    non_standard_mounts: tuple[str, ...]
+    is_all_equatorial: bool
+    is_mixed_equatorial: bool
+    is_approx_mount: bool
+    warnings: tuple[str, ...]
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
 
+def _read_active_ddids(ms_str: str, expected_n_dd: int | None = None) -> set[int] | None:
+    """Return unique DATA_DESC_IDs present in MAIN via bounded chunked reads.
+
+    Returns None when MAIN has no rows, expected_n_dd is 0, or the column
+    cannot be read as integers, signalling callers to fall back to all
+    DATA_DESCRIPTION rows.
+    """
+    if expected_n_dd == 0:
+        return None
+
+    import numpy as _np
+
+    valid_dds = (
+        set(range(expected_n_dd)) if expected_n_dd is not None and expected_n_dd > 0 else None
+    )
+    active: set[int] = set()
+    try:
+        with open_table(ms_str) as tb:
+            nrows = tb.nrows()
+            if not isinstance(nrows, (int, _np.integer)) or isinstance(nrows, bool) or nrows <= 0:
+                return None
+            total_rows = int(nrows)
+            for start in range(0, total_rows, _DATA_DESC_CHUNK_ROWS):
+                n = min(_DATA_DESC_CHUNK_ROWS, total_rows - start)
+                col = tb.getcol("DATA_DESC_ID", startrow=start, nrow=n)
+                arr = _np.asarray(col)
+                if arr.ndim == 0 or arr.size == 0 or not _np.issubdtype(arr.dtype, _np.integer):
+                    return None
+                active.update(int(x) for x in _np.unique(arr))
+                if valid_dds is not None and valid_dds <= active:
+                    break
+    except Exception:
+        return None
+    return active or None
+
+
 def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
     """
-    Return the band centre frequency in GHz across full-Stokes science SPWs
-    (falling back to all SPWs if no full-Stokes SPWs exist).
+    Return the band centre frequency in GHz across active full-Stokes science
+    SPWs (falling back to active SPWs, then all SPWs if active DATA_DESC_ID
+    discovery is unavailable).
 
-    Avoids reading SPW 0 alone: on VLA SDMs SPW 0 is often a setup/pointing scan
-    at a different band (e.g. X-band setup on an L-band observation).
+    Avoids reading SPW 0 alone (on VLA SDMs SPW 0 is often a setup/pointing
+    scan at a different band) and excludes unreferenced DATA_DESCRIPTION rows
+    retained by mstransform(reindex=False).
     """
     import numpy as _np
 
@@ -84,21 +142,35 @@ def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
         f"tb.open('{ms_str}/SPECTRAL_WINDOW')",
         f"tb.open('{ms_str}/DATA_DESCRIPTION, POLARIZATION')",
     ]
+    active_spws: set[int] | None = None
     full_pol_spws: set[int] = set()
     try:
-        from ms_inspect.util.selection import corr_codes_by_ddid
-
-        codes_by_dd = corr_codes_by_ddid(ms_str)
         with open_table(ms_str + "/DATA_DESCRIPTION") as dd_tb:
             dd_spws = [int(x) for x in dd_tb.getcol("SPECTRAL_WINDOW_ID")]
+        active_ddids = _read_active_ddids(ms_str, expected_n_dd=len(dd_spws))
+        if active_ddids is not None:
+            casa_calls.append(f"tb.open('{ms_str}') -> unique DATA_DESC_ID")
+            active_spws = set()
+        try:
+            from ms_inspect.util.selection import corr_codes_by_ddid
+
+            codes_by_dd = corr_codes_by_ddid(ms_str)
+        except Exception:
+            codes_by_dd = []
         cross_codes = {6, 7, 10, 11}
-        for spw_id, codes in zip(dd_spws, codes_by_dd, strict=False):
-            if any(int(c) in cross_codes for c in codes):
+        for ddid, spw_id in enumerate(dd_spws):
+            if active_ddids is not None and ddid not in active_ddids:
+                continue
+            if active_spws is not None:
+                active_spws.add(spw_id)
+            if ddid < len(codes_by_dd) and any(int(c) in cross_codes for c in codes_by_dd[ddid]):
                 full_pol_spws.add(spw_id)
     except Exception:
+        active_spws = None
         full_pol_spws = set()
 
     spw_medians: list[float] = []
+    active_spw_medians: list[float] = []
     full_pol_medians: list[float] = []
     with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
         for sid in range(tb.nrows()):
@@ -107,10 +179,17 @@ def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
                 continue
             med = float(_np.median(cf))
             spw_medians.append(med)
+            if active_spws is not None and sid in active_spws:
+                active_spw_medians.append(med)
             if sid in full_pol_spws:
                 full_pol_medians.append(med)
 
-    chosen = full_pol_medians if full_pol_medians else spw_medians
+    if full_pol_medians:
+        chosen = full_pol_medians
+    elif active_spw_medians:
+        chosen = active_spw_medians
+    else:
+        chosen = spw_medians
     if not chosen:
         raise ValueError("SPECTRAL_WINDOW has no frequency channels.")
     centre_hz = float(_np.median(chosen))
@@ -174,45 +253,211 @@ def _read_array_centre(ms_str: str) -> tuple[float, float, float, list[str]]:
     return lat, lon, height, casa_calls
 
 
+def _read_mount_types(ms_str: str) -> list[str]:
+    """Read active ANTENNA.MOUNT strings, ignoring FLAG_ROW == True rows when possible."""
+    import numpy as _np
+
+    try:
+        with open_table(ms_str + "/ANTENNA") as tb:
+            raw = tb.getcol("MOUNT")
+            entries: list[str] = []
+            for item in raw:
+                if isinstance(item, bytes):
+                    entries.append(item.decode("utf-8", errors="replace").strip())
+                elif isinstance(item, str):
+                    entries.append(item.strip())
+                else:
+                    entries.append("")
+            if not any(entries):
+                return []
+            try:
+                raw_flags = tb.getcol("FLAG_ROW")
+                flag_arr = _np.asarray(raw_flags)
+                use_flags = (
+                    flag_arr.ndim == 1
+                    and flag_arr.size == len(entries)
+                    and _np.issubdtype(flag_arr.dtype, _np.bool_)
+                )
+            except Exception:
+                use_flags = False
+    except Exception:
+        return []
+
+    if use_flags:
+        unflagged = [m for m, fl in zip(entries, flag_arr, strict=True) if not bool(fl) and m]
+        if unflagged:
+            return unflagged
+    return [m for m in entries if m]
+
+
+def _is_equatorial_mount(mount_upper: str) -> bool:
+    """Return True for equatorial mount strings (e.g. 'EQUATORIAL', 'EQUATORIAL+...')."""
+    return mount_upper.startswith("EQUATORIAL")
+
+
+def _classify_mounts(raw_mounts: list[str]) -> _MountInfo:
+    """Classify normalized ANTENNA.MOUNT values and produce any mount warnings."""
+    mounts = [m.upper().strip() for m in raw_mounts if isinstance(m, str) and m.strip()]
+    if not mounts:
+        return _MountInfo(
+            primary_mount=None,
+            unique_mounts=(),
+            non_standard_mounts=(),
+            is_all_equatorial=False,
+            is_mixed_equatorial=False,
+            is_approx_mount=False,
+            warnings=(),
+        )
+
+    unique_mounts = tuple(sorted(set(mounts)))
+    eq_count = sum(1 for m in mounts if _is_equatorial_mount(m))
+    non_std = tuple(
+        m for m in unique_mounts if not _is_equatorial_mount(m) and m not in _STANDARD_ALTAZ_MOUNTS
+    )
+
+    if eq_count == len(mounts):
+        primary = unique_mounts[0]
+        return _MountInfo(
+            primary_mount=primary,
+            unique_mounts=unique_mounts,
+            non_standard_mounts=(),
+            is_all_equatorial=True,
+            is_mixed_equatorial=False,
+            is_approx_mount=False,
+            warnings=(
+                f"Equatorial mount detected ({primary}): antenna feeds do not rotate "
+                "with hour angle, so effective pa_spread_deg is 0.0 deg for all fields. "
+                "Df+QU is degenerate on equatorial mounts; use an unpolarized leakage "
+                "calibrator (poltype='Df') if available.",
+            ),
+        )
+
+    if eq_count > 0:
+        extra = (
+            f" Non-standard rotating mounts ({', '.join(non_std)}) also differ from "
+            "simple Alt-Az sky-frame PA."
+            if non_std
+            else ""
+        )
+        return _MountInfo(
+            primary_mount=unique_mounts[0],
+            unique_mounts=unique_mounts,
+            non_standard_mounts=non_std,
+            is_all_equatorial=False,
+            is_mixed_equatorial=True,
+            is_approx_mount=bool(non_std),
+            warnings=(
+                f"Mixed antenna mount types detected ({', '.join(unique_mounts)}; "
+                f"{eq_count}/{len(mounts)} equatorial): equatorial antennas experience "
+                "0.0 deg feed PA rotation while non-equatorial antennas rotate. "
+                "Reported pa_spread_deg reflects sky-frame spin-2 PA rotation for "
+                f"non-equatorial antennas only.{extra}",
+            ),
+        )
+
+    if non_std:
+        return _MountInfo(
+            primary_mount=unique_mounts[0],
+            unique_mounts=unique_mounts,
+            non_standard_mounts=non_std,
+            is_all_equatorial=False,
+            is_mixed_equatorial=False,
+            is_approx_mount=True,
+            warnings=(
+                f"Non-standard antenna mount type(s) detected ({', '.join(non_std)}): "
+                "sky-frame spin-2 PA spread is an approximation because true feed "
+                "rotation differs from simple Alt-Az geometry (e.g. Nasmyth/BWG adds "
+                "elevation coupling; X-Y follows X-Y mount kinematics).",
+            ),
+        )
+
+    return _MountInfo(
+        primary_mount=unique_mounts[0],
+        unique_mounts=unique_mounts,
+        non_standard_mounts=(),
+        is_all_equatorial=False,
+        is_mixed_equatorial=False,
+        is_approx_mount=False,
+        warnings=(),
+    )
+
+
+def _is_finite_float(value: object) -> bool:
+    """Return True if value converts to a finite float (rejecting bool, NaN, inf)."""
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+
+
+def _spin2_pa_span_deg(pa_values_deg: list[float]) -> float:
+    """Effective spin-2 parallactic-angle span in degrees (modulo 180 deg).
+
+    Linear polarization rotates as exp(+-2i * chi), so parallactic angles
+    separated by 180 deg yield identical instrumental-frame (Q, U) orientation
+    and zero leverage for separating D-terms from source polarization in Df+QU.
+    Doubling angles maps the 180-deg spin-2 circle onto 360 deg, so half the
+    minimum enclosing circular arc of 2*chi gives the effective spread in [0, 180).
+    """
+    return 0.5 * circular_span_deg([2.0 * p for p in pa_values_deg])
+
+
 def _pa_spread_deg(
     ra_rad: float,
     dec_rad: float,
     t_mid_mjd_s_list: list[float],
     lat_deg: float,
     lon_deg: float,
+    *,
+    equatorial: bool = False,
 ) -> float | None:
     """
-    Compute the minimum enclosing circular PA span in degrees across scan midpoints.
+    Compute the effective spin-2 parallactic-angle spread in degrees across scan midpoints.
 
-    Returns None if fewer than 2 valid PA values can be computed.
-    Uses circular_span_deg so northern-transit calibrators crossing the +-180 deg
-    meridian branch cut report the true angular span rather than ~360 deg.
+    Returns None if coordinates or array location are non-finite or fewer than
+    2 valid scan times can be evaluated. Returns 0.0 for equatorial mounts
+    (feeds do not rotate with hour angle) when >= 2 valid scan times exist.
+    Uses bundled IERS tables so offline dates require no network access.
     """
+    if not all(_is_finite_float(x) for x in (ra_rad, dec_rad, lat_deg, lon_deg)):
+        return None
+
+    if equatorial:
+        valid_times = sum(1 for t in t_mid_mjd_s_list if _is_finite_float(t))
+        return 0.0 if valid_times >= 2 else None
+
     import astropy.units as u
     from astropy.time import Time
 
     pa_values: list[float] = []
     lat_rad = math.radians(lat_deg)
 
-    for t_mjd_s in t_mid_mjd_s_list:
-        try:
-            t_unix = mjd_seconds_to_unix(t_mjd_s)
-            t = Time(t_unix, format="unix", scale="utc")
-            ha_rad = float(t.sidereal_time("apparent", lon_deg * u.deg).rad) - ra_rad
-            pa_sky = math.degrees(
-                math.atan2(
-                    math.cos(lat_rad) * math.sin(ha_rad),
-                    math.sin(lat_rad) * math.cos(dec_rad)
-                    - math.cos(lat_rad) * math.sin(dec_rad) * math.cos(ha_rad),
+    with bundled_iers():
+        for t_mjd_s in t_mid_mjd_s_list:
+            if not _is_finite_float(t_mjd_s):
+                continue
+            try:
+                t_unix = mjd_seconds_to_unix(float(t_mjd_s))
+                t = Time(t_unix, format="unix", scale="utc")
+                lst = t.sidereal_time("apparent", lon_deg * u.deg, model="IAU2000B")
+                ha_rad = float(lst.rad) - ra_rad
+                pa_sky = math.degrees(
+                    math.atan2(
+                        math.cos(lat_rad) * math.sin(ha_rad),
+                        math.sin(lat_rad) * math.cos(dec_rad)
+                        - math.cos(lat_rad) * math.sin(dec_rad) * math.cos(ha_rad),
+                    )
                 )
-            )
-            pa_values.append(pa_sky)
-        except Exception:
-            continue
+                if math.isfinite(pa_sky):
+                    pa_values.append(pa_sky)
+            except Exception:
+                continue
 
     if len(pa_values) < 2:
         return None
-    return circular_span_deg(pa_values)
+    return _spin2_pa_span_deg(pa_values)
 
 
 def _df_poltype_from_source_knowledge(role_at_band: str) -> tuple[str | None, str]:
@@ -289,6 +534,12 @@ def run(ms_path: str) -> dict:
     lat, lon, _height, arr_calls = _read_array_centre(ms_str)
     casa_calls.extend(arr_calls)
 
+    raw_mounts = _read_mount_types(ms_str)
+    if raw_mounts:
+        casa_calls.append("tb.getcol(MOUNT)")
+    mount_info = _classify_mounts(raw_mounts)
+    warnings.extend(mount_info.warnings)
+
     # --- Read per-field intents once (for angle-cal ranking and intent fallback) ---
     field_intents: dict[int, set[str]] = {}
     try:
@@ -323,7 +574,7 @@ def run(ms_path: str) -> dict:
             continue
         if "angle" in entry.role:
             entry_props = (
-                pol_properties_at_freq(entry, band_ghz) if not math.isnan(band_ghz) else None
+                pol_properties_at_freq(entry, band_ghz) if math.isfinite(band_ghz) else None
             )
             entry_has_angle = entry_props is not None and entry_props.pol_angle_deg is not None
             intents = field_intents.get(fid, set())
@@ -359,34 +610,64 @@ def run(ms_path: str) -> dict:
     # every field's PA spread is enumerated in leakage_cal_candidates
     # regardless, for the skill to choose from.
 
-    # --- Fallback: use scan intents to identify pol cals not in the catalogue ---
+    # --- Fallback: use scan intents when catalogue loop found no angle or dedicated leakage cal ---
     # msmd.intentsforfield() returns the complete intent set for a field, populated
-    # even when per-scan STATE-ID linkage is broken. Use it to rescue pol cal
-    # identification when catalogue lookup finds nothing.
-    if angle_cal_entry is None or leakage_cal_field_id is None:
+    # even when per-scan STATE-ID linkage is broken.
+    if angle_cal_entry is None:
         for fid, fname in zip(field_ids, field_names, strict=False):
             if len(scan_midpoints.get(fid, [])) == 0:
                 continue
             intents = field_intents.get(fid, set())
-            if not intents:
+            if not intents or not any("POL_ANGLE" in i for i in intents):
                 continue
-            if angle_cal_entry is None and any("POL_ANGLE" in i for i in intents):
-                entry = lookup_pol(fname)
-                if entry is not None and "angle" in entry.role:
-                    angle_cal_entry = entry
-                    angle_cal_name = fname
-                    angle_cal_field_id = fid
-                else:
-                    warnings.append(
-                        f"Field '{fname}' has CALIBRATE_POL_ANGLE intent but is not in "
-                        "the pol calibrator catalogue — pol angle properties unavailable."
-                    )
-            if leakage_cal_field_id is None and any("POL_LEAKAGE" in i for i in intents):
-                leakage_cal_field_id = fid
-                leakage_cal_name = fname
+            entry = lookup_pol(fname)
+            if entry is not None and "angle" in entry.role:
+                angle_cal_entry = entry
+                angle_cal_name = fname
+                angle_cal_field_id = fid
+                break
+            if entry is not None:
                 warnings.append(
-                    f"Leakage calibrator '{fname}' identified from CALIBRATE_POL_LEAKAGE "
-                    "intent; not in catalogue — using PA spread from scan times only."
+                    f"Field '{fname}' has CALIBRATE_POL_ANGLE intent and is catalogued as "
+                    f"{entry.b1950_name} (category {entry.category}, role={entry.role}), "
+                    "which is not a pol-angle standard — pol angle properties unavailable."
+                )
+            else:
+                warnings.append(
+                    f"Field '{fname}' has CALIBRATE_POL_ANGLE intent but is not in "
+                    "the pol calibrator catalogue — pol angle properties unavailable."
+                )
+
+    if leakage_cal_field_id is None:
+        leakage_intent_fields = [
+            (fid, fname, field_intents.get(fid, set()))
+            for fid, fname in zip(field_ids, field_names, strict=False)
+            if len(scan_midpoints.get(fid, [])) > 0
+            and any("POL_LEAKAGE" in i for i in field_intents.get(fid, set()))
+        ]
+        if leakage_intent_fields:
+            chosen_leak = next(
+                (
+                    (fid, fname)
+                    for fid, fname, intents in leakage_intent_fields
+                    if fid != angle_cal_field_id and not any("POL_ANGLE" in i for i in intents)
+                ),
+                (leakage_intent_fields[0][0], leakage_intent_fields[0][1]),
+            )
+            leakage_cal_field_id, leakage_cal_name = chosen_leak
+            entry = lookup_pol(leakage_cal_name)
+            if entry is not None:
+                leakage_cal_entry = entry
+                warnings.append(
+                    f"Leakage calibrator '{leakage_cal_name}' identified from "
+                    f"CALIBRATE_POL_LEAKAGE intent (catalogued as {entry.b1950_name}, "
+                    f"category {entry.category})."
+                )
+            else:
+                warnings.append(
+                    f"Leakage calibrator '{leakage_cal_name}' identified from "
+                    "CALIBRATE_POL_LEAKAGE intent; not in catalogue — using PA spread "
+                    "from scan times only."
                 )
 
     # --- Pol properties of the angle calibrator at the observed frequency ---
@@ -395,7 +676,7 @@ def run(ms_path: str) -> dict:
     angle_stable_pa = False
     variability_warn: str | None = None
 
-    if angle_cal_entry is not None and not math.isnan(band_ghz):
+    if angle_cal_entry is not None and math.isfinite(band_ghz):
         props = pol_properties_at_freq(angle_cal_entry, band_ghz, epoch=POL_DATA_EPOCH)
         if props is not None:
             frac_flag = "INFERRED" if props.frac_pol_upper_limit else "COMPLETE"
@@ -438,9 +719,16 @@ def run(ms_path: str) -> dict:
         t_mids = scan_midpoints.get(fid, [])
         ra_c, dec_c = field_coords[fid] if fid < len(field_coords) else (float("nan"), float("nan"))
         spread_c: float | None = None
-        if t_mids and not (math.isnan(ra_c) or math.isnan(dec_c)):
+        if t_mids and math.isfinite(ra_c) and math.isfinite(dec_c):
             try:
-                spread_c = _pa_spread_deg(ra_c, dec_c, t_mids, lat, lon)
+                spread_c = _pa_spread_deg(
+                    ra_c,
+                    dec_c,
+                    t_mids,
+                    lat,
+                    lon,
+                    equatorial=mount_info.is_all_equatorial,
+                )
             except Exception as e:
                 warnings.append(f"PA spread computation failed for field '{fname}': {e}")
         cat_entry = lookup_pol(fname)
@@ -467,7 +755,36 @@ def run(ms_path: str) -> dict:
     leakage_role_at_band = effective_role_at_band(leakage_cal_entry, band_ghz)
 
     if pa_spread_val is not None:
-        pa_spread_field = field(pa_spread_val, flag="COMPLETE")
+        if mount_info.is_all_equatorial:
+            pa_spread_field = field(
+                pa_spread_val,
+                flag="COMPLETE",
+                note=(
+                    f"Equatorial mount ({mount_info.primary_mount}): feed parallactic "
+                    "angle does not rotate with hour angle (0.0 deg)"
+                ),
+            )
+        elif mount_info.is_mixed_equatorial:
+            pa_spread_field = field(
+                pa_spread_val,
+                flag="PARTIAL",
+                note=(
+                    f"Mixed mount array ({', '.join(mount_info.unique_mounts)}): "
+                    "sky-frame spin-2 PA spread applies only to non-equatorial antennas"
+                ),
+            )
+        elif mount_info.is_approx_mount:
+            pa_spread_field = field(
+                pa_spread_val,
+                flag="INFERRED",
+                note=(
+                    "Approximate sky-frame spin-2 PA spread for non-standard mount(s) "
+                    f"({', '.join(mount_info.non_standard_mounts)}); true feed rotation "
+                    "may differ from simple Alt-Az"
+                ),
+            )
+        else:
+            pa_spread_field = field(pa_spread_val, flag="COMPLETE")
     else:
         pa_spread_field = field(
             None,
@@ -476,6 +793,26 @@ def run(ms_path: str) -> dict:
                 "No leakage calibrator identified, fewer than two scans on it, "
                 "or its coordinates are invalid"
             ),
+        )
+
+    if mount_info.is_all_equatorial:
+        pa_spread_note = (
+            f"Equatorial mount ({mount_info.primary_mount}): antenna feeds do not rotate "
+            "with hour angle, so effective PA spread is 0.0 deg. "
+            "PA spread bears on the Df+QU leakage path only (any polarized or "
+            "unknown-pol calibrator solved before Xf, circular basis); for a zero-pol "
+            "source ('leakage_zero_pol', Q=U=0) Df needs no PA spread."
+        )
+    else:
+        pa_spread_note = (
+            "Effective spin-2 (modulo 180 deg) parallactic-angle span "
+            "0.5 * circular_span(2 * PA) computed from astropy sky-frame PA; "
+            "CASA feed-frame differs by -90 deg for ALT-AZ mounts "
+            "but delta is identical in both conventions. "
+            "PA spread bears on the Df+QU leakage path only (any polarized "
+            "or unknown-pol calibrator solved before Xf, circular basis); "
+            "for a zero-pol source ('leakage_zero_pol', Q=U=0) Df needs no "
+            "PA spread."
         )
 
     # --- Df poltype, from source knowledge only ---
@@ -512,15 +849,7 @@ def run(ms_path: str) -> dict:
             "effective_role_at_band": leakage_role_at_band,
             "low_pol_frac_pct": LOW_POL_FRAC_PCT,
             "pa_spread_deg": pa_spread_field,
-            "pa_spread_note": (
-                "Delta computed via astropy sky-frame PA; "
-                "CASA feed-frame differs by -90 deg for ALT-AZ mounts "
-                "but delta is identical in both conventions. "
-                "PA spread bears on the Df+QU leakage path only (any polarized "
-                "or unknown-pol calibrator solved before Xf, circular basis); "
-                "for a zero-pol source ('leakage_zero_pol', Q=U=0) Df needs no "
-                "PA spread."
-            ),
+            "pa_spread_note": pa_spread_note,
             "n_calibrator_scans": n_cal_scans,
         },
         "leakage_cal_candidates": candidates,

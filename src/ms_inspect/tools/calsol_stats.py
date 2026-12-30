@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import warnings as _pywarnings
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -617,7 +618,7 @@ def run(
 
     # determine n_chan_max for frequency-dependent tables (B, Df, Xf — amp_array padding)
     n_chan_max = 1
-    if _is_freq_dependent_type(table_type):
+    if _is_freq_dependent_type(table_type) and spw_ids:
         with open_table(caltable_path) as tb:
             sub0 = tb.query(f"SPECTRAL_WINDOW_ID == {spw_ids[0]}")
             try:
@@ -699,22 +700,79 @@ def run(
                         delay_arr[a_idx, si, fi, :] = np.nanmean(delay_data, axis=1)
 
     # --- scalar summaries ---
-    with _pywarnings.catch_warnings():
-        _pywarnings.simplefilter("ignore", category=RuntimeWarning)
-        overall_flagged_frac = float(np.nanmean(flagged_frac_arr))
-    lost_mask = np.all(flagged_frac_arr == 1.0, axis=(1, 2))  # [n_ant]
+    has_any_data = bool(flagged_frac_arr.size > 0 and np.any(np.isfinite(flagged_frac_arr)))
+    name_counts = Counter(field_names)
+    field_keys = [
+        f"{fname} (id={field_ids[fi]})" if name_counts[fname] > 1 else fname
+        for fi, fname in enumerate(field_names)
+    ]
+
+    overall_flagged_frac: float | None = None
+    active_flagged_frac: float | None = None
+    antennas_lost_by_field: dict[str, list[str]] = {}
+    active_flagged_frac_by_field: dict[str, float | None] = {}
+
+    if has_any_data:
+        with _pywarnings.catch_warnings():
+            _pywarnings.simplefilter("ignore", category=RuntimeWarning)
+            overall_flagged_frac = float(np.nanmean(flagged_frac_arr))
+        # An antenna is table-wide lost when it has no unflagged (< 1.0) slice
+        # anywhere in a non-empty caltable -- covering all-1.0, mixed {1.0, NaN},
+        # and all-NaN offline/dropped pads (exact complement of surviving antennas).
+        lost_mask = ~np.any(flagged_frac_arr < 1.0, axis=(1, 2))  # [n_ant]
+        # Table-wide active flagged fraction averages surviving (non-lost) antennas
+        # only, keeping single-field solve failures visible in table-wide gates.
+        with _pywarnings.catch_warnings():
+            _pywarnings.simplefilter("ignore", category=RuntimeWarning)
+            if np.any(~lost_mask):
+                active_val = float(np.nanmean(flagged_frac_arr[~lost_mask]))
+                active_flagged_frac = active_val if math.isfinite(active_val) else 1.0
+            else:
+                active_flagged_frac = 1.0
+
+        # Per-field accounting so field-specific uvrange exclusions and single-field
+        # solve failures are directly inspectable alongside table-wide summaries.
+        field_has_data = np.any(np.isfinite(flagged_frac_arr), axis=(0, 1))  # [n_field]
+        field_lost = (~np.any(flagged_frac_arr < 1.0, axis=1)) & field_has_data[
+            np.newaxis, :
+        ]  # [n_ant, n_field]
+        for fi, fkey in enumerate(field_keys):
+            flost = [ant_names[i] for i in range(n_ant) if field_lost[i, fi]]
+            antennas_lost_by_field[fkey] = flost
+            if not field_has_data[fi]:
+                active_flagged_frac_by_field[fkey] = None
+            elif np.any(~field_lost[:, fi]):
+                with _pywarnings.catch_warnings():
+                    _pywarnings.simplefilter("ignore", category=RuntimeWarning)
+                    fval = float(np.nanmean(flagged_frac_arr[~field_lost[:, fi], :, fi]))
+                active_flagged_frac_by_field[fkey] = fval if math.isfinite(fval) else 1.0
+            else:
+                active_flagged_frac_by_field[fkey] = 1.0
+
+            only_this_field = [
+                ant_names[i] for i in range(n_ant) if field_lost[i, fi] and not lost_mask[i]
+            ]
+            if only_this_field:
+                if not np.any(~field_lost[:, fi]):
+                    warnings.append(
+                        f"Field '{fkey}': all {len(flost)} antenna(s) have no unflagged "
+                        "solutions (whole-field failure); retained in table-wide "
+                        "active_flagged_frac (see active_flagged_frac_by_field and "
+                        "antennas_lost_by_field)."
+                    )
+                else:
+                    warnings.append(
+                        f"Field '{fkey}': {len(only_this_field)} antenna(s) have no "
+                        f"unflagged solutions ({', '.join(only_this_field)}) while "
+                        "surviving on other field(s); included in table-wide "
+                        "active_flagged_frac (see active_flagged_frac_by_field and "
+                        "antennas_lost_by_field)."
+                    )
+    else:
+        lost_mask = np.zeros(n_ant, dtype=bool)
+
     antennas_lost = [ant_names[i] for i in range(n_ant) if lost_mask[i]]
     n_antennas_lost = len(antennas_lost)
-    # Flagged fraction restricted to active (non-100%-lost) antennas, so
-    # pre-existing offline pads or uvrange-excluded outer antennas do not
-    # inflate solution-quality flagging gates.
-    with _pywarnings.catch_warnings():
-        _pywarnings.simplefilter("ignore", category=RuntimeWarning)
-        if np.any(~lost_mask):
-            active_val = float(np.nanmean(flagged_frac_arr[~lost_mask]))
-            active_flagged_frac = active_val if math.isfinite(active_val) else 1.0
-        else:
-            active_flagged_frac = 1.0
 
     delay_rms_arr: np.ndarray | None = None
     delay_rms_ns: list[list[float | None]] | None = None
@@ -754,9 +812,14 @@ def run(
 
     # --- build response data ---
     def _flag(arr: np.ndarray | None) -> CompletionFlag:
-        if arr is None or (arr.size > 0 and bool(np.all(np.isnan(arr)))):
+        if arr is None or arr.size == 0 or bool(np.all(np.isnan(arr))):
             return "UNAVAILABLE"
         return "PARTIAL" if bool(np.any(np.isnan(arr))) else "COMPLETE"
+
+    per_field_flag: CompletionFlag = (
+        "PARTIAL" if any(v is None for v in active_flagged_frac_by_field.values()) else "COMPLETE"
+    )
+    no_solutions_note = "No solutions in calibration table."
 
     data: dict = {
         "table_type": fmt_field(
@@ -771,10 +834,36 @@ def run(
         "field_names": fmt_field(field_names),
         "flagged_frac": fmt_field(flagged_frac_arr.tolist(), flag=_flag(flagged_frac_arr)),
         "snr_mean": fmt_field(snr_mean_arr.tolist(), flag=_flag(snr_mean_arr)),
-        "overall_flagged_frac": fmt_field(overall_flagged_frac),
-        "active_flagged_frac": fmt_field(active_flagged_frac),
-        "n_antennas_lost": fmt_field(n_antennas_lost),
-        "antennas_lost": fmt_field(antennas_lost),
+        "overall_flagged_frac": (
+            fmt_field(overall_flagged_frac)
+            if overall_flagged_frac is not None
+            else fmt_field(None, flag="UNAVAILABLE", note=no_solutions_note)
+        ),
+        "active_flagged_frac": (
+            fmt_field(active_flagged_frac)
+            if active_flagged_frac is not None
+            else fmt_field(None, flag="UNAVAILABLE", note=no_solutions_note)
+        ),
+        "n_antennas_lost": (
+            fmt_field(n_antennas_lost)
+            if has_any_data
+            else fmt_field(0, flag="UNAVAILABLE", note=no_solutions_note)
+        ),
+        "antennas_lost": (
+            fmt_field(antennas_lost)
+            if has_any_data
+            else fmt_field([], flag="UNAVAILABLE", note=no_solutions_note)
+        ),
+        "antennas_lost_by_field": (
+            fmt_field(antennas_lost_by_field, flag=per_field_flag)
+            if has_any_data
+            else fmt_field({}, flag="UNAVAILABLE", note=no_solutions_note)
+        ),
+        "active_flagged_frac_by_field": (
+            fmt_field(active_flagged_frac_by_field, flag=per_field_flag)
+            if has_any_data
+            else fmt_field({}, flag="UNAVAILABLE", note=no_solutions_note)
+        ),
     }
 
     if _complex:
@@ -964,10 +1053,30 @@ def run(
             "spw_ids": data["spw_ids"],
             "field_ids": data["field_ids"],
             "field_names": data["field_names"],
-            "overall_flagged_frac": fmt_field(round(overall_flagged_frac, 4)),
-            "active_flagged_frac": fmt_field(round(active_flagged_frac, 4)),
+            "overall_flagged_frac": (
+                fmt_field(round(overall_flagged_frac, 4))
+                if overall_flagged_frac is not None
+                else data["overall_flagged_frac"]
+            ),
+            "active_flagged_frac": (
+                fmt_field(round(active_flagged_frac, 4))
+                if active_flagged_frac is not None
+                else data["active_flagged_frac"]
+            ),
             "n_antennas_lost": data["n_antennas_lost"],
             "antennas_lost": data["antennas_lost"],
+            "antennas_lost_by_field": data["antennas_lost_by_field"],
+            "active_flagged_frac_by_field": (
+                fmt_field(
+                    {
+                        k: round(v, 4) if v is not None else None
+                        for k, v in active_flagged_frac_by_field.items()
+                    },
+                    flag=per_field_flag,
+                )
+                if has_any_data
+                else data["active_flagged_frac_by_field"]
+            ),
             "flagged_frac": fmt_field(_per_ant(flagged_frac_arr), flag=_flag(flagged_frac_arr)),
             "snr_mean": (
                 data["snr_mean"]

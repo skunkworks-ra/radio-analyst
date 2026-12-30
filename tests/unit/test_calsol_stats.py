@@ -8,7 +8,9 @@ output shape, flagged-fraction accounting, and the response envelope.
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -956,3 +958,571 @@ def test_active_flagged_frac_excludes_100pct_lost_antennas(tmp_path):
         # Active mean across 4 surviving ants = 0.05 (clean!)
         assert data["active_flagged_frac"]["value"] == pytest.approx(0.05)
         assert data["antennas_lost"]["value"] == ["ea01"]
+        assert data["antennas_lost_by_field"]["value"] == {"3C286": ["ea01"]}
+        assert data["active_flagged_frac_by_field"]["value"] == {"3C286": pytest.approx(0.05)}
+
+
+# ---------------------------------------------------------------------------
+# Sparse NaN slices, offline pads, multi-field uvrange_by_field, empty tables
+# ---------------------------------------------------------------------------
+
+
+def _mock_multi_slice_table(
+    tbl_path,
+    *,
+    viscal: str = "G Jones",
+    ant_names: list[str],
+    field_names: list[str],
+    spw_ids: list[int],
+    field_ids: list[int],
+    slices: dict[tuple[int, int], dict[int, float]],
+    n_slots: int = 20,
+):
+    """Build open_table side_effect with exact per-(spw, field, ant) flagged fractions.
+
+    ``slices[(spw, fid)]`` maps ``ant_idx -> flagged_frac`` (rounded to ``1 / n_slots``).
+    Omitted antennas or slices produce zero rows (NaN in ``flagged_frac_arr``).
+    """
+    is_delay = viscal.startswith("K")
+    is_freq = viscal.startswith(("B ", "Df", "Xf")) or viscal == "B"
+    n_corr = 2
+    n_chan = n_slots // n_corr if is_freq else 1
+    n_rows_per_ant = 1 if is_freq else n_slots // n_corr
+    param_col = "FPARAM" if is_delay else "CPARAM"
+    colnames = ["TIME", "FIELD_ID", "SPECTRAL_WINDOW_ID", "ANTENNA1", param_col, "FLAG", "SNR"]
+
+    ant_tb = _make_tb(getcol_side={"NAME": np.array(ant_names)})
+    field_tb = _make_tb(getcol_side={"NAME": np.array(field_names)})
+    kw_tb = _make_tb(keywords={"VisCal": viscal})
+    kw_tb.colnames.return_value = colnames
+
+    axis_spw = [s for s in spw_ids for _ in field_ids] if (spw_ids and field_ids) else list(spw_ids)
+    axis_fld = (
+        [f for _ in spw_ids for f in field_ids] if (spw_ids and field_ids) else list(field_ids)
+    )
+    axis_tb = _make_tb(
+        getcol_side={
+            "SPECTRAL_WINDOW_ID": np.array(axis_spw, dtype=int),
+            "FIELD_ID": np.array(axis_fld, dtype=int),
+        }
+    )
+
+    def _build_sub(ant_fracs: dict[int, float]) -> MagicMock:
+        if not ant_fracs:
+            empty = MagicMock()
+            empty.nrows.return_value = 0
+            empty.close = MagicMock()
+            empty.colnames.return_value = colnames
+            return empty
+        ant_list = sorted(ant_fracs)
+        ant1 = np.repeat(ant_list, n_rows_per_ant)
+        n_rows = len(ant1)
+        flag = np.zeros((n_corr, n_chan, n_rows), dtype=bool)
+        for idx_pos, a_idx in enumerate(ant_list):
+            frac = ant_fracs[a_idx]
+            n_flag = round(frac * n_slots)
+            ant_flag = np.zeros(n_slots, dtype=bool)
+            ant_flag[:n_flag] = True
+            sl = slice(idx_pos * n_rows_per_ant, (idx_pos + 1) * n_rows_per_ant)
+            flag[:, :, sl] = ant_flag.reshape(n_corr, n_chan, n_rows_per_ant)
+        snr = np.full((n_corr, n_chan, n_rows), 0.0 if is_delay else 40.0, dtype=float)
+        if is_delay:
+            fparam = np.ones((n_corr, n_chan, n_rows), dtype=float) * 2.0
+            sub = _make_subtable(nrows=n_rows, ant1=ant1, fparam=fparam, flag=flag, snr=snr)
+        else:
+            cparam = np.ones((n_corr, n_chan, n_rows), dtype=np.complex128)
+            sub = _make_subtable(nrows=n_rows, ant1=ant1, cparam=cparam, flag=flag, snr=snr)
+        sub.colnames.return_value = colnames
+        return sub
+
+    def _query(expr: str) -> MagicMock:
+        m_both = re.search(r"SPECTRAL_WINDOW_ID == (\d+) AND FIELD_ID == (\d+)", expr)
+        if m_both:
+            key = (int(m_both.group(1)), int(m_both.group(2)))
+            return _build_sub(slices.get(key, {}))
+        m_spw = re.search(r"SPECTRAL_WINDOW_ID == (\d+)", expr)
+        if m_spw:
+            spw = int(m_spw.group(1))
+            for (s, _), af in slices.items():
+                if s == spw and af:
+                    return _build_sub(af)
+            return _build_sub({})
+        raise AssertionError(f"Unexpected query: {expr}")
+
+    calls: list[str] = []
+
+    def _open_table(path, **kwargs):
+        p = str(path)
+        calls.append(p)
+        if p.endswith("ANTENNA"):
+            return ant_tb
+        if p.endswith("FIELD"):
+            return field_tb
+        n = sum(1 for c in calls if c == str(tbl_path))
+        if n == 1:
+            return kw_tb
+        if n == 2:
+            return axis_tb
+        tb = _make_tb()
+        tb.query.side_effect = _query
+        return tb
+
+    return _open_table
+
+
+class TestLostMaskAndPerFieldAccounting:
+    """Sparse NaN slices, offline pads, multi-field uvrange_by_field, and empty tables."""
+
+    def test_sparse_nan_mixed_1_0_antenna_marked_lost_and_sparse_survivor_kept(self, tmp_path):
+        tbl = tmp_path / "bandpass.B"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03", "ea04"]
+        # ea01: {1.0, NaN} -> lost; ea02/ea03: {0.05, 0.05}; ea04: {0.05, NaN} -> surviving
+        slices = {
+            (0, 0): {0: 1.0, 1: 0.05, 2: 0.05, 3: 0.05},
+            (1, 0): {1: 0.05, 2: 0.05},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                viscal="B Jones",
+                ant_names=ants,
+                field_names=["3C147"],
+                spw_ids=[0, 1],
+                field_ids=[0],
+                slices=slices,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            d = res["data"]
+            assert d["antennas_lost"]["value"] == ["ea01"]
+            assert d["n_antennas_lost"]["value"] == 1
+            assert d["antennas_lost_by_field"]["value"] == {"3C147": ["ea01"]}
+            # Finite cells: 1.0 + 5 * 0.05 = 1.25 / 6
+            assert d["overall_flagged_frac"]["value"] == pytest.approx(1.25 / 6.0, abs=1e-4)
+            assert d["active_flagged_frac"]["value"] == pytest.approx(0.05)
+            assert d["active_flagged_frac_by_field"]["value"] == {"3C147": pytest.approx(0.05)}
+            assert res["warnings"] == []
+            if verbosity == "compact":
+                assert d["flagged_frac"]["value"] == [1.0, 0.05, 0.05, 0.05]
+
+    def test_all_nan_offline_antenna_marked_lost_matching_c10b_complement(self, tmp_path):
+        tbl = tmp_path / "gain.G"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03", "ea04"]
+        # ea01 has zero rows anywhere in the table (all NaN offline pad)
+        slices = {
+            (0, 0): {1: 0.05, 2: 0.05, 3: 0.05},
+            (1, 0): {1: 0.05, 2: 0.05, 3: 0.05},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                viscal="G Jones",
+                ant_names=ants,
+                field_names=["3C286"],
+                spw_ids=[0, 1],
+                field_ids=[0],
+                slices=slices,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            d = res["data"]
+            assert d["antennas_lost"]["value"] == ["ea01"]
+            assert d["n_antennas_lost"]["value"] == 1
+            assert d["antennas_lost_by_field"]["value"] == {"3C286": ["ea01"]}
+            assert d["overall_flagged_frac"]["value"] == pytest.approx(0.05)
+            assert d["active_flagged_frac"]["value"] == pytest.approx(0.05)
+            assert d["active_flagged_frac_by_field"]["value"] == {"3C286": pytest.approx(0.05)}
+            if verbosity == "compact":
+                ff = d["flagged_frac"]["value"]
+                assert ff == [None, 0.05, 0.05, 0.05]
+                surviving = {ants[i] for i, f in enumerate(ff) if f is not None and f < 1.0}
+                assert surviving | set(d["antennas_lost"]["value"]) == set(ants)
+                assert surviving & set(d["antennas_lost"]["value"]) == set()
+
+    def test_multifield_uvrange_by_field_surfaces_per_field_active_and_lost(self, tmp_path):
+        """Distinct BP/flux calibrators: outer ants 1.0 (or {1.0, NaN}) on 3C147 and 0.0 on J0555.
+        Table-wide active_flagged_frac stays unmasked (no single-field blind spot) while
+        active_flagged_frac_by_field + antennas_lost_by_field + warnings separate the two."""
+        tbl = tmp_path / "gain.G"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03", "ea04", "ea05"]
+        # ea01: {1.0, 1.0} on 3C147, {0.0, 0.0} on J0555
+        # ea02: {1.0, NaN} on 3C147, {0.0, 0.0} on J0555 (sparse NaN + uvrange)
+        # ea03..ea05: 0.0 everywhere
+        slices = {
+            (0, 0): {0: 1.0, 1: 1.0, 2: 0.0, 3: 0.0, 4: 0.0},
+            (1, 0): {0: 1.0, 2: 0.0, 3: 0.0, 4: 0.0},
+            (0, 1): {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0},
+            (1, 1): {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                viscal="G Jones",
+                ant_names=ants,
+                field_names=["3C147", "J0555"],
+                spw_ids=[0, 1],
+                field_ids=[0, 1],
+                slices=slices,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            d = res["data"]
+            # 3 ones out of 19 finite cells
+            expected = 3.0 / 19.0
+            assert d["overall_flagged_frac"]["value"] == pytest.approx(expected, abs=1e-4)
+            assert d["active_flagged_frac"]["value"] == pytest.approx(expected, abs=1e-4)
+            assert d["antennas_lost"]["value"] == []
+            assert d["n_antennas_lost"]["value"] == 0
+            assert d["antennas_lost_by_field"]["value"] == {
+                "3C147": ["ea01", "ea02"],
+                "J0555": [],
+            }
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C147": pytest.approx(0.0),
+                "J0555": pytest.approx(0.0),
+            }
+            assert any("3C147" in w and "ea01" in w and "ea02" in w for w in res["warnings"])
+
+    def test_multifield_bp_equals_flux_uvrange_table_wide_lost_excluded(self, tmp_path):
+        """When BP_FIELD == FLUX_FIELD, outer antennas are lost across ALL fields (with
+        sparse NaNs), so table-wide lost_mask excludes them cleanly with zero warnings."""
+        tbl = tmp_path / "gain.G"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03", "ea04", "ea05"]
+        slices = {
+            (0, 0): {0: 1.0, 1: 1.0, 2: 0.05, 3: 0.05, 4: 0.05},
+            (1, 0): {0: 1.0, 2: 0.05, 3: 0.05, 4: 0.05},
+            (0, 1): {0: 1.0, 2: 0.05, 3: 0.05, 4: 0.05},
+            (1, 1): {1: 1.0, 2: 0.05, 3: 0.05, 4: 0.05},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                viscal="G Jones",
+                ant_names=ants,
+                field_names=["3C147", "J0555"],
+                spw_ids=[0, 1],
+                field_ids=[0, 1],
+                slices=slices,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            d = res["data"]
+            assert d["antennas_lost"]["value"] == ["ea01", "ea02"]
+            assert d["antennas_lost_by_field"]["value"] == {
+                "3C147": ["ea01", "ea02"],
+                "J0555": ["ea01", "ea02"],
+            }
+            assert d["active_flagged_frac"]["value"] == pytest.approx(0.05)
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C147": pytest.approx(0.05),
+                "J0555": pytest.approx(0.05),
+            }
+            assert res["warnings"] == []
+
+    def test_single_field_near_total_loss_and_survivor_dilution_not_hidden(self, tmp_path):
+        """Catastrophic single-field failures (4/5 dead + 1/5 surviving at 0.0, or 3/5 dead
+        + 1/5 at 0.90 + 1/5 at 0.90) must NOT vanish from table-wide active_flagged_frac."""
+        ants = ["ea01", "ea02", "ea03", "ea04", "ea05"]
+
+        # Case 1: 4/5 dead (1.0), 1/5 surviving (0.0) on J0555; all 0.0 on 3C147 (cliff check)
+        tbl1 = tmp_path / "gain_cliff.G"
+        tbl1.mkdir()
+        slices_cliff = {
+            (0, 0): {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0},
+            (0, 1): {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0, 4: 0.0},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl1,
+                ant_names=ants,
+                field_names=["3C147", "J0555"],
+                spw_ids=[0],
+                field_ids=[0, 1],
+                slices=slices_cliff,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl1), verbosity=verbosity)
+            d = res["data"]
+            assert d["active_flagged_frac"]["value"] == pytest.approx(0.40)
+            assert d["antennas_lost"]["value"] == []
+            assert d["antennas_lost_by_field"]["value"] == {
+                "3C147": [],
+                "J0555": ["ea01", "ea02", "ea03", "ea04"],
+            }
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C147": pytest.approx(0.0),
+                "J0555": pytest.approx(0.0),
+            }
+            assert any("J0555" in w for w in res["warnings"])
+
+        # Case 2: 4/5 dead (1.0) + 1/5 at 0.90 on J0555; all 0.0 on 3C147 (survivor dilution)
+        tbl2 = tmp_path / "gain_dilute.G"
+        tbl2.mkdir()
+        slices_dilute = {
+            (0, 0): {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0},
+            (0, 1): {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0, 4: 0.90},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl2,
+                ant_names=ants,
+                field_names=["3C147", "J0555"],
+                spw_ids=[0],
+                field_ids=[0, 1],
+                slices=slices_dilute,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl2), verbosity=verbosity)
+            d = res["data"]
+            assert d["active_flagged_frac"]["value"] == pytest.approx(4.9 / 10.0)
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C147": pytest.approx(0.0),
+                "J0555": pytest.approx(0.90),
+            }
+
+        # Case 3: Whole-field failure on 3-field table (all 5 ants 1.0 on J0555, 0.0 on others)
+        tbl3 = tmp_path / "gain_whole.G"
+        tbl3.mkdir()
+        slices_whole = {
+            (0, 0): {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0},
+            (0, 1): {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0},
+            (0, 2): {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl3,
+                ant_names=ants,
+                field_names=["3C147", "3C286", "J0555"],
+                spw_ids=[0],
+                field_ids=[0, 1, 2],
+                slices=slices_whole,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl3), verbosity=verbosity)
+            d = res["data"]
+            assert d["active_flagged_frac"]["value"] == pytest.approx(1.0 / 3.0, abs=1e-4)
+            assert d["antennas_lost"]["value"] == []
+            assert d["antennas_lost_by_field"]["value"] == {
+                "3C147": [],
+                "3C286": [],
+                "J0555": ants,
+            }
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C147": pytest.approx(0.0),
+                "3C286": pytest.approx(0.0),
+                "J0555": pytest.approx(1.0),
+            }
+            assert any("whole-field failure" in w and "J0555" in w for w in res["warnings"])
+
+    def test_genuine_partial_flagging_and_single_spw_loss_retained(self, tmp_path):
+        # Genuine 0.30 flagging on field 0, 0.0 on field 1
+        tbl1 = tmp_path / "gain_partial.G"
+        tbl1.mkdir()
+        ants = ["ea01", "ea02", "ea03"]
+        slices_partial = {
+            (0, 0): {0: 0.30, 1: 0.30, 2: 0.30},
+            (1, 0): {0: 0.30, 1: 0.30, 2: 0.30},
+            (0, 1): {0: 0.0, 1: 0.0, 2: 0.0},
+            (1, 1): {0: 0.0, 1: 0.0, 2: 0.0},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl1,
+                ant_names=ants,
+                field_names=["3C147", "J0555"],
+                spw_ids=[0, 1],
+                field_ids=[0, 1],
+                slices=slices_partial,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl1), verbosity=verbosity)
+            d = res["data"]
+            assert d["overall_flagged_frac"]["value"] == pytest.approx(0.15)
+            assert d["active_flagged_frac"]["value"] == pytest.approx(0.15)
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C147": pytest.approx(0.30),
+                "J0555": pytest.approx(0.0),
+            }
+            assert d["antennas_lost"]["value"] == []
+            assert d["antennas_lost_by_field"]["value"] == {"3C147": [], "J0555": []}
+            assert res["warnings"] == []
+
+        # Single-SPW failure (ea01 is 1.0 on SPW 0, 0.0 on SPW 1) must NOT be excluded
+        tbl2 = tmp_path / "gain_spw.G"
+        tbl2.mkdir()
+        slices_spw = {
+            (0, 0): {0: 1.0, 1: 0.0, 2: 0.0},
+            (1, 0): {0: 0.0, 1: 0.0, 2: 0.0},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl2,
+                ant_names=ants,
+                field_names=["3C147"],
+                spw_ids=[0, 1],
+                field_ids=[0],
+                slices=slices_spw,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl2), verbosity=verbosity)
+            d = res["data"]
+            assert d["antennas_lost"]["value"] == []
+            assert d["active_flagged_frac"]["value"] == pytest.approx(1.0 / 6.0, abs=1e-4)
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C147": pytest.approx(1.0 / 6.0, abs=1e-4)
+            }
+
+    def test_all_lost_nonempty_table_returns_1_0(self, tmp_path):
+        tbl = tmp_path / "gain_all_lost.G"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03"]
+        # ea01: all 1.0, ea02: {1.0, NaN}, ea03: all NaN
+        slices = {
+            (0, 0): {0: 1.0, 1: 1.0},
+            (1, 0): {0: 1.0},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                ant_names=ants,
+                field_names=["3C147"],
+                spw_ids=[0, 1],
+                field_ids=[0],
+                slices=slices,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            d = res["data"]
+            assert d["overall_flagged_frac"]["value"] == pytest.approx(1.0)
+            assert d["active_flagged_frac"]["value"] == pytest.approx(1.0)
+            assert d["active_flagged_frac_by_field"]["value"] == {"3C147": pytest.approx(1.0)}
+            assert d["antennas_lost"]["value"] == ants
+            assert d["n_antennas_lost"]["value"] == 3
+
+    def test_duplicate_field_names_disambiguated_identically(self, tmp_path):
+        tbl = tmp_path / "gain_dup.G"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03"]
+        slices = {
+            (0, 0): {0: 1.0, 1: 0.0, 2: 0.0},
+            (0, 1): {0: 0.0, 1: 0.05, 2: 0.05},
+        }
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                ant_names=ants,
+                field_names=["3C286", "3C286"],
+                spw_ids=[0],
+                field_ids=[0, 1],
+                slices=slices,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            d = res["data"]
+            assert d["antennas_lost_by_field"]["value"] == {
+                "3C286 (id=0)": ["ea01"],
+                "3C286 (id=1)": [],
+            }
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C286 (id=0)": pytest.approx(0.0),
+                "3C286 (id=1)": pytest.approx(0.10 / 3.0, abs=1e-4),
+            }
+            assert any("3C286 (id=0)" in w for w in res["warnings"])
+
+    def test_partial_empty_field_marks_per_field_summaries_partial(self, tmp_path):
+        tbl = tmp_path / "gain_partial_fld.G"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03"]
+        # Field 0 has data; field 1 returns empty slices across all SPWs
+        slices = {(0, 0): {0: 0.05, 1: 0.05, 2: 0.05}}
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                ant_names=ants,
+                field_names=["3C147", "J0555"],
+                spw_ids=[0],
+                field_ids=[0, 1],
+                slices=slices,
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            d = res["data"]
+            assert d["antennas_lost_by_field"]["flag"] == "PARTIAL"
+            assert d["antennas_lost_by_field"]["value"] == {"3C147": [], "J0555": []}
+            assert d["active_flagged_frac_by_field"]["flag"] == "PARTIAL"
+            assert d["active_flagged_frac_by_field"]["value"] == {
+                "3C147": pytest.approx(0.05),
+                "J0555": None,
+            }
+
+    @pytest.mark.parametrize("viscal", ["G Jones", "B Jones", "K Jones"])
+    def test_empty_axes_caltable_no_crash_no_vacuous_loss_no_json_nan(self, tmp_path, viscal):
+        tbl = tmp_path / f"empty_{viscal.split()[0]}.cal"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03"]
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                viscal=viscal,
+                ant_names=ants,
+                field_names=["3C286"],
+                spw_ids=[],
+                field_ids=[],
+                slices={},
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            assert res["status"] == "ok"
+            assert res["completeness_summary"] == "UNAVAILABLE"
+            d = res["data"]
+            assert d["overall_flagged_frac"]["value"] is None
+            assert d["overall_flagged_frac"]["flag"] == "UNAVAILABLE"
+            assert d["active_flagged_frac"]["value"] is None
+            assert d["active_flagged_frac"]["flag"] == "UNAVAILABLE"
+            assert d["antennas_lost"]["value"] == []
+            assert d["antennas_lost"]["flag"] == "UNAVAILABLE"
+            assert d["n_antennas_lost"]["value"] == 0
+            assert d["n_antennas_lost"]["flag"] == "UNAVAILABLE"
+            assert d["antennas_lost_by_field"]["value"] == {}
+            assert d["antennas_lost_by_field"]["flag"] == "UNAVAILABLE"
+            assert d["active_flagged_frac_by_field"]["value"] == {}
+            assert d["active_flagged_frac_by_field"]["flag"] == "UNAVAILABLE"
+            assert d["flagged_frac"]["flag"] == "UNAVAILABLE"
+            # Strict JSON serialization must reject any stray NaN in both modes
+            json.dumps(res, allow_nan=False)
+
+    def test_nonempty_axes_with_all_empty_slices_unavailable_and_compact_json_clean(self, tmp_path):
+        tbl = tmp_path / "empty_slices.G"
+        tbl.mkdir()
+        ants = ["ea01", "ea02", "ea03"]
+        for verbosity in ("compact", "full"):
+            ot = _mock_multi_slice_table(
+                tbl,
+                viscal="G Jones",
+                ant_names=ants,
+                field_names=["3C286"],
+                spw_ids=[0],
+                field_ids=[0],
+                slices={},
+            )
+            with patch("ms_inspect.tools.calsol_stats.open_table", side_effect=ot):
+                res = calsol_stats.run(str(tbl), verbosity=verbosity)
+            assert res["status"] == "ok"
+            assert res["completeness_summary"] == "UNAVAILABLE"
+            d = res["data"]
+            assert d["overall_flagged_frac"]["value"] is None
+            assert d["overall_flagged_frac"]["flag"] == "UNAVAILABLE"
+            assert d["active_flagged_frac"]["value"] is None
+            assert d["active_flagged_frac"]["flag"] == "UNAVAILABLE"
+            assert d["antennas_lost"]["value"] == []
+            assert d["antennas_lost"]["flag"] == "UNAVAILABLE"
+            assert d["n_antennas_lost"]["value"] == 0
+            assert d["antennas_lost_by_field"]["value"] == {}
+            assert d["active_flagged_frac_by_field"]["value"] == {}
+            if verbosity == "compact":
+                assert d["flagged_frac"]["value"] == [None, None, None]
+                json.dumps(res, allow_nan=False)

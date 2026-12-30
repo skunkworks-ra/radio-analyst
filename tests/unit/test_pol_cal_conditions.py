@@ -341,3 +341,538 @@ def test_correlator_config_ignores_unreferenced_polarization_rows(tmp_path):
     assert res["data"]["full_stokes"]["value"] is False
     assert res["data"]["polarization_basis"]["value"] == "circular"
     assert any("unreferenced" in w for w in res["warnings"])
+
+
+class TestSpin2PaSpread:
+    """Spin-2 modulo-180 PA span, non-finite guards, and bundled IERS offline behavior."""
+
+    def test_spin2_pa_span_two_and_multi_scan_cases(self):
+        import pytest
+
+        from ms_inspect.tools.pol_cal_conditions import _spin2_pa_span_deg
+
+        # Degenerate / single-point cases
+        assert _spin2_pa_span_deg([]) == pytest.approx(0.0)
+        assert _spin2_pa_span_deg([45.0]) == pytest.approx(0.0)
+        assert _spin2_pa_span_deg([45.0, 45.0]) == pytest.approx(0.0)
+
+        # 2-scan cases (including 180-deg spin-2 degeneracy)
+        assert _spin2_pa_span_deg([-88.0, 85.0]) == pytest.approx(7.0)
+        assert _spin2_pa_span_deg([-90.0, 90.0]) == pytest.approx(0.0)
+        assert _spin2_pa_span_deg([0.0, 180.0]) == pytest.approx(0.0)
+        assert _spin2_pa_span_deg([-45.0, 45.0]) == pytest.approx(90.0)
+        assert _spin2_pa_span_deg([-177.0, 177.0]) == pytest.approx(6.0)
+        assert _spin2_pa_span_deg([-30.0, 30.0]) == pytest.approx(60.0)
+
+        # 3+ scan cases
+        assert _spin2_pa_span_deg([-88.0, -85.0, 85.0]) == pytest.approx(10.0)
+        assert _spin2_pa_span_deg([-30.0, 0.0, 30.0]) == pytest.approx(60.0)
+        assert _spin2_pa_span_deg([-60.0, 0.0, 60.0]) == pytest.approx(120.0)
+        assert _spin2_pa_span_deg([-89.0, 0.0, 89.0]) == pytest.approx(91.0)
+
+    def test_pa_spread_deg_zenith_crossing_two_vs_three_scans(self):
+        """A near-zenith source with 2 scans at PA ~ -88 and +85 deg has <15 deg
+        spin-2 leverage; adding a transit scan near PA = 0 deg raises leverage >60 deg."""
+        import astropy.units as u
+        from astropy.time import Time
+
+        from ms_inspect.tools.pol_cal_conditions import _pa_spread_deg
+        from ms_inspect.util.conversions import bundled_iers
+
+        vla_lat = 34.078749
+        vla_lon = -107.618283
+        dec_rad = math.radians(34.0)  # just south of VLA zenith
+
+        t0 = Time("2024-06-01T12:00:00", scale="utc")
+        with bundled_iers():
+            ra_rad = float(t0.sidereal_time("apparent", vla_lon * u.deg, model="IAU2000B").rad)
+        mjd_s0 = float(t0.mjd) * 86400.0
+
+        # HA ~ -5 deg (PA ~ -87.5 deg) and HA ~ +3 deg (PA ~ +87.3 deg)
+        t_pre = mjd_s0 - 1200.0
+        t_post = mjd_s0 + 720.0
+
+        spread_2 = _pa_spread_deg(ra_rad, dec_rad, [t_pre, t_post], vla_lat, vla_lon)
+        assert spread_2 is not None
+        assert spread_2 < 15.0  # Spin-2 catches near-180-deg degeneracy (not ~175 deg!)
+
+        # Adding transit scan at HA = 0 (PA = 0 deg) gives orthogonal Q/U leverage
+        spread_3 = _pa_spread_deg(ra_rad, dec_rad, [t_pre, mjd_s0, t_post], vla_lat, vla_lon)
+        assert spread_3 is not None
+        assert spread_3 > 60.0
+
+    def test_pa_spread_deg_non_finite_and_equatorial_guards(self):
+        from ms_inspect.tools.pol_cal_conditions import _pa_spread_deg
+
+        t0 = 5.2e9
+        t_pair = [t0, t0 + 3600.0]
+
+        # Valid equatorial pair returns 0.0; single valid timestamp returns None
+        assert _pa_spread_deg(1.0, 0.5, t_pair, 34.0, -107.0, equatorial=True) == 0.0
+        assert _pa_spread_deg(1.0, 0.5, [t0], 34.0, -107.0, equatorial=True) is None
+
+        # Non-finite coordinates / array location must return None even when equatorial=True
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            assert _pa_spread_deg(bad, 0.5, t_pair, 34.0, -107.0, equatorial=True) is None
+            assert _pa_spread_deg(1.0, bad, t_pair, 34.0, -107.0, equatorial=True) is None
+            assert _pa_spread_deg(1.0, 0.5, t_pair, bad, -107.0, equatorial=True) is None
+            assert _pa_spread_deg(1.0, 0.5, t_pair, 34.0, bad, equatorial=True) is None
+            assert _pa_spread_deg(bad, 0.5, t_pair, 34.0, -107.0, equatorial=False) is None
+
+        # Non-finite / non-numeric timestamps are ignored in equatorial mode too
+        bad_times = [t0, float("nan"), float("inf"), "not-a-time", True, None]
+        assert _pa_spread_deg(1.0, 0.5, bad_times, 34.0, -107.0, equatorial=True) is None
+
+    def test_pa_spread_deg_uses_bundled_iers_offline_future_date(self, monkeypatch):
+        from astropy.time import Time
+        from astropy.utils import iers
+
+        from ms_inspect.tools.pol_cal_conditions import _pa_spread_deg
+
+        observed_auto_download: list[bool] = []
+        observed_max_age: list[object] = []
+        orig_sidereal = Time.sidereal_time
+
+        def spy_sidereal(self, *args, **kwargs):
+            observed_auto_download.append(iers.conf.auto_download)
+            observed_max_age.append(iers.conf.auto_max_age)
+            return orig_sidereal(self, *args, **kwargs)
+
+        monkeypatch.setattr(Time, "sidereal_time", spy_sidereal)
+
+        # Far-future date beyond bundled IERS predictions must succeed offline
+        t_future = Time("2035-06-01T12:00:00", scale="utc")
+        mjd_s = float(t_future.mjd) * 86400.0
+        spread = _pa_spread_deg(
+            ra_rad=1.5,
+            dec_rad=math.radians(15.0),
+            t_mid_mjd_s_list=[mjd_s, mjd_s + 7200.0],
+            lat_deg=34.078749,
+            lon_deg=-107.618283,
+        )
+
+        assert spread is not None
+        assert spread > 0.0
+        assert len(observed_auto_download) == 2
+        assert all(v is False for v in observed_auto_download)
+        assert all(v is None for v in observed_max_age)
+
+
+def _make_stub_ms(tmp_path, name: str = "obs.ms"):
+    ms_dir = tmp_path / name
+    ms_dir.mkdir()
+    (ms_dir / "table.info").write_text("Type = Measurement Set\n")
+    return ms_dir
+
+
+class TestMountHandling:
+    """ANTENNA.MOUNT reading (including FLAG_ROW), classification, and CompletionFlags."""
+
+    def test_classify_mounts_variants(self):
+        from ms_inspect.tools.pol_cal_conditions import _classify_mounts
+
+        empty = _classify_mounts(["", "   "])
+        assert empty.primary_mount is None
+        assert not (empty.is_all_equatorial or empty.is_mixed_equatorial or empty.is_approx_mount)
+        assert empty.warnings == ()
+
+        std = _classify_mounts(["ALT-AZ", "altaz", "ALT_AZ"])
+        assert not (std.is_all_equatorial or std.is_mixed_equatorial or std.is_approx_mount)
+        assert std.warnings == ()
+
+        eq = _classify_mounts(["equatorial", " EQUATORIAL "])
+        assert eq.is_all_equatorial is True
+        assert eq.primary_mount == "EQUATORIAL"
+        assert any("Equatorial" in w for w in eq.warnings)
+
+        for mount in ("ALT-AZ+NASMYTH-R", "ALT-AZ+BWG-L", "X-Y", "SPACE"):
+            info = _classify_mounts([mount])
+            assert info.is_all_equatorial is False
+            assert info.is_approx_mount is True
+            assert mount in info.non_standard_mounts
+            assert any(mount in w for w in info.warnings)
+
+        mixed = _classify_mounts(["ALT-AZ", "EQUATORIAL"])
+        assert mixed.is_all_equatorial is False
+        assert mixed.is_mixed_equatorial is True
+        assert any("1/2 equatorial" in w for w in mixed.warnings)
+
+    def test_read_mount_types_respects_flag_row_and_fallbacks(self, tmp_path):
+        from unittest.mock import MagicMock, patch
+
+        import numpy as np
+
+        from ms_inspect.tools import pol_cal_conditions
+
+        tb = MagicMock()
+        tb.__enter__.return_value = tb
+
+        # Flagged bogus equatorial row is ignored when unflagged rows remain
+        tb.getcol.side_effect = lambda col: (
+            np.array(["ALT-AZ", "ALT-AZ", "EQUATORIAL"])
+            if col == "MOUNT"
+            else np.array([False, False, True], dtype=bool)
+        )
+        with patch.object(pol_cal_conditions, "open_table", return_value=tb):
+            assert pol_cal_conditions._read_mount_types(str(tmp_path / "a.ms")) == [
+                "ALT-AZ",
+                "ALT-AZ",
+            ]
+
+        # When all rows are flagged, fall back to all non-empty mount entries
+        tb.getcol.side_effect = lambda col: (
+            [b"EQUATORIAL", "EQUATORIAL"] if col == "MOUNT" else np.array([True, True], dtype=bool)
+        )
+        with patch.object(pol_cal_conditions, "open_table", return_value=tb):
+            assert pol_cal_conditions._read_mount_types(str(tmp_path / "a.ms")) == [
+                "EQUATORIAL",
+                "EQUATORIAL",
+            ]
+
+    def test_run_mount_modes_and_completion_flags(self, tmp_path):
+        from unittest.mock import MagicMock, patch
+
+        from ms_inspect.tools import pol_cal_conditions
+
+        ms_dir = _make_stub_ms(tmp_path, "mounts.ms")
+        names = ["3C286", "3C84"]
+        coords = [(3.54, 0.53), (0.87, 0.72)]
+        t0 = 5.2e9
+        scan_midpoints = {0: [t0], 1: [t0, t0 + 3600.0, t0 + 7200.0]}
+
+        msmd_mock = MagicMock()
+        msmd_mock.__enter__.return_value = msmd_mock
+        msmd_mock.intentsforfield.return_value = []
+
+        def _run_with_mounts(mounts: list[str]) -> dict:
+            with (
+                patch.object(pol_cal_conditions, "_read_band_centre_ghz", return_value=(1.5, [])),
+                patch.object(
+                    pol_cal_conditions,
+                    "_read_fields",
+                    return_value=(names, coords, scan_midpoints, []),
+                ),
+                patch.object(
+                    pol_cal_conditions,
+                    "_read_array_centre",
+                    return_value=(34.08, -107.62, 2124.0, []),
+                ),
+                patch.object(pol_cal_conditions, "_read_mount_types", return_value=mounts),
+                patch.object(pol_cal_conditions, "open_msmd", return_value=msmd_mock),
+            ):
+                return pol_cal_conditions.run(str(ms_dir))
+
+        # Equatorial mount -> 0.0 deg for multi-scan, None for 1-scan, COMPLETE + note + warning
+        res_eq = _run_with_mounts(["EQUATORIAL", "EQUATORIAL"])
+        leak_eq = res_eq["data"]["leakage_calibrator"]
+        assert leak_eq["pa_spread_deg"]["value"] == 0.0
+        assert leak_eq["pa_spread_deg"]["flag"] == "COMPLETE"
+        assert "Equatorial" in leak_eq["pa_spread_deg"]["note"]
+        assert any("Equatorial" in w for w in res_eq["warnings"])
+        cand_by_name = {c["name"]: c for c in res_eq["data"]["leakage_cal_candidates"]}
+        assert cand_by_name["3C84"]["pa_spread_deg"] == 0.0
+        assert cand_by_name["3C286"]["pa_spread_deg"] is None
+
+        # Non-standard rotating mounts (Nasmyth, X-Y) -> non-zero + INFERRED + note + warning
+        for non_std in ("ALT-AZ+NASMYTH-R", "X-Y"):
+            res_ns = _run_with_mounts([non_std])
+            pa_ns = res_ns["data"]["leakage_calibrator"]["pa_spread_deg"]
+            assert pa_ns["value"] is not None and pa_ns["value"] > 0.0
+            assert pa_ns["flag"] == "INFERRED"
+            assert non_std in pa_ns["note"]
+            assert any(non_std in w for w in res_ns["warnings"])
+
+        # Mixed ALT-AZ + EQUATORIAL -> non-zero + PARTIAL + note + warning
+        res_mix = _run_with_mounts(["ALT-AZ", "EQUATORIAL"])
+        pa_mix = res_mix["data"]["leakage_calibrator"]["pa_spread_deg"]
+        assert pa_mix["value"] is not None and pa_mix["value"] > 0.0
+        assert pa_mix["flag"] == "PARTIAL"
+        assert "Mixed mount" in pa_mix["note"]
+        assert any("Mixed antenna mount" in w for w in res_mix["warnings"])
+
+        # Standard ALT_AZ -> non-zero + COMPLETE + no mount warnings
+        res_std = _run_with_mounts(["ALT_AZ", "ALT-AZ"])
+        pa_std = res_std["data"]["leakage_calibrator"]["pa_spread_deg"]
+        assert pa_std["value"] is not None and pa_std["value"] > 0.0
+        assert pa_std["flag"] == "COMPLETE"
+        assert res_std["warnings"] == []
+
+
+class TestPolLeakageIntentFallback:
+    """POL_LEAKAGE and POL_ANGLE intent fallback with catalogued and uncatalogued fields."""
+
+    def _run_case(self, tmp_path, names, intents_by_fid, band_ghz: float = 1.5):
+        from unittest.mock import MagicMock, patch
+
+        from ms_inspect.tools import pol_cal_conditions
+
+        ms_dir = _make_stub_ms(tmp_path, "intent_fallback.ms")
+        t0 = 5.2e9
+        coords = [(3.54, 0.53) for _ in names]
+        scan_midpoints = {i: [t0, t0 + 3600.0, t0 + 7200.0] for i in range(len(names))}
+
+        msmd_mock = MagicMock()
+        msmd_mock.__enter__.return_value = msmd_mock
+        msmd_mock.intentsforfield.side_effect = lambda fid: intents_by_fid.get(fid, [])
+
+        with (
+            patch.object(pol_cal_conditions, "_read_band_centre_ghz", return_value=(band_ghz, [])),
+            patch.object(
+                pol_cal_conditions, "_read_fields", return_value=(names, coords, scan_midpoints, [])
+            ),
+            patch.object(
+                pol_cal_conditions, "_read_array_centre", return_value=(34.08, -107.62, 2124.0, [])
+            ),
+            patch.object(pol_cal_conditions, "_read_mount_types", return_value=["ALT-AZ"]),
+            patch.object(pol_cal_conditions, "open_msmd", return_value=msmd_mock),
+        ):
+            return pol_cal_conditions.run(str(ms_dir))
+
+    def test_catalogued_angle_cal_with_pol_leakage_intent_populates_catalogue_entry(self, tmp_path):
+        for idx, field_name in enumerate(("3C286", "J1331+3030")):
+            sub_dir = tmp_path / f"case_{idx}"
+            sub_dir.mkdir()
+            res = self._run_case(
+                sub_dir,
+                [field_name],
+                {0: ["CALIBRATE_POL_ANGLE#ON_SOURCE", "CALIBRATE_POL_LEAKAGE#ON_SOURCE"]},
+                band_ghz=1.5,
+            )
+            leak = res["data"]["leakage_calibrator"]
+            cand = res["data"]["leakage_cal_candidates"][0]
+
+            assert leak["available"] is True
+            assert leak["source"] == field_name
+            assert leak["category"] == "A"
+            assert leak["effective_role_at_band"] == "angle_known_pol"
+            assert leak["effective_role_at_band"] == cand["effective_role_at_band"]
+            assert cand["in_pol_catalogue"] is True
+            assert res["data"]["recommended_df_poltype"] == "Df+QU"
+            assert "angle_known_pol" in res["data"]["recommended_df_poltype_basis"]
+            assert any("CALIBRATE_POL_LEAKAGE" in w and "3C286" in w for w in res["warnings"])
+            assert not any("not in catalogue" in w for w in res["warnings"])
+
+    def test_dedicated_leakage_intent_field_preferred_over_angle_cal(self, tmp_path):
+        res = self._run_case(
+            tmp_path,
+            ["3C286", "J1822-0938"],
+            {
+                0: ["CALIBRATE_POL_ANGLE#ON_SOURCE", "CALIBRATE_POL_LEAKAGE#ON_SOURCE"],
+                1: ["CALIBRATE_POL_LEAKAGE#ON_SOURCE"],
+            },
+            band_ghz=1.5,
+        )
+        leak = res["data"]["leakage_calibrator"]
+        assert leak["available"] is True
+        assert leak["field_id"] == 1
+        assert leak["source"] == "J1822-0938"
+        assert leak["category"] is None
+        assert leak["effective_role_at_band"] == "unknown"
+        assert res["data"]["recommended_df_poltype"] == "Df+QU"
+        assert "not known" in res["data"]["recommended_df_poltype_basis"]
+        assert any("not in catalogue" in w for w in res["warnings"])
+
+    def test_3c48_at_l_band_with_pol_leakage_intent_is_zero_pol_df(self, tmp_path):
+        res = self._run_case(
+            tmp_path,
+            ["3C286", "3C48"],
+            {
+                0: ["CALIBRATE_POL_ANGLE#ON_SOURCE"],
+                1: ["CALIBRATE_POL_LEAKAGE#ON_SOURCE"],
+            },
+            band_ghz=1.5,
+        )
+        leak = res["data"]["leakage_calibrator"]
+        assert leak["source"] == "3C48"
+        assert leak["category"] == "A"
+        assert leak["effective_role_at_band"] == "leakage_zero_pol"
+        assert res["data"]["recommended_df_poltype"] == "Df"
+        assert not any("not in catalogue" in w for w in res["warnings"])
+
+    def test_catalogued_non_angle_field_with_pol_angle_intent_warning(self, tmp_path):
+        res = self._run_case(
+            tmp_path,
+            ["3C147"],
+            {0: ["CALIBRATE_POL_ANGLE#ON_SOURCE"]},
+            band_ghz=1.5,
+        )
+        assert res["data"]["pol_angle_calibrator"]["available"] is False
+        assert any("3C147" in w and "not a pol-angle standard" in w for w in res["warnings"])
+        assert not any("not in the pol calibrator catalogue" in w for w in res["warnings"])
+
+
+class TestBandCentreActiveDdids:
+    """Active DATA_DESC_ID filtering in _read_band_centre_ghz for mstransform(reindex=False)."""
+
+    def _run_band_centre(
+        self,
+        tmp_path,
+        spw_freqs: dict[int, list[float]],
+        dd_spws: list[int],
+        corr_codes: list[list[int]] | Exception,
+        main_ddids: list[int] | None,
+    ) -> tuple[float, list[str]]:
+        from unittest.mock import MagicMock, patch
+
+        import numpy as np
+
+        from ms_inspect.tools import pol_cal_conditions
+
+        spw_tb = MagicMock()
+        spw_tb.__enter__.return_value = spw_tb
+        spw_tb.nrows.return_value = len(spw_freqs)
+        spw_tb.getcell.side_effect = lambda col, i: np.array(spw_freqs[i], dtype=float)
+
+        dd_tb = MagicMock()
+        dd_tb.__enter__.return_value = dd_tb
+        dd_tb.getcol.return_value = dd_spws
+
+        main_tb = MagicMock()
+        main_tb.__enter__.return_value = main_tb
+        if main_ddids is None:
+            main_tb.nrows.return_value = 0
+        else:
+            arr = np.array(main_ddids, dtype=np.int32)
+            main_tb.nrows.return_value = len(arr)
+            main_tb.getcol.side_effect = lambda col, startrow=0, nrow=-1: (
+                arr[startrow : startrow + nrow] if nrow >= 0 else arr[startrow:]
+            )
+
+        ms_str = str(tmp_path / "split.ms")
+
+        def fake_open(path, **kw):
+            s = str(path)
+            if s.endswith("/DATA_DESCRIPTION"):
+                return dd_tb
+            if s.endswith("/SPECTRAL_WINDOW"):
+                return spw_tb
+            return main_tb
+
+        corr_patch = (
+            patch("ms_inspect.util.selection.corr_codes_by_ddid", side_effect=corr_codes)
+            if isinstance(corr_codes, Exception)
+            else patch("ms_inspect.util.selection.corr_codes_by_ddid", return_value=corr_codes)
+        )
+        with (
+            patch.object(pol_cal_conditions, "open_table", side_effect=fake_open),
+            corr_patch,
+        ):
+            return pol_cal_conditions._read_band_centre_ghz(ms_str)
+
+    def test_mstransform_reindex_false_multiband_uses_active_ddids_only(self, tmp_path):
+        ghz, calls = self._run_band_centre(
+            tmp_path,
+            spw_freqs={
+                0: [1.4e9, 1.5e9],
+                1: [1.5e9, 1.6e9],
+                2: [5.9e9, 6.0e9],
+                3: [6.0e9, 6.1e9],
+            },
+            dd_spws=[0, 1, 2, 3],
+            corr_codes=[[5, 6, 7, 8]] * 4,
+            main_ddids=[2, 3, 2, 3],
+        )
+        assert 5.95 <= ghz <= 6.05
+        assert any("DATA_DESC_ID" in c for c in calls)
+
+    def test_mstransform_reindex_false_two_corr_split_ignores_inactive_full_stokes(self, tmp_path):
+        ghz, _ = self._run_band_centre(
+            tmp_path,
+            spw_freqs={0: [8.4e9, 8.6e9], 1: [1.4e9, 1.6e9]},
+            dd_spws=[0, 1],
+            corr_codes=[[5, 6, 7, 8], [5, 8]],
+            main_ddids=[1, 1, 1],
+        )
+        assert 1.45 <= ghz <= 1.55
+
+    def test_duplicate_spw_ddids_filters_by_active_ddid(self, tmp_path):
+        # DDID 0 -> SPW 0 (2-corr, active); DDID 1 -> SPW 0 (4-corr, inactive);
+        # DDID 2 -> SPW 1 (4-corr, active).
+        ghz, _ = self._run_band_centre(
+            tmp_path,
+            spw_freqs={0: [1.4e9, 1.6e9], 1: [5.9e9, 6.1e9]},
+            dd_spws=[0, 0, 1],
+            corr_codes=[[5, 8], [5, 6, 7, 8], [5, 6, 7, 8]],
+            main_ddids=[0, 2, 0, 2],
+        )
+        assert 5.95 <= ghz <= 6.05
+
+    def test_corr_codes_failure_still_filters_active_spws(self, tmp_path):
+        ghz, _ = self._run_band_centre(
+            tmp_path,
+            spw_freqs={
+                0: [1.4e9, 1.6e9],
+                1: [1.5e9, 1.7e9],
+                2: [5.9e9, 6.1e9],
+                3: [6.0e9, 6.2e9],
+            },
+            dd_spws=[0, 1, 2, 3],
+            corr_codes=RuntimeError("POLARIZATION unreadable"),
+            main_ddids=[2, 3],
+        )
+        assert 6.0 <= ghz <= 6.1
+
+    def test_empty_main_falls_back_to_unfiltered_data_description(self, tmp_path):
+        ghz, _ = self._run_band_centre(
+            tmp_path,
+            spw_freqs={0: [8.4e9, 8.6e9], 1: [1.4e9, 1.6e9]},
+            dd_spws=[0, 1],
+            corr_codes=[[5, 8], [5, 6, 7, 8]],
+            main_ddids=None,
+        )
+        assert 1.45 <= ghz <= 1.55
+
+    def test_read_active_ddids_chunking_early_exit_and_guards(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock, patch
+
+        import numpy as np
+
+        from ms_inspect.tools import pol_cal_conditions
+
+        monkeypatch.setattr(pol_cal_conditions, "_DATA_DESC_CHUNK_ROWS", 4)
+        ms_str = str(tmp_path / "chunked.ms")
+
+        # expected_n_dd == 0 skips opening MAIN altogether
+        opener = MagicMock()
+        with patch.object(pol_cal_conditions, "open_table", opener):
+            assert pol_cal_conditions._read_active_ddids(ms_str, expected_n_dd=0) is None
+        opener.assert_not_called()
+
+        # Early exit after chunk 1 once all 3 DDIDs are observed (chunk 2 never read)
+        data = np.array([0, 0, 1, 1, 1, 2, 2, 2, 0, 1, 2, 0], dtype=np.int32)
+        calls: list[tuple[int, int]] = []
+        tb = MagicMock()
+        tb.__enter__.return_value = tb
+        tb.nrows.return_value = len(data)
+
+        def fake_getcol(col, startrow=0, nrow=-1):
+            calls.append((startrow, nrow))
+            return data[startrow : startrow + nrow]
+
+        tb.getcol.side_effect = fake_getcol
+        with patch.object(pol_cal_conditions, "open_table", return_value=tb):
+            active = pol_cal_conditions._read_active_ddids(ms_str, expected_n_dd=3)
+        assert active == {0, 1, 2}
+        assert calls == [(0, 4), (4, 4)]
+
+        # Failed second chunk returns None (never a truncated partial set)
+        tb_fail = MagicMock()
+        tb_fail.__enter__.return_value = tb_fail
+        tb_fail.nrows.return_value = 8
+
+        def fail_second(col, startrow=0, nrow=-1):
+            if startrow > 0:
+                raise RuntimeError("corrupt chunk")
+            return np.array([0, 0, 0, 0], dtype=np.int32)
+
+        tb_fail.getcol.side_effect = fail_second
+        with patch.object(pol_cal_conditions, "open_table", return_value=tb_fail):
+            assert pol_cal_conditions._read_active_ddids(ms_str, expected_n_dd=2) is None
+
+        # Non-int / bool nrows returns None safely
+        for bad_nrows in (MagicMock(), True):
+            tb_bad = MagicMock()
+            tb_bad.__enter__.return_value = tb_bad
+            tb_bad.nrows.return_value = bad_nrows
+            with patch.object(pol_cal_conditions, "open_table", return_value=tb_bad):
+                assert pol_cal_conditions._read_active_ddids(ms_str, expected_n_dd=2) is None

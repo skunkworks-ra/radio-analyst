@@ -61,11 +61,8 @@ def _build_script(
     applymode: str,
 ) -> str:
     """Return a self-contained Python script that runs the bandpass calibration."""
-    uvrange_line = (
-        f'    gaincal_kwargs["uvrange"] = "{uvrange}"\n    bandpass_kwargs["uvrange"] = "{uvrange}"\n'
-        if uvrange
-        else ""
-    )
+    uvrange = (uvrange or "").strip()
+    uvrange_line = f"    uvrange={uvrange!r},\n" if uvrange else ""
     from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
     from ms_modify.pathguard import SAFE_RM_TABLE_SNIPPET as safe_rm
 
@@ -107,8 +104,8 @@ gaincal_kwargs = dict(
     calmode="p",
     solnorm={_SOLNORM},
     gaintable=priorcals,
-)
-{uvrange_line}gaincal(**gaincal_kwargs)
+{uvrange_line})
+gaincal(**gaincal_kwargs)
 _record_stage(workdir, "initial_bandpass", init_gain_table)
 
 # Step 2 — bandpass (solint=inf, combine='scan')
@@ -128,7 +125,7 @@ bandpass_kwargs = dict(
     fillgaps={_FILLGAPS},
     solnorm={_SOLNORM},
     gaintable=bp_gaintable,
-)
+{uvrange_line})
 bandpass(**bandpass_kwargs)
 _record_stage(workdir, "initial_bandpass", bp_table)
 
@@ -202,6 +199,7 @@ def run(
         When execute=True, also includes init_gain_table, bp_table, corrected_written.
     """
     all_spw = normalize_spw_sel(all_spw)
+    uvrange = (uvrange or "").strip()
     p = validate_ms_path(ms_path)
     ms_str = str(p)
     casa_calls: list[str] = []
@@ -334,9 +332,11 @@ def run(
     if uvrange:
         gaincal_kwargs["uvrange"] = uvrange
 
+    uv_arg = f", uvrange={uvrange!r}" if uvrange else ""
+
     casa_calls.append(
         f"casatasks.gaincal(field='{bp_field}', solint='int', calmode='p', "
-        f"refant='{ref_ant}') → init_gain.g"
+        f"refant='{ref_ant}'{uv_arg}) → init_gain.g"
     )
 
     try:
@@ -345,7 +345,7 @@ def run(
         raise InitialBandpassFailedError(
             f"gaincal failed with exception: {e}\n"
             f"Command: gaincal(vis='{ms_str}', caltable='{init_gain_table}', "
-            f"field='{bp_field}', solint='int', refant='{ref_ant}')",
+            f"field='{bp_field}', solint='int', refant='{ref_ant}'{uv_arg})",
             ms_path=ms_path,
         ) from e
 
@@ -388,7 +388,7 @@ def run(
 
     casa_calls.append(
         f"casatasks.bandpass(field='{bp_field}', solint='inf', combine='scan', "
-        f"fillgaps={_FILLGAPS}, refant='{ref_ant}') → BP0.b"
+        f"fillgaps={_FILLGAPS}, refant='{ref_ant}'{uv_arg}) → BP0.b"
     )
 
     try:
@@ -397,7 +397,7 @@ def run(
         raise InitialBandpassFailedError(
             f"bandpass failed with exception: {e}\n"
             f"Command: bandpass(vis='{ms_str}', caltable='{bp_table}', "
-            f"field='{bp_field}', solint='inf', combine='scan', refant='{ref_ant}')",
+            f"field='{bp_field}', solint='inf', combine='scan', refant='{ref_ant}'{uv_arg})",
             ms_path=ms_path,
         ) from e
 
