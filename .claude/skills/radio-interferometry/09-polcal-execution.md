@@ -44,10 +44,12 @@ L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
      L2b. ms_spectral_window_list({CAL_MS}) -> filter to 4-correlation
           full-Stokes SPWs containing cross-hands (RL/LR or XY/YX) AND to
           explicit user spw: if given -> set {ALL_SPW}, {N_SPW}, {FEED_BASIS}
-          ('circular' or 'linear'), and lookup table spw_id -> (spw_name,
-          total_bw_hz). If {ALL_SPW} is empty -> hard stop (no full-Stokes
-          SPWs). Record {N_SPW_TOTAL} = ms_spectral_window_list({FULL_MS}).n_spw
-          only if multiband Kcross is used.
+          ('circular' or 'linear'), {USER_SPW_WHOLE} (whole-SPW IDs from
+          spw: arg, stripping any :chan suffix, or '' when omitted), and
+          lookup table spw_id -> (spw_name, total_bw_hz). If {ALL_SPW} is
+          empty -> hard stop (no full-Stokes SPWs). Record {N_SPW_TOTAL} =
+          ms_spectral_window_list({FULL_MS}).n_spw only if multiband Kcross
+          is used.
      L2c. ms_pol_cal_conditions({CAL_MS}) -- enforce full feasibility gate:
           - Feed basis: require {FEED_BASIS} == 'circular'. On linear feeds
             (e.g. MeerKAT), CASA circular-basis Df+QU / Xf do not apply and
@@ -60,9 +62,10 @@ L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
               field_flags) AND pol_angle_calibrator.field_name in {CAL_FIELDS}
               (and matching explicit angle_cal: arg if passed).
             * If missing or invalid (e.g. angle_cal: none, no Category A angle
-              standard, or 3C48 below 4 GHz with UNAVAILABLE pol_angle_deg) ->
-              HARD STOP (insufficient polcal calibrators -- Stokes I only;
-              Df-only / uncalibrated-EVPA paths are not supported).
+              standard, or 3C48 below 2.565 GHz [L-band] with UNAVAILABLE
+              pol_angle_deg) -> HARD STOP (insufficient polcal calibrators --
+              Stokes I only; Df-only / uncalibrated-EVPA paths are not
+              supported).
             * Otherwise set {ANGLE_CAL_FIELD} = pol_angle_calibrator.field_name
               and {KCROSS_FIELD} = {ANGLE_CAL_FIELD} (always uses physical
               polarized MODEL_DATA; omit smodel). PA spread is IRRELEVANT to
@@ -78,8 +81,15 @@ L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
             to MODEL_DATA before Xf, so poltype='Df' dumps |e^{i X_0} - 1| * p
             directly into dterms.D. Every non-'leakage_zero_pol' calibrator
             solved before Xf MUST use poltype='Df+QU' with n_scans >= 3 and
-            pa_spread_deg >= 30.0 (T.pa_coverage), solving simultaneously for
-            D and the apparent instrumental-frame (Q', U').
+            spin-2 mod-180 deg pa_spread_deg >= 30.0 (T.pa_coverage:
+            pa_spread_deg = 0.5 * circular_span(2 * PA) in [0, 180) deg, max
+            90 deg for 2 scans; equatorial mounts return 0.0 deg or
+            UNAVAILABLE and are disqualified from Df+QU), solving
+            simultaneously for D and the apparent instrumental-frame (Q', U').
+            Surface any mount warnings and non-COMPLETE
+            field_flags['leakage_calibrator.pa_spread_deg'] (PARTIAL
+            mixed-equatorial; INFERRED non-standard rotating mount) as caveats
+            in the summary.
             Select directly from leakage_cal_candidates (restricted to
             name in {CAL_FIELDS}) in strict priority order:
             1. effective_role_at_band == 'leakage_zero_pol' AND n_scans >= 1
@@ -89,8 +99,9 @@ L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
                pa_spread_deg >= 30.0 -> poltype = 'Df+QU' (apply T.pa_coverage
                caveats: 30..60 percent-level caveat, >= 60 clean).
             3. None matched (no zero-pol cal and best candidate has
-               pa_spread_deg < 30.0 or n_scans < 3) -> HARD STOP (insufficient
-               PA coverage / leakage calibrator -- report Stokes I only).
+               pa_spread_deg < 30.0, null, or n_scans < 3, e.g. equatorial
+               mount) -> HARD STOP (insufficient PA coverage / leakage
+               calibrator -- report Stokes I only).
             State any swap when chosen name != leakage_calibrator.source and
             reason in the summary.
      L2d. ms_verify_priorcals({CAL_MS}, workdir) -> {PRIORCALS}.
@@ -103,6 +114,12 @@ L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
 L3.  Verify polarized model (Step 1):
      ms_verify_model({CAL_MS}, field={CAL_FIELDS},
      polcal_fields={ANGLE_CAL_FIELD}). Check T.model:
+     - Ordering / non-commutativity rule: MODEL_DATA is last-writer-wins per
+       (field, spw) and usescratch cannot be mixed across an MS -- precal's
+       Stokes-I setjy(usescratch=True) must run strictly before
+       ms_setjy_polcal (never in parallel, and never plain setjy after
+       ms_setjy_polcal on {ANGLE_CAL_FIELD}, which silently wipes its
+       polarized model).
      - Tool raises ComputationError (MODEL_DATA absent, usescratch=False),
        OR cross_amp == null on {ANGLE_CAL_FIELD}, OR {FLUX_FIELD} is pinned
        at MODEL=1 Jy default -> HARD STOP before calling ms_setjy_polcal
@@ -111,16 +128,22 @@ L3.  Verify polarized model (Step 1):
        {ALL_SPW} -> proceed to L4 (do NOT re-run ms_setjy_polcal).
      - Cross-hands missing/zero on {ANGLE_CAL_FIELD} while {FLUX_FIELD}
        already has physical MODEL_DATA -> run ms_setjy_polcal({CAL_MS},
-       field={ANGLE_CAL_FIELD}, workdir={WORKDIR}, spw={USER_SPW},
+       field={ANGLE_CAL_FIELD}, workdir={WORKDIR}, spw={USER_SPW_WHOLE},
        execute=False) -> run, verify with ms_verify_model, then HARD STOP
        (report that full calibration must be redone against the updated
        polarized MODEL_DATA).
+     - Distinct angle cal note: if {ANGLE_CAL_FIELD} differs from the bandpass
+       calibrator, precal ran initial bandpass and residual rflag strictly on
+       the bandpass calibrator (running them on uncalibrated {ANGLE_CAL_FIELD}
+       flags ~90% of it), so inspect L4c kcross.K closely for narrowband RFI
+       SPWs on {ANGLE_CAL_FIELD}.
 
 L4.  Cross-hand delay Kcross (Step 2):
      ms_gaincal(KCROSS) -> run; ms_calsol_stats('{WORKDIR}/kcross.K',
      workdir={WORKDIR}). Check T.kcross:
      L4a. Solution validity: delay_abs_max_ns == null OR
-          overall_flagged_frac >= 0.30 -> hard stop (do not proceed to L5/L7).
+          active_flagged_frac == null OR active_flagged_frac >= 0.30 ->
+          hard stop (do not proceed to L5/L7).
      L4b. If {N_SPW} == 1: record delay_abs_max_ns and delay_median_ns; skip
           cross-SPW comparison.
      L4c. If {N_SPW} >= 2: compute cross-SPW coherence and per-baseband jump
@@ -155,23 +178,33 @@ L5.  D-term leakage Df / Df+QU (Step 3):
           mode='manual', antenna='<ant_names[i]>',
           reason='D-term amp_mean > 20%', execute=True), then re-run
           ms_calsol_stats('{WORKDIR}/dterms.D', workdir={WORKDIR}).
-     L5b. Solution validity: amp_median == null OR overall_flagged_frac >= 0.30
-          OR newly lost antennas beyond calibrate > max(3, int(0.15 * N_ANT))
-          -> hard stop (do not applycal).
+     L5b. Solution validity: amp_median == null OR active_flagged_frac ==
+          null OR active_flagged_frac >= 0.30 OR newly lost antennas beyond
+          calibrate > max(3, int(0.15 * n_antennas)) -> hard stop (do not
+          applycal).
      L5c. Table-wide scalar data.amp_median (median of unflagged |CPARAM|):
           - > 0.10 -> hard stop and report (elevated array-wide D-terms).
           - 0.05..0.10 -> proceed with caveat.
           - < 0.05 -> clean.
+     L5d. When {DF_POLTYPE} == 'Df+QU': Read {WORKDIR}/polcal_dterms_D.py.log
+          (CASA log; not reported by ms_calsol_stats) to sanity-check
+          recovered per-SPW (Q', U') -- roughly noise-like on an unpolarized
+          source or smooth/coherent across frequency on a polarized source;
+          erratic scatter indicates thin PA coverage or a bad kcross.K prior.
      Record outliers.amp_outliers_n_antennas and amp_outliers_by_antenna.
 
 L6.  Position angle Xf (Step 4, always runs):
      If 'Xf' not in polcal_solves_completed (or retry): ms_polcal(polangle.X,
      field={ANGLE_CAL_FIELD}, poltype='Xf') -> run.
      Inspect ms_calsol_stats('{WORKDIR}/polangle.X', workdir={WORKDIR}).
-     Check T.xf: amp_median == null OR overall_flagged_frac >= 0.30 -> hard
-     stop. Report overall_flagged_frac and channel scatter phase_rms_deg
-     (phase_mean_deg is the arbitrary [-180, +180] deg instrumental R-L phase
-     offset -- NEVER gate phase_mean_deg near 0 deg).
+     Check T.xf: amp_median == null OR active_flagged_frac == null OR
+     active_flagged_frac >= 0.30 -> hard stop. Report active_flagged_frac and
+     channel scatter phase_rms_deg (phase_mean_deg is the arbitrary
+     [-180, +180] deg instrumental R-L receiver phase offset -- NEVER gate
+     phase_mean_deg near 0 deg; sky EVPA residual on the calibrated/imaged
+     angle cal should be < 5 deg -- > 10 deg indicates a wrong polangle[0]
+     model in radians, unmodeled ionospheric Faraday rotation especially at
+     L-band, or source variability e.g. 3C138).
      Set {POLTABLES} = ['{WORKDIR}/kcross.K', '{WORKDIR}/dterms.D',
      '{WORKDIR}/polangle.X'], {POLFIELD} = ['', '', ''], {POLINTERP} =
      ['nearest', 'nearest', 'nearest'].
@@ -228,11 +261,11 @@ Side rules:
 
 | Name | Limit |
 |---|---|
-| `T.pa_coverage` | `Df+QU` (`{FEED_BASIS} == 'circular'` only; any non-`leakage_zero_pol` calibrator solved before `Xf`): `pa_spread_deg >= 60` well conditioned; `30..60` usable (percent-level caveat); `< 30` or `n_scans < 3` infeasible / degenerate (hard stop -> Stokes I only). `Df` (`leakage_zero_pol >= 1` scan) and `Xf` (`{FEED_BASIS} == 'circular'` only) do NOT require PA coverage |
-| `T.model` | `MODEL_DATA` present, `{FLUX_FIELD}` not pinned at 1 Jy default, and `{ANGLE_CAL_FIELD}` `cross_amp != null` with `unpolarized_spws == []` inside `{ALL_SPW}` |
-| `T.kcross` | Solution validity: `delay_abs_max_ns != null` and `overall_flagged_frac < 0.30` (else hard stop). Cross-SPW (`{N_SPW} >= 2`): per-baseband `mad_m * bw_ghz < 0.10` cycles (warn if `>= 0.10`); single-SPW outlier: `|m_i - med_m| * bw_ghz > 0.25` AND `|m_i - med_m| > 5 * mad_m` -> flag SPW via `ms_flag_caltable(mode='manual', execute=True)` before `L5` |
-| `T.dterms` | Post-`ms_flag_caltable(sigma=5.0, execute=True)`: per-antenna `amp_mean[i] > 0.20` -> flag antenna manually (`execute=True`) and re-check; validity: `amp_median != null`, `overall_flagged_frac < 0.30`, newly lost antennas `<= max(3, int(0.15 * N_ANT))` beyond already-dead antennas from `calibrate` (else hard stop); scalar `data.amp_median`: `< 0.05` clean, `0.05..0.10` caveat, `> 0.10` hard stop |
-| `T.xf` | Required (`{FEED_BASIS} == 'circular'`, Category A `{ANGLE_CAL_FIELD}` with `pol_angle_deg != null`, independent of PA coverage); validity: `amp_median != null` and `overall_flagged_frac < 0.30` (else hard stop); report `phase_rms_deg` (never gate `phase_mean_deg` near `0 deg`) |
+| `T.pa_coverage` | `Df+QU` (`{FEED_BASIS} == 'circular'` only; any non-`leakage_zero_pol` calibrator solved before `Xf`): spin-2 mod-180° `pa_spread_deg = 0.5 * circular_span(2 * PA)` in `[0, 180) deg` (max `90 deg` for 2 scans; equatorial mounts return `0.0 deg` / `UNAVAILABLE` -> disqualified): `>= 60` well conditioned; `30..60` usable (percent-level caveat); `< 30`, `null`, or `n_scans < 3` infeasible / degenerate (hard stop -> Stokes I only). Surface `PARTIAL`/`INFERRED` mount flags & warnings as caveats. `Df` (`leakage_zero_pol >= 1` scan) and `Xf` (`{FEED_BASIS} == 'circular'` only) do NOT require PA coverage |
+| `T.model` | `MODEL_DATA` present, `{FLUX_FIELD}` not pinned at 1 Jy default, and `{ANGLE_CAL_FIELD}` `cross_amp != null` with `unpolarized_spws == []` inside `{ALL_SPW}` (precal Stokes-I `setjy(usescratch=True)` strictly before `ms_setjy_polcal`, never parallel or reversed) |
+| `T.kcross` | Solution validity: `delay_abs_max_ns != null` and `active_flagged_frac != null` and `active_flagged_frac < 0.30` (else hard stop). Cross-SPW (`{N_SPW} >= 2`): per-baseband `mad_m * bw_ghz < 0.10` cycles (warn if `>= 0.10`); single-SPW outlier: `|m_i - med_m| * bw_ghz > 0.25` AND `|m_i - med_m| > 5 * mad_m` -> flag SPW via `ms_flag_caltable(mode='manual', execute=True)` before `L5` |
+| `T.dterms` | Post-`ms_flag_caltable(sigma=5.0, execute=True)`: per-antenna `amp_mean[i] > 0.20` -> flag antenna manually (`execute=True`) and re-check; validity: `amp_median != null`, `active_flagged_frac != null`, `active_flagged_frac < 0.30`, newly lost antennas `<= max(3, int(0.15 * n_antennas))` beyond already-dead antennas from `calibrate` (else hard stop); scalar `data.amp_median`: `< 0.05` clean, `0.05..0.10` caveat, `> 0.10` hard stop; `Df+QU`: sanity-check `(Q', U')` in `{WORKDIR}/polcal_dterms_D.py.log` |
+| `T.xf` | Required (`{FEED_BASIS} == 'circular'`, Category A `{ANGLE_CAL_FIELD}` with `pol_angle_deg != null`, independent of PA coverage); validity: `amp_median != null`, `active_flagged_frac != null`, and `active_flagged_frac < 0.30` (else hard stop); report `active_flagged_frac` and `phase_rms_deg` (never gate `phase_mean_deg` near `0 deg`; sky EVPA residual `< 5 deg` expected, `> 10 deg` check `polangle[0]` / L-band RM / source variability) |
 | `T.done` | `ms_workflow_status({FULL_MS}, workdir, stokes='IQUV')`: `polcal_solves_completed` holds `'Kcross'`, `'Df'`, and `'Xf'`; `pol_applied_target == True`; `next_recommended_step in ('postcal_target_rfi', 'first_image', 'selfcal_or_done')` |
 
 ---
@@ -248,7 +281,7 @@ Side rules:
 | `{TARGET_FIELD}` | L2a (`ms_field_list({FULL_MS})`) | science target field names (mosaic: `mosaic_groups[].field_names`) |
 | `{SOLVE_CHECK_FIELDS}` | L2a | `{TARGET_FIELD}` if `{CAL_MS} == {FULL_MS}`, else `{CAL_FIELDS}` |
 | `{ALL_SPW}`, `{N_SPW}`, `{FEED_BASIS}` | L2b (`ms_spectral_window_list({CAL_MS})`) | 4-correlation full-Stokes SPWs (filtered by user `spw:` if given), count, and `'circular'` / `'linear'` |
-| `{USER_SPW}` | arg `spw:` (default `""`) | explicit user SPW selection if given |
+| `{USER_SPW_WHOLE}` | L2b (`spw:` arg, default `""`) | explicit user SPW selection stripped to whole-SPW IDs only (no `:chan` suffix) |
 | `{ANGLE_CAL_FIELD}` | L2c (`angle_cal:` arg or `ms_pol_cal_conditions`) | required Category A EVPA angle calibrator name (`pol_angle_deg != null`) |
 | `{LEAKAGE_CAL_FIELD}`, `{DF_POLTYPE}` | L2c (`ms_pol_cal_conditions`) | leakage cal field name and `'Df'` or `'Df+QU'` |
 | `{KCROSS_FIELD}` | L2c | `{ANGLE_CAL_FIELD}` (always uses physical polarized `MODEL_DATA`; omit `smodel`) |
@@ -267,12 +300,13 @@ ms_verify_model(
     field         = {CAL_FIELDS},
     polcal_fields = {ANGLE_CAL_FIELD},
 )
-# Only if physical MODEL_DATA exists on {FLUX_FIELD} but cross-hands are missing on {ANGLE_CAL_FIELD}:
+# Only if physical MODEL_DATA exists on {FLUX_FIELD} but cross-hands are missing on {ANGLE_CAL_FIELD}
+# (never run plain Stokes-I setjy in parallel with or after ms_setjy_polcal on {ANGLE_CAL_FIELD}):
 ms_setjy_polcal(
     ms_path = {CAL_MS},
     field   = {ANGLE_CAL_FIELD},
     workdir = {WORKDIR},
-    spw     = {USER_SPW},
+    spw     = {USER_SPW_WHOLE},
     execute = False,
 )  # -> run, verify with ms_verify_model, then HARD STOP to redo calibration
 ```

@@ -42,6 +42,12 @@ BUNDLE_COMMAND_MAP: dict[str, str] = {
     "selfcal": "selfcal",
 }
 
+# Bundles that are lightweight addenda loaded alongside a base bundle (so they
+# omit _COMMON_SKILL_HEADINGS and carry an explicit base-bundle pointer).
+_BUNDLE_ADDENDUM_OF: dict[str, str] = {
+    "image_cube": "image",
+}
+
 _COMMON_SKILL_HEADINGS: tuple[str, ...] = (
     "## Core operating principle",
     "## Running generated scripts",
@@ -125,16 +131,7 @@ _SECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "image_cube": (
         "11-imaging.md",
-        (
-            "## Placeholder reference",
-            "## Step 0 ",
-            "## Step 3 ",
-            "## Step 4 ",
-            "## Step 5 ",
-            "## Step 6 ",
-            "## Step 7 ",
-            "## Polarization frequency cubes",
-        ),
+        ("## Polarization frequency cubes",),
     ),
     "postcal": (
         "13-postcal-rfi-flagging.md",
@@ -218,24 +215,46 @@ def _heading_key(heading: str) -> str:
     return norm
 
 
+def _prefix_matches(heading: str, hkey: str, prefix: str, pkey: str) -> bool:
+    return hkey.startswith(pkey) or _normalize_typography(heading).startswith(
+        _normalize_typography(prefix)
+    )
+
+
 def slice_sections(markdown_text: str, prefixes: tuple[str, ...]) -> str:
-    """Extract `## ` sections matching `prefixes` in source order; raise if any prefix is missing."""
+    """Extract `## ` sections matching `prefixes` 1-to-1 in source order.
+
+    Raises ValueError if any prefix is missing, if a prefix matches more than
+    one heading, or if more than one prefix matches the same heading.
+    """
     sections = _split_h2_sections(markdown_text)
     norm_prefixes = [_heading_key(p) for p in prefixes]
-    matched_prefixes: set[int] = set()
+    matched_headings: dict[int, str] = {}
     kept: list[str] = []
 
     for heading, body in sections:
         hkey = _heading_key(heading)
-        for idx, pkey in enumerate(norm_prefixes):
-            if hkey.startswith(pkey) or _normalize_typography(heading).startswith(
-                _normalize_typography(prefixes[idx])
-            ):
-                matched_prefixes.add(idx)
-                kept.append(body)
-                break
+        matches = [
+            idx
+            for idx, (prefix, pkey) in enumerate(zip(prefixes, norm_prefixes, strict=True))
+            if _prefix_matches(heading, hkey, prefix, pkey)
+        ]
+        if len(matches) > 1:
+            matched_labels = [prefixes[i] for i in matches]
+            raise ValueError(
+                f"Section heading {heading!r} matched multiple prefixes: {matched_labels}"
+            )
+        if len(matches) == 1:
+            idx = matches[0]
+            if idx in matched_headings:
+                raise ValueError(
+                    f"Section prefix {prefixes[idx]!r} matched multiple headings: "
+                    f"{[matched_headings[idx], heading]}"
+                )
+            matched_headings[idx] = heading
+            kept.append(body)
 
-    missing = [prefixes[i] for i in range(len(prefixes)) if i not in matched_prefixes]
+    missing = [prefixes[i] for i in range(len(prefixes)) if i not in matched_headings]
     if missing:
         raise ValueError(f"Missing expected section headings: {missing}")
     return "\n\n---\n\n".join(kept)
@@ -258,7 +277,21 @@ def build_stage_bundles(repo_root: Path | None = None) -> dict[str, str]:
         src_file, prefixes = _SECTION_SPECS[name]
         src_text = (ri_dir / src_file).read_text(encoding="utf-8")
         body = slice_sections(src_text, prefixes)
-        full = f"{header}\n\n{common_block}\n\n---\n\n{body}\n"
+        base_bundle = _BUNDLE_ADDENDUM_OF.get(name)
+        if base_bundle is not None:
+            addendum_note = (
+                f"> **Addendum to `bundles/{base_bundle}.md`:** Always load "
+                f"`bundles/{base_bundle}.md` alongside this file. It provides the shared "
+                "operating principles, `run-step.sh` execution rules, Imaging algorithm "
+                "(`A1`--`A14`, including `A4` cube routing), `Thresholds`, `Placeholder "
+                "reference`, and `Steps 0--9` (`cell`, `imsize`/`phasecenter`, `gridder` "
+                "and cgroup RAM check, per-plane thermal noise scaling, `ms_tclean` "
+                "pre-flight/recovery, and `ms_image_stats` quality checks). "
+                f"This addendum supplies only the cube-specific section from `{src_file}`."
+            )
+            full = f"{header}\n\n{addendum_note}\n\n---\n\n{body}\n"
+        else:
+            full = f"{header}\n\n{common_block}\n\n---\n\n{body}\n"
         bundles[name] = _normalize_typography(full)
     return bundles
 
@@ -315,6 +348,7 @@ def verify_bundle_tool_grants(bundles: dict[str, str], repo_root: Path | None = 
         for rel in _DEFERRED_STAGE_FILES.get(name, ()):
             dep = skill_dir / rel
             if not dep.is_file():
+                problems.append(f"Missing deferred skill file for {name}: {dep}")
                 continue
             dep_mentioned = {
                 tok
@@ -338,6 +372,8 @@ def write_stage_bundles(repo_root: Path | None = None) -> list[Path]:
     written: list[Path] = []
     for name, content in bundles.items():
         p = out_dir / f"{name}.md"
+        if p.is_symlink():
+            p.unlink()
         p.write_text(content, encoding="utf-8")
         written.append(p)
     return written
@@ -350,14 +386,19 @@ def check_stage_bundles(repo_root: Path | None = None) -> list[str]:
     problems: list[str] = []
     for name, expected in bundles.items():
         p = out_dir / f"{name}.md"
-        if not p.is_file():
-            problems.append(f"Missing bundle file: {p}")
+        if not p.is_file() or p.is_symlink():
+            problems.append(f"Missing or symlinked bundle file: {p}")
             continue
         actual = p.read_text(encoding="utf-8")
         if actual != expected:
             problems.append(f"Out-of-sync bundle file: {p} (re-run `pixi run gen-stage-bundles`)")
         if "\u2014" in actual or "\u2013" in actual:
             problems.append(f"Bundle contains em/en dash: {p}")
+    if out_dir.is_dir():
+        expected_names = {f"{name}.md" for name in BUNDLE_NAMES}
+        for p in sorted(out_dir.glob("*.md")):
+            if p.name not in expected_names:
+                problems.append(f"Orphan bundle file not in BUNDLE_NAMES: {p}")
     problems.extend(verify_bundle_tool_grants(bundles, root))
     return problems
 

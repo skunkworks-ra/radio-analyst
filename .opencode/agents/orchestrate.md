@@ -25,6 +25,7 @@ tools:
   ms-inspect_ms_image_stats: true
   ms-inspect_ms_field_list: true
   ms-inspect_ms_spectral_window_list: true
+  ms-inspect_ms_antenna_list: true
   ms-inspect_ms_refant: true
   ms-inspect_ms_casa_task_spec: true
   ms-inspect_ms_residual_stats: true
@@ -57,6 +58,7 @@ permission:
   ms-inspect_ms_image_stats: allow
   ms-inspect_ms_field_list: allow
   ms-inspect_ms_spectral_window_list: allow
+  ms-inspect_ms_antenna_list: allow
   ms-inspect_ms_refant: allow
   ms-inspect_ms_casa_task_spec: allow
   ms-inspect_ms_residual_stats: allow

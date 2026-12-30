@@ -1,6 +1,17 @@
 ---
 description: Simulate a CASA Measurement Set from a natural-language observation description.
-allowed-tools: Bash, Read, Write, Edit
+allowed-tools: Bash,
+               Read,
+               Write,
+               Edit,
+               mcp__plugin_radio-analyst_ms-inspect__ms_observation_info,
+               mcp__plugin_radio-analyst_ms-inspect__ms_field_list,
+               mcp__plugin_radio-analyst_ms-inspect__ms_spectral_window_list,
+               mcp__plugin_radio-analyst_ms-inspect__ms_correlator_config,
+               mcp__plugin_radio-analyst_ms-inspect__ms_scan_list,
+               mcp__plugin_radio-analyst_ms-inspect__ms_scan_intent_summary,
+               mcp__plugin_radio-analyst_ms-inspect__ms_antenna_list,
+               mcp__plugin_radio-analyst_ms-inspect__ms_baseline_lengths
 ---
 
 Simulate a CASA Measurement Set for: $ARGUMENTS

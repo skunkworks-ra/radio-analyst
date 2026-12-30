@@ -61,7 +61,8 @@ SIM7  Inject optional bandpass, thermal noise, & calibration errors (Stages 4-5,
         - Configure sm.setnoise (quantity strings for tsys-atm: pwv="5.0mm", altitude="2124.0m") plus any
           requested sm.setgain / sm.setleakage / sm.settrop, then call sm.corrupt() ONCE and sm.close().
         - For heterogeneous dishes without tsys-atm, inject per-baseline D_ref^2/(D1*D2) noise + matching
-          SIGMA/WEIGHT via mstool (adddefaultsortcolumns=False).
+          SIGMA/WEIGHT via per-DATA_DESC_ID casatools.table (tb.query, mirroring DATA -> CORRECTED_DATA
+          when present).
 SIM8  Execute script and validate output MS (Stage 6, 05-execution.md):
         - Run script using the plugin CASA Python interpreter injected by SessionStart (or pixi run python
           inside a repo clone); check exit code and output path.

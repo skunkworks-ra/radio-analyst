@@ -19,6 +19,7 @@ allowed-tools: Agent,
                mcp__plugin_radio-analyst_ms-inspect__ms_image_stats,
                mcp__plugin_radio-analyst_ms-inspect__ms_field_list,
                mcp__plugin_radio-analyst_ms-inspect__ms_spectral_window_list,
+               mcp__plugin_radio-analyst_ms-inspect__ms_antenna_list,
                mcp__plugin_radio-analyst_ms-inspect__ms_refant,
                mcp__plugin_radio-analyst_ms-inspect__ms_casa_task_spec,
                mcp__plugin_radio-analyst_ms-inspect__ms_residual_stats,
@@ -56,6 +57,9 @@ values from a stage handoff on trust).
 O1.  Validate arguments and session context:
      - Require workdir= AND either (<ms_path> + online_flags=<path>|none) OR
        sdm_path=<asdm_dir>. If missing -> stop and ask.
+     - Set {MODE} = explicit mode= ('batch' or 'interactive'); default 'batch'
+       on unattended/headless runs ('interactive' only when explicitly
+       requested). Forward mode: {MODE} to precal-stage and image-stage.
      - Set {STOKES_REQ} = explicit stokes= ('I' or 'IQUV'), or 'auto' if
        omitted (when 'auto', Stage 2 precal's feasibility gate T.pol_scope sets
        {STOKES} = 'IQUV' if feasible else 'I'). Set {STOKES} = 'I' initially.
@@ -64,8 +68,11 @@ O1.  Validate arguments and session context:
        free-form constraints) and find python: and run_step: once from session
        context (or .pixi/envs/default/bin/python + scripts/plugin/run-step.sh
        in a clone).
-     - Set {POSTCAL_RAN} = False, {STAGE0_SPLIT} = False, {CONTINUUM_SPWS} = '',
-       {SURVIVING_SPWS} = '', {ACCEPTED_I_PREFIX} = '', seq = 0.
+     - Set {TARGET_VIS} = {ms} (updated by O2 if imported, or by O8/N4 if A13
+       outer-beam peeling produces target_peeled.ms), {PEELED_MS_PATH} = 'none',
+       {PRIOR_DEAD_ANTS} = set(), {IMG_INPUT_RETRIES} = 0, {POSTCAL_RAN} = False,
+       {STAGE0_SPLIT} = False, {CONTINUUM_SPWS} = '', {SURVIVING_SPWS} = '',
+       {ACCEPTED_I_PREFIX} = '', seq = 0.
 
 O2.  Stage 0 -- import (ONLY when sdm_path= is given):
      - Invoke radio-analyst:import-stage (Stage table row 0 + {ri}/bundles/import.md).
@@ -73,10 +80,10 @@ O2.  Stage 0 -- import (ONLY when sdm_path= is given):
      - Call ms_record_stage_decision(seq+=1, stage="import", try=k, ...).
      - Fail (terminal stop or cap hit) -> go to O11 (stop_ask_user).
      - Fail (recoverable, try < 5) -> retry O2 with named change.
-     - Pass -> set {ms} = handoff ms_path, online_flags = handoff online_flags,
-       {CONTINUUM_SPWS} = handoff continuum_spws, and {STAGE0_SPLIT} = True iff
-       ms_path ends with /continuum.ms (suppresses re-forwarding pre-split user
-       spw: to Stages 2--6).
+     - Pass -> set {ms} = handoff ms_path, {TARGET_VIS} = {ms}, online_flags =
+       handoff online_flags, {CONTINUUM_SPWS} = handoff continuum_spws, and
+       {STAGE0_SPLIT} = True iff ms_path ends with /continuum.ms (suppresses
+       re-forwarding pre-split user spw: to Stages 2--6).
 
 O3.  Stage 1 -- inspect:
      - Invoke radio-analyst:inspect-stage (Stage table row 1; no bundle).
@@ -87,28 +94,39 @@ O3.  Stage 1 -- inspect:
 
 O4.  Stage 2 -- precal (and polarization feasibility gate):
      - Invoke radio-analyst:precal-stage (Stage table row 2 + {ri}/bundles/precal.md;
-       pass pol_scope: off ONLY when {STOKES_REQ} == 'I'; omit when
-       {STOKES_REQ} in ('auto', 'IQUV') so precal evaluates T.pol_scope).
+       forward mode: {MODE}; pass pol_scope: off ONLY when {STOKES_REQ} == 'I';
+       omit when {STOKES_REQ} in ('auto', 'IQUV') so precal evaluates T.pol_scope).
      - Run Section 2 check table. When {STOKES_REQ} != 'I', also
        Read({orch}/checks-polcal-iquv.md) and run its Stage 2 feasibility check
        (verify handoff pol_scope/angle_cal against ms_pol_cal_conditions({cal})
-       and ms_spectral_window_list({cal})):
-       * Verified pol_scope: on (angle_cal != none) -> set {STOKES} = 'IQUV'.
+       and ms_spectral_window_list({cal})). Determine (decision, reason, {STOKES}):
+       * Any Section 2 check fails, OR handoff contradicts measured T.pol_scope
+         or omits pol_scope:/angle_cal: lines -> decision = "stop_ask_user".
+       * Verified pol_scope: off and {STOKES_REQ} == 'IQUV' -> decision =
+         "stop_ask_user" (quote the missing prerequisite and ask user to re-run
+         with stokes=I if Stokes I only is acceptable; never continue in-turn).
+       * Verified pol_scope: on (angle_cal != none) -> set {STOKES} = 'IQUV',
+         decision = "next".
        * Verified pol_scope: off and {STOKES_REQ} == 'auto' -> set {STOKES} =
-         'I' (record missing calibrator prerequisite in reason and final
-         caveats; continue Stokes I without stopping).
-       * Verified pol_scope: off and {STOKES_REQ} == 'IQUV' -> stop_ask_user
-         asking whether a Stokes I only reduction is acceptable.
-       * Handoff contradicts measured T.pol_scope or line missing -> stop.
-     - Call ms_record_stage_decision(seq+=1, stage="precal", try=k, ...).
-     - Any Section 2 fail -> go to O11 (stop_ask_user; precal cannot re-run
+         'I', decision = "next" (record missing calibrator prerequisite in reason
+         and final caveats; continue Stokes I without stopping).
+       * {STOKES_REQ} == 'I' and all Section 2 checks pass -> decision = "next".
+     - When decision == "next", BEFORE Stage 3 runs, capture immutable
+       {PRIOR_DEAD_ANTS} = {antennas with flag_score == 0.0 in ms_refant({cal})}
+       union {antennas named in {BP_FIELD}'s ms_field_list({cal}) uvrange
+       warning} (on direct Stage 3 resume without O4, exclude any antenna
+       flagged by post-precal Stage 3 C5 flag_data entries in stage_log.jsonl).
+     - ALWAYS call ms_record_stage_decision(seq+=1, stage="precal", try=k,
+       decision=decision, ...).
+     - If decision == "stop_ask_user" -> go to O11 (precal cannot re-run
        without undoing flags).
 
 O5.  Stage 3 -- calibrate:
      - Invoke radio-analyst:calibrate-stage (Stage table row 3 +
        {ri}/bundles/calibrate.md).
-     - Run Section 3 check table (calsol stats, antenna intersection,
-       ms_workflow_status, ms_corrected_stats coherence on phase cal + target).
+     - Run Section 3 check table (calsol stats, per-gainfield antenna
+       intersection, ms_workflow_status, ms_corrected_stats coherence on phase
+       cal + target).
      - Call ms_record_stage_decision(seq+=1, stage="calibrate", try=k, ...).
      - Hard-stop row fails (or try == 5) -> O11 (stop_ask_user).
      - Retryable row fails (try < 5) -> retry O5 with named change (debug if
@@ -130,8 +148,11 @@ O7.  Stage 3c -- Pre-imaging continuum target RFI triage (ALWAYS before O8):
          spectral-line / maser SPWs are exempt).
        * Set {BASE_SPW} (ignore user spw when {STAGE0_SPLIT} == True):
          both empty -> ''; one empty -> the other; both given -> their
-         intersection. Both given with nothing in common -> stop_ask_user
-         (never pass '', it selects every SPW).
+         intersection. Both given with nothing in common -> call
+         ms_record_stage_decision(seq+=1, stage="postcal", try=1,
+         decision="stop_ask_user", deciding_metric="empty intersection of
+         continuum_spws and user spw", reason=...) -> go to O11 (never pass '',
+         it selects every SPW).
      - Run ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>,
        spw={BASE_SPW}, workdir=workdir) and ms_vis_amp_time_stats({ms},
        field=<targets>, spw={BASE_SPW}, datacolumn='CORRECTED_DATA', top_k=5)
@@ -163,29 +184,37 @@ O8.  Stage 4 -- image (Stokes I continuum):
        spw={EFFECTIVE_SPW}, stokes='I', weighting='briggs', robust=0.5).
      - Invoke radio-analyst:image-stage (Stage table row 4 + {ri}/bundles/image.md,
        stokes: I, model_pass: if_gate_fails (selfcal runs only when a gate
-       fails, and A12 then writes the model), spw: {EFFECTIVE_SPW}, plus every
-       user imaging constraint).
+       fails, and A12 then writes the model), spw: {EFFECTIVE_SPW},
+       mode: {MODE}, plus every user imaging constraint).
+     - Read peeled_ms_path: from STAGE HANDOFF: image (default 'none'). If
+       peeled_ms_path != 'none', set {PEELED_MS_PATH} = peeled_ms_path and
+       {TARGET_VIS} = peeled_ms_path (record Stokes I outer-beam peel and
+       before/after dirty RMS in reason and O11 caveats).
      - Run Section 4 verification steps 1--5 (stage_log.jsonl hygiene,
-       ms_image_stats, input-fix checks, Read(<delivered>.png)).
+       ms_image_stats vs inline T.gates table, input-fix checks,
+       Read(<delivered>.png)).
      - Route:
-       * stopcode=7 OR cap hit (<= 3 input-fix retries; <= 5 total stage="image"
-         attempts including Check A & Check D) -> ms_record_stage_decision(
-         seq+=1, stage="image", try=k, decision="stop_ask_user") -> O11.
+       * stopcode=7 OR cap hit ({IMG_INPUT_RETRIES} >= 3 or k == 5 on
+         retryable fail) -> ms_record_stage_decision(seq+=1, stage="image",
+         try=k, decision="stop_ask_user") -> O11.
        * Hygiene crash / stopcode in (1, 5, 6) / input-fix row fails
-         (edge_pb_max, fov, pixels_per_beam_minor) -> ms_record_stage_decision(
-         seq+=1, stage="image", try=k, decision="retry") -> retry O8 with named
+         (edge_pb_max, fov, pixels_per_beam_minor) with {IMG_INPUT_RETRIES} < 3
+         and k < 5 -> ms_record_stage_decision(seq+=1, stage="image", try=k,
+         decision="retry"), set {IMG_INPUT_RETRIES} += 1 -> retry O8 with named
          input fix.
        * ANY non-input T.gates row fails OR PNG shows stripes, rings, or
          negative bowls -> MANDATORY Read({orch}/noise-ladder.md) and execute
-         N0--N7 (N0 records this Stage 4 attempt before Check A; N1--N7 govern
-         Check A, optional Check D + _rflag re-image, and routing directly to
-         O9 selfcal, O10/O11 on Check D resolution, or O11 stop_ask_user; never
-         call ms_report while unresolved).
+         N0--N7 (N0 records this Stage 4 attempt before Check A, which uses
+         stage="image_cal_check" try=1 so it never consumes a stage="image"
+         slot; N1--N7 govern Check A, optional Check D + _rflag re-image, and
+         routing to O9 selfcal, O10/O11 on Check D resolution, or O11
+         stop_ask_user; never call ms_report while unresolved).
        * All T.gates pass AND PNG clean -> set {ACCEPTED_I_PREFIX} = delivered
          prefix, call ms_record_stage_decision(seq+=1, stage="image", try=k,
          decision="next", ...), then go to O10 if {STOKES} == 'IQUV', else O11.
 
-O9.  Stage 5 -- selfcal (ONLY when noise-ladder.md N7 routes here):
+O9.  Stage 5 -- selfcal (ONLY when noise-ladder.md N7 routes here; never when
+     {PEELED_MS_PATH} != 'none'):
      - Invoke radio-analyst:selfcal-stage (Stage table row 5 +
        {ri}/bundles/selfcal.md; imagename={ACCEPTED_I_PREFIX},
        spw: {EFFECTIVE_SPW}, plus pol_tables: when {STOKES} == 'IQUV').
@@ -200,16 +229,20 @@ O9.  Stage 5 -- selfcal (ONLY when noise-ladder.md N7 routes here):
      - Go to O10 if {STOKES} == 'IQUV', else O11.
 
 O10. Stage 6 -- image_iquv (ONLY when {STOKES} == 'IQUV'):
-     - Invoke radio-analyst:image-stage (Stage table row 6 + {ri}/bundles/image.md;
-       stokes: IQUV, imagename: {ACCEPTED_I_PREFIX}_iquv, spw: {EFFECTIVE_SPW},
-       plus user constraints).
+     - Invoke radio-analyst:image-stage on original {ms} (Stage table row 6 +
+       {ri}/bundles/image.md; stokes: IQUV, imagename: {ACCEPTED_I_PREFIX}_iquv,
+       spw: {EFFECTIVE_SPW}, mode: {MODE}, plus user constraints). If
+       {PEELED_MS_PATH} != 'none', record in O11 caveats that Stage 4 Stokes I
+       used {PEELED_MS_PATH} while Stage 6 imaged unpeeled full-Stokes {ms}
+       (A13 peels Stokes I only).
      - Run Section 4 hygiene + input-geometry checks (converged == True,
        stopcode in (2, 8), masked pass, edge_pb_max < 0.02, fov,
        pixels_per_beam_minor >= 2.5 -- do NOT re-fail Stage 6 on Stokes-I
        thermal/deconvolution residual gates already handled by Stage 4/5 or
        wideband nterms=1 vs mtmfs; record Stokes-I residuals in caveats), then
        Read({orch}/checks-polcal-iquv.md) and run its Stage 6 table (Q/U/V
-       residual RMS, flat-noise Stokes V leakage, PNG review).
+       residual RMS, flat-noise Stokes V noise floor & circular leakage, PNG
+       review).
      - Call ms_record_stage_decision(seq+=1, stage="image_iquv", try=k, ...).
      - Retryable hygiene/stopcode (1, 5, 6), ms_image_stats failure, or
        input-fix fail (try <= 3) -> retry O10 with named change; terminal fail
@@ -217,13 +250,14 @@ O10. Stage 6 -- image_iquv (ONLY when {STOKES} == 'IQUV'):
 
 O11. End and Report:
      - Verify ALL THREE end invariants:
-       1. Every Agent/task stage call executed has a matching
+       1. Every Agent/task stage call executed (plus any pre-stage terminal
+          stop such as O7 empty SPW intersection) has a matching
           ms_record_stage_decision record (including terminal stops).
        2. After any decision="stop_ask_user", ZERO downstream Agent/task stage
           calls were invoked.
-       3. Any target image with residual_out_mask_rms_jy (or residual_rms_jy if
-          unmasked) > 2x thermal_rms_jy after deconvolution converged ran
-          noise-ladder Check A and closed the noise ladder via Check D
+       3. Any target image with sigma_res (residual_out_mask_rms_jy, else
+          residual_rms_jy) > 2x thermal_rms_jy after deconvolution converged
+          ran noise-ladder Check A and closed the noise ladder via Check D
           resolution, Stage 5 selfcal (O9), or stop_ask_user.
      - Call ms_report(workdir, summary, decisions, caveats,
        image_path=<last accepted .image.pbcor, or "" if none was accepted>).
@@ -233,10 +267,10 @@ O11. End and Report:
 ### Hard invariants and side rules
 
 - **Two hard decision invariants (never violate):**
-  1. Every `Agent`/`task` stage call MUST be immediately followed by verification + `ms_record_stage_decision` (including terminal failures and `stop_ask_user`). Never launch another stage or call `ms_report` while any prior stage lacks its decision record.
-  2. After `decision="stop_ask_user"`, NO downstream `Agent`/`task` call may EVER be invoked. Call `ms_report` (with `image_path=""` if no target image was accepted) if a final report is required, then end your turn immediately with plain text.
+  1. Every `Agent`/`task` stage call (and any pre-stage terminal stop such as `O7` empty SPW intersection) MUST be immediately followed by verification + `ms_record_stage_decision` (including terminal failures and `stop_ask_user`). Never launch another stage or call `ms_report` while any prior stage lacks its decision record.
+  2. After `decision="stop_ask_user"`, NO downstream `Agent`/`task` call may EVER be invoked (in either `mode: batch` or `mode: interactive`; no live-chat continuation after `stop_ask_user`). Route to `O11`, call `ms_report` (with `image_path=""` if no target image was accepted), and end your turn immediately with plain text.
 - **Never end a turn with text-only output after `"next"` or `"retry"`:** immediately invoke the next `Agent`/`task`, diagnostic tool, or `ms_report` call.
-- **Retry cap: 5 attempts per stage.** Sub-caps: `image` and `image_iquv` allow `<= 3` orchestrator input-fix retries (all `stage="image"` calls including Check A and Check D share `ms_record_stage_decision`'s hard `try <= 5` ceiling); `postcal` occupies at most one slot (3c OR 4b, never both) with `<= 2` cumulative `rflag` rounds; inside each `image-stage` call, failed-convergence retries are capped at `<= 2`.
+- **Retry cap: 5 attempts per stage.** Sub-caps: `image` and `image_iquv` allow `<= 3` orchestrator input-fix retries (`stage="image"` `try <= 5` covers initial Stage 4 + `<= 3` input-fix retries + Check D `<target>_rflag`, while noise-ladder Check A records under `stage="image_cal_check"`, `try=1` so it never starves Check D); `postcal` occupies at most one slot (3c OR 4b, never both) with `<= 2` cumulative `rflag` rounds; inside each `image-stage` call, failed-convergence retries are capped at `<= 2`.
 - **Tool Authority & Anti-Looping:** Every MCP tool takes one `params` arg (returning bare values in `data` + non-`COMPLETE` flags in `field_flags`). Treat MCP tool outputs as authoritative; never instruct a stage agent to import or run `casatasks` or `casatools` directly in bash. If two constraints conflict, call the closest MCP tool, inspect, and proceed.
 - **Constraint & `surviving_spws` forwarding:** Forward every explicit user constraint verbatim as `name: value` (exception: never re-forward pre-split user `spw:` after Stage 0 split `continuum.ms`). Forward `surviving_spws` (whole-SPW CASA syntax, `""` if all survived, `"none"` only on hard stop -- never `'all'`) to post-check `ms_spw_amp_severity`, Stage 4 `image` + `ms_radiometer_estimate`, Stage 5 `selfcal`, and Stage 6 `image_iquv`.
 
@@ -250,14 +284,14 @@ Invoke each stage with the `Agent` tool (`subagent_type` as named; in OpenCode, 
 |---|---|---|---|
 | 0 | import (when starting from `sdm_path`) | `radio-analyst:import-stage` | `sdm_path=<asdm_dir> workdir=<workdir>` (plus `ms_name:`, `spw:`, or `spw_mode: continuum\|all` if requested) |
 | 1 | inspect | `radio-analyst:inspect-stage` | `<ms_path>` |
-| 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `pol_scope: off` ONLY when user requested `stokes=I` (omit when `stokes` omitted or `stokes=IQUV` so precal checks `T.pol_scope` feasibility), plus explicit user `spw:` if requested and NOT already split by Stage 0 `import-stage` (orchestrated runs always split `calibrators.ms`) |
+| 2 | precal | `radio-analyst:precal-stage` | `<ms_path> workdir=<workdir> online_flags=<...>`, the INSPECT HANDOFF lines, `mode: {MODE}`, `pol_scope: off` ONLY when user requested `stokes=I` (omit when `stokes` omitted or `stokes=IQUV` so precal checks `T.pol_scope` feasibility), plus explicit user `spw:` if requested and NOT already split by Stage 0 `import-stage` (orchestrated runs always split `calibrators.ms`) |
 | 3 | calibrate | `radio-analyst:calibrate-stage` | `<ms_path> workdir=<workdir>` (plus explicit user `spw:` if requested and NOT already split by Stage 0) |
 | 3b | polcal (`stokes=IQUV` only) | `radio-analyst:polcal-stage` | `<ms_path> workdir=<workdir>`, `angle_cal: <the precal handoff's angle_cal>` (plus any user `spw:` if not already split by Stage 0 / `constraints:`) |
 | 3c | postcal (pre-imaging, when Section 3c RFI triage detects target outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: {BASE_SPW}`, `force_rflag: true` |
-| 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `model_pass: if_gate_fails`, `spw: {EFFECTIVE_SPW}`, plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
-| 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `<ms_path> workdir=<workdir>`, `field: <target fields>`, `spw: {BASE_SPW}`, `force_rflag: true` |
+| 4 | image | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: I`, `model_pass: if_gate_fails`, `spw: {EFFECTIVE_SPW}`, `mode: {MODE}`, plus EVERY explicit user imaging constraint (`field:`, `cell:`, `imsize:`, `deconvolver:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
+| 4b | postcal (post-imaging fallback, if 3c did not run and noise-ladder B or C finds outliers) | `radio-analyst:postcal-stage` | `{TARGET_VIS} workdir=<workdir>`, `field: <target fields>`, `spw: {BASE_SPW}`, `force_rflag: true` |
 | 5 | selfcal (when noise-ladder N7 routes here) | `radio-analyst:selfcal-stage` | `<ms_path> workdir=<workdir> imagename=<prefix of the image to improve>`, `spw: {EFFECTIVE_SPW}`; with `stokes=IQUV`, `pol_tables: <kcross.K, dterms.D, polangle.X full paths>` |
-| 6 | image, IQUV continuum (`stokes=IQUV` only, last) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <accepted Stokes I prefix>_iquv` (`<prefix>_sc1_iquv` if Stage 5 improved DR without rollback, else `<Stage 4 delivered prefix>_iquv`), `spw: {EFFECTIVE_SPW}`, plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
+| 6 | image, IQUV continuum (`stokes=IQUV` only, last) | `radio-analyst:image-stage` | `<ms_path> workdir=<workdir>`, `stokes: IQUV`, `imagename: <accepted Stokes I prefix>_iquv` (`<prefix>_sc1_iquv` if Stage 5 improved DR without rollback, else `<Stage 4 delivered prefix>_iquv`), `spw: {EFFECTIVE_SPW}`, `mode: {MODE}`, plus any explicit user constraints (`cell:`, `imsize:`, `pblimit:`, `pbmask:`, `nsigma:`, `constraints:`) |
 
 ---
 
@@ -299,7 +333,7 @@ Precal cannot re-run on the same MS without undoing flags; any failing row stops
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| `gain_curves.gc` valid (`T.priorcals`) | `ms_verify_priorcals({cal}, workdir)` `telescope`, `tables[].valid` | true when `telescope == 'VLA'` (`skipped` allowed on MeerKAT / uGMRT / ALMA, where `priorcals_list == []` is valid) | stop (VLA only) |
+| `gain_curves.gc` valid (`T.priorcals`) | `ms_verify_priorcals({cal}, workdir)` `telescope`, `tables[].valid` | true when `telescope == 'VLA'` (`skipped` allowed on MeerKAT / uGMRT, where `priorcals_list == []` is valid; on ALMA, `priorcals_list == []` is valid only if `Tsys`/WVR calibration was already applied or `SYSCAL` is absent, otherwise stop) | stop (VLA; or ALMA with unapplied `SYSCAL`) |
 | `opacities.opac` valid when `telescope == 'VLA'` and `bp_field_centre_ghz >= 18` (`T.priorcals`) | same | true | stop |
 | Initial bandpass caltables present (`P9`) | `ms_verify_caltables({cal}, init_gain_table={workdir}/init_gain.g, bp_table={workdir}/BP0.b)` `caltables_valid` | true | stop |
 | Bandpass model not 1 Jy default (`T.model`) | `ms_verify_model({cal}, field=bp_field)` `per_field[].status` and `note`; with `pol_scope: on`, `field=<bp_field>,<angle_cal>` and `polcal_fields=<angle_cal>` | not default, or default with `ms_workflow_status({ms}, workdir)` `initial_rflag_mode == 'skipped_no_model'` (`P10`); when `pol_scope: on`, cross-hands present on `angle_cal` | stop |
@@ -307,21 +341,21 @@ Precal cannot re-run on the same MS without undoing flags; any failing row stops
 
 ### 3. calibrate (`07-calibration-execution.md` `T.gate` / `T.ant_intersection`; `11-imaging.md` `Step 0.5` / `T.coherence`)
 
-Read phase calibrator fields (or primary flux cal on a single-cal MS) from `ms_field_list({cal})`, targets from `ms_field_list({ms})`, and in-band channels from `ms_spectral_window_list({cal})` `suggested.center_channels_string` (if all SPWs share one `chan_start~chan_end`, pass it to `ms_corrected_stats` with `chan_end` + 1, because its `chan_end` is exclusive; if SPWs differ, mark the three coherence rows `not_checked` with the string as reason). `{final_gain}` is `{workdir}/gain.fluxscaled` when `fluxscale_required == true`, else `{workdir}/gain.G`.
+Read calibrator fields (`{CAL_FIELDS}`) and phase calibrator fields (or primary flux cal on a single-cal MS) from `ms_field_list({cal})`, targets from `ms_field_list({ms})`, `{N_ANT} = n_antennas_in_main_table` from `ms_antenna_list({cal})`, and in-band channels from `ms_spectral_window_list({cal})` `suggested.center_channels_string` (if all SPWs share one `chan_start~chan_end`, pass it to `ms_corrected_stats` with `chan_end` + 1, because its `chan_end` is exclusive; if SPWs differ, mark the three coherence rows `not_checked` with the string as reason). `{final_gain}` is `{workdir}/gain.fluxscaled` when `fluxscale_required == true`, else `{workdir}/gain.G`. `{PRIOR_DEAD_ANTS}` is the immutable pre-Stage-3 dead-antenna set captured at the end of `O4` (fallback on direct Stage 3 resume: `ms_refant({cal})` `flag_score == 0.0` excluding any antenna flagged by Stage 3 `C5` `flag_data` entries in `stage_log.jsonl`, plus `{BP_FIELD}`'s uvrange-excluded antennas).
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| BP flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/bandpass.B)` `active_flagged_frac` (surviving non-lost antennas) | `< 0.20` | stop (needs precal RFI excision) |
-| Gain flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/gain.G)` `active_flagged_frac` (and `{final_gain}` if distinct) | `< 0.15` | stop |
-| Antennas lost (`T.gate`) | `ms_calsol_stats` `antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, `gain.G` (and `{final_gain}` if distinct) vs `ms_refant({cal})` `flag_score == 0.0` + the antennas named in the bandpass calibrator's `ms_field_list` uvrange warning | newly lost antennas `len(set(antennas_lost) - prior_dead_ants) <= max(3, int(0.15 * n_antennas))` each (`prior_dead_ants` = pre-solve 100%-flagged from `ms_refant` / `P4b` + those named in the bandpass calibrator's uvrange warning, never those excluded only by another calibrator's limit) | stop (`T.gate`) |
-| Antenna-set intersection (`T.ant_intersection`) | `len(common) / n_antennas_in_main_table` across `delay.K`, `bandpass.B`, `{final_gain}` (`surviving = {ant_names[i] for f is not None and f < 1.0}`) | `>= 0.50` | stop (`T.ant_intersection`) |
+| BP flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/bandpass.B)` `active_flagged_frac` (surviving non-lost antennas) | non-null and `< 0.20` | stop (needs precal RFI excision) |
+| Gain flagged fraction (`T.gate`) | `ms_calsol_stats({workdir}/gain.G)` (and `{final_gain}` if distinct) `active_flagged_frac_by_field` (and `active_flagged_frac` when no `uvrange_by_field` exclusions apply) | for every `<f>` in `{CAL_FIELDS}`, `active_flagged_frac_by_field[<f>]` is non-null and `< 0.15` (and table-wide `active_flagged_frac` non-null and `< 0.15` when no `uvrange_by_field` exclusions apply) | stop |
+| Antennas lost (`T.gate`) | `ms_calsol_stats` `antennas_lost` on `initial_phase.G0`, `delay.K`, `bandpass.B`, plus `antennas_lost_by_field` on `gain.G` (and `{final_gain}` if distinct), vs immutable `{PRIOR_DEAD_ANTS}` and `{N_ANT}` (`ms_antenna_list({cal})` `n_antennas_in_main_table`) | `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= max(3, int(0.15 * {N_ANT}))` on each of `G0`, `K`, `B`; and on `gain.G` / `{final_gain}`, `len(set(antennas_lost_by_field[<f>]) - ({PRIOR_DEAD_ANTS} | f_uvrange_ants)) <= max(3, int(0.15 * {N_ANT}))` for every `<f>` in `{CAL_FIELDS}` | stop (`T.gate`) |
+| Antenna-set intersection (`T.ant_intersection`) | `delay.K`, `bandpass.B`, `{final_gain}` (`ms_calsol_stats`) and `{N_ANT}` (`ms_antenna_list({cal})` `n_antennas_in_main_table`); guard empty tables (`surviving = set()` if `active_flagged_frac is None` on `K`/`B` or `active_flagged_frac_by_field.get(<f>) is None` on `{final_gain}`), else `set(ant_names) - set(antennas_lost)` on `K`/`B` and `set(ant_names) - set(antennas_lost_by_field.get(<f>, ant_names))` per `<f>` in `{CAL_FIELDS}` on `{final_gain}` | `len(common(<f>)) / {N_ANT} >= 0.50` for every `<f>` in `{CAL_FIELDS}` | stop (`T.ant_intersection`) |
 | Final solves complete (`T.done`) | `ms_workflow_status({ms}, workdir)` `fluxscale_required`, `final_solves_completed`, `next_recommended_step` | `next_recommended_step != "delay_bandpass_gain"` (`"fluxscale"` in `final_solves_completed` if required) | retry |
 | CORRECTED on target (`T.done`) | same, `corrected_populated_target` (and `{ms}` in `products_recorded.applycal`) | true | retry |
 | Phase cal coherence (`11-imaging.md` `T.coherence`) | `ms_corrected_stats({ms}, field=<phase cals or flux cal on single-cal MS>, chan_start, chan_end)` `phase_rms_deg` (`07` Step 7 writes full MS) | `< 30` | retry, re-solve |
 | Phase cal gains (`11-imaging.md` `T.coherence`) | same, `amp_robust_std` vs `amp_median` | `< ~20%` | retry |
 | Target not decorrelated (`11-imaging.md` `T.coherence`) | `ms_corrected_stats({ms}, field=<targets>, chan_start, chan_end)` `amp_median`, `amp_robust_std` | `amp_median > 0`, std not `>>` median (report target `phase_rms_deg` per pointing; no phase gate) | retry |
 
-Record as `not_checked` in final `caveats`: `C5`/`T.dead_ant` (lost-antenna flagging on both MSs), `T.fluxscale` (note stage handoff value), and `T.flag_jump` (note stage handoff deltas).
+Record as `not_checked` in final `caveats`: `C5`/`T.dead_ant` (MS-wide dead-antenna flagging verification on both MSs), `T.fluxscale` (note stage handoff value), and `T.flag_jump` (note stage handoff deltas).
 
 ### 3b. polcal (`stokes=IQUV` only)
 
@@ -341,7 +375,7 @@ Treat `spw_noise_density_ratio` / `spw_rms_ratio` strictly as a secondary smooth
 
 ### 4. image (`11-imaging.md` Imaging algorithm & Thresholds)
 
-Run these five checks in order on Stage 4's delivered target prefix (`<delivered>`):
+Run these five checks in order on Stage 4's delivered target prefix (`<delivered>`), using `D_min` from `ms_antenna_list({ms}, workdir=workdir)` (`dish_diameter_m` on homogeneous arrays, or `min(diameter_m)` from `antennas[]` -- `Read(detail_path)` when offloaded -- on heterogeneous arrays) and `pb_fwhm(nu_low, D_min) = (1.15 * c / nu_low / D_min) * 206264.8` arcsec. Define `sigma_res = residual_out_mask_rms_jy` (else `residual_rms_jy` when unmasked / `UNAVAILABLE`).
 
 ```
 1. Hygiene: Read {workdir}/stage_log.jsonl for the tclean entry whose product is
@@ -353,10 +387,10 @@ Run these five checks in order on Stage 4's delivered target prefix (`<delivered
    - stopcode in (1, 5, 6) or crash -> retry with named change (11 Step 8).
 2. Measure: ms_image_stats(<delivered>.image.pbcor [or .image.tt0.pbcor /
    .image.pbcor.tt0 + .psf.tt0 for mtmfs], psf_path, pb_level=<user pbmask or
-   0.1>). Evaluate every 11-imaging.md T.gates row against thermal_rms_jy
-   (if thermal_rms_jy is null / UNAVAILABLE, skip the <= 2 * thermal_rms_jy
-   ratio gate and record thermal_rms_jy: not_checked (UNAVAILABLE) in caveats).
-3. Input fixes (retry image-stage, <= 3 retries within stage="image" try <= 5):
+   0.1>). Evaluate every counted T.gates row in the inline table below against
+   thermal_rms_jy.
+3. Input fixes (retry image-stage, <= 3 input-fix retries within stage="image"
+   try <= 5):
    - edge_pb_max >= 0.02 OR fov < extent + 4.0 * pb_fwhm(nu_low, D_min) ->
      phasecenter = mosaic_groups[].bbox_center_j2000 (psfphasecenter =
      central_field_id if central_field_offset_arcmin > 0.5 * (pb_fwhm_arcsec / 60.0))
@@ -368,19 +402,33 @@ Run these five checks in order on Stage 4's delivered target prefix (`<delivered
 4. Non-input T.gates fail OR PNG stripes/rings/negative bowls -> MANDATORY
    Read({orch}/noise-ladder.md) and execute N0--N7. Do not rerun image-stage
    for deconvolution gates.
-5. Report: failing rows, T.report numbers, detection label, and png_reviewed
-   (Read(<delivered>.png) when vision is available; beam_major_arcsec and
-   peak_jy are not_checked unless handoff gives expected beam).
+5. Report: failing rows, inline T.report numbers below, detection label,
+   peeled_ms_path (when != 'none'), and png_reviewed (Read(<delivered>.png)
+   when vision is available; beam_major_arcsec and peak_jy are not_checked
+   unless handoff gives expected beam).
 ```
+
+Inline Stage 4 `T.gates` (counted) and `T.report` (reported only) summary (aligned verbatim with `11-imaging.md`):
+
+| Category | Metric (`ms_image_stats` / `stage_log.jsonl`) | Pass rule | On fail |
+|---|---|---|---|
+| Hygiene (input) | `converged`, `stopcode`, delivered prefix | `converged == True` (`stopcode in (2, 8)`), masked pass, rejected files in `{workdir}/rejected/` | `stopcode=7` -> `stop_ask_user`; `1/5/6` or crash -> input-fix retry |
+| Geometry / FOV (input) | `edge_pb_max`, `imsize * cell` vs `extent + 4.0 * pb_fwhm(nu_low, D_min)` | `edge_pb_max < 0.02` AND `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)` (`4.0 * pb_fwhm` single pointing) | input-fix retry (Step 3 above) |
+| Nyquist sampling (input) | `pixels_per_beam_minor` | `>= 2.5` (prefer `>= 3.0`) | input-fix retry (finer `cell`) |
+| `.model` positivity (non-input, Stokes I) | `model_neg_to_pos_flux_ratio` | `< 0.25` (fail `>= 0.25`; skipped when `UNAVAILABLE` on `stokes='IQUV'`) | `noise-ladder.md` (`N0`--`N7`) |
+| Deconvolution residuals (non-input) | `residual_out_mask_peak_snr`, `residual_in_mask_peak_snr`, `residual_in_to_out_rms_ratio`, `residual_in_model_rms_ratio` | `< 5.0`, `< 3.5`, `< 1.5`, `< 1.5` | `noise-ladder.md` (`N0`--`N7`) |
+| Thermal noise floor (non-input) | `sigma_res` (`residual_out_mask_rms_jy`, else `residual_rms_jy`) vs `thermal_rms_jy` | `sigma_res <= 2 * thermal_rms_jy` (skip when `thermal_rms_jy` is `null`/`UNAVAILABLE`; record `thermal_rms_jy: not_checked (UNAVAILABLE)` in caveats) | `noise-ladder.md` (`N0`--`N7`) |
+| Flat-noise negative bowl (non-input, Stokes I) | `flat_noise_min_jy`, `flat_noise_peak_jy`, `sigma_res` | `abs(min(0, flat_noise_min_jy)) <= max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)` (fail `>`; skip when ANY of `flat_noise_min_jy`, `flat_noise_peak_jy`, or `sigma_res` is `null`/`UNAVAILABLE` -- expected on `IQUV`, record `bowl_gate: not_checked (UNAVAILABLE)` in caveats on Stokes I) | `noise-ladder.md` (`N0`--`N7`) |
+| `T.report` (not counted) | `mask_growth_fraction`, `mask_fraction_in_pb`, `residual_dynamic_range`, `dynamic_range`, `detection`, `beam_major_arcsec`, `peak_jy`, `negative_to_peak_ratio`, `flat_noise_min_jy`, `flat_noise_peak_jy`, `residual_outer_pb_peak_*`, `model_neg_to_pos_peak_ratio`, `model_neg_pixel_fraction`, `model_outer_pb_flux_frac`, `peeled_ms_path` | report always | none |
 
 ### 4b. postcal (`13-postcal-rfi-flagging.md` Postcal algorithm & Thresholds)
 
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
-| rflag ran on continuum SPWs of targets (`<= 2` rounds, `T.rflag` / `T.done`) | handoff `status`, `scripts` (`.rc` 0), `surviving_spws:` line, and `ms_workflow_status({ms}, workdir)` (`"rflag" in stages_completed` and `{ms}` in `products_recorded.rflag` when `rflag` ran) | rc 0, `<= 2` cumulative `rflag` rounds on continuum SPWs only (line/maser SPWs exempt), whole-SPW CASA syntax (`2,3,4,5`, `0~15`, or `""` only when input `spw` was `""` and all survived -- never `all`) | `status == "stopped"` with `surviving_spws == "none"` or after `2` rounds -> `stop_ask_user` (never call `ms_spw_amp_severity(spw="none")`); non-zero `.rc` or malformed `surviving_spws:` -> retry (`<= 2` cumulative rounds) |
-| Flagged fraction before/after (`T.flag_warn`) | stage handoff `ms_flag_summary` numbers | report it (note any `T.flag_warn` alert) | none |
-| Surviving continuum SPWs clean (`T.spectrum`) | `ms_spw_amp_severity({ms}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws>, workdir=workdir)` (skip if `surviving_spws == "none"`) | `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`spw_noise_density_ratio` / `spw_rms_ratio` secondary only) | if `< 2` cumulative `rflag` rounds ran, retry once (`timedevscale=4.0, freqdevscale=4.0, max_rounds: 1, force_rflag: true`) on continuum SPWs; else `stop_ask_user` (never destructively flag whole SPWs or drop line/maser SPWs) |
-| No time burst left (`T.time_outlier`) | `ms_vis_amp_time_stats({ms}, field=<targets>, spw=<surviving_spws>, datacolumn='CORRECTED_DATA', top_k=5)` `top_outliers[]` with `npts >= 0.25 * median_npts` (skip if `surviving_spws == "none"`) | `ratio_to_median < 2.0` | same as the `T.spectrum` row |
+| rflag ran on continuum SPWs of targets (`<= 2` rounds, `T.rflag` / `T.done`) | handoff `status`, `scripts` (`.rc` 0), `surviving_spws:` line, and `ms_workflow_status({TARGET_VIS}, workdir)` (`"rflag" in stages_completed` and `{TARGET_VIS}` in `products_recorded.rflag` when `rflag` ran) | rc 0, `<= 2` cumulative `rflag` rounds on continuum SPWs only (line/maser SPWs exempt), whole-SPW CASA syntax (`2,3,4,5`, `0~15`, or `""` only when input `spw` was `""` and all survived -- never `all`) | `status == "stopped"` with `surviving_spws == "none"` or after `2` rounds -> `stop_ask_user` (never call `ms_spw_amp_severity(spw="none")`); non-zero `.rc` or malformed `surviving_spws:` -> retry (`<= 2` cumulative rounds) |
+| Flagged fraction before/after (`T.flag_warn`) | stage handoff `ms_flag_summary` numbers | report before/after fractions and deltas; emit prominent `T.flag_warn` caveat (citing `{FLAG_VER_1}`) if after-rflag `total_flag_fraction >= 0.90` OR any continuum SPW that passed per-SPW `T.spectrum` before `rflag` (`chan_diff_std_over_mad < 1.8` and `chan_diff_gt10sigma_frac < 0.001`) increased `flag_fraction` by `> 0.50` | none |
+| Surviving continuum SPWs clean (`T.spectrum`) | `ms_spw_amp_severity({TARGET_VIS}, datacolumn='CORRECTED_DATA', field=<targets>, spw=<surviving_spws>, workdir=workdir)` (skip if `surviving_spws == "none"`) | `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`spw_noise_density_ratio` / `spw_rms_ratio` secondary only) | if `< 2` cumulative `rflag` rounds ran, retry once (`timedevscale=4.0, freqdevscale=4.0, max_rounds: 1, force_rflag: true`) on continuum SPWs; else `stop_ask_user` (never destructively flag whole SPWs or drop line/maser SPWs) |
+| No time burst left (`T.time_outlier`) | `ms_vis_amp_time_stats({TARGET_VIS}, field=<targets>, spw=<surviving_spws>, datacolumn='CORRECTED_DATA', top_k=5)` `top_outliers[]` with `npts >= 0.25 * median_npts` (skip if `surviving_spws == "none"`) | `ratio_to_median < 2.0` | same as the `T.spectrum` row |
 
 ### 5. selfcal (`12-selfcal.md` Selfcal algorithm & Thresholds)
 
@@ -393,7 +441,7 @@ When verified, accept Stage 4's prefix (do **not** retry). With `stokes=IQUV`, a
 | Check | Tool, field | Pass | On fail |
 |---|---|---|---|
 | Selfcal image measures (`T.converge` / `T.done`) | `ms_image_stats(<prefix>_sc1.image.pbcor` or `.tt0` variant, `pb_level)` (skip on verified clean stop / rollback) | status ok (`converged == True`) | crash / incomplete -> retry; verified rollback -> accept rollback (no retry) |
-| `dynamic_range` change (`T.improve`) | `ms_image_stats`, both images (skip on verified clean stop / rollback) | report `dr_change_pct`, `residual_dynamic_range`, `negative_to_peak_ratio`, `model_neg_to_pos_flux_ratio` | `0..10%`: negligible, proceed; `>= 10%`: recommend more rounds to user (one pass only), proceed; `<= 0%` or bowl/positivity violated without verified rollback: `stop_ask_user` pointing at `pcal1.g` (never run Stage 6 on unrolled-back diverged `CORRECTED_DATA`) |
+| `dynamic_range` change (`T.improve`) | `ms_image_stats`, both images (skip on verified clean stop / rollback) | report `dr_change_pct`, `residual_dynamic_range`, `negative_to_peak_ratio`, `flat_noise_min_jy`, `flat_noise_peak_jy`, `model_neg_to_pos_flux_ratio` (if any of `flat_noise_min_jy`, `flat_noise_peak_jy`, or `sigma_res` is `null`/`UNAVAILABLE`, record `bowl_gate: not_checked (UNAVAILABLE)` in caveats) | `0..10%`: negligible, proceed; `>= 10%`: recommend more rounds to user (one pass only), proceed; `<= 0%`, `model_neg_to_pos_flux_ratio >= 0.25`, or (when all three non-null) `abs(min(0, flat_noise_min_jy)) > max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)` without verified rollback: `stop_ask_user` pointing at `pcal1.g` (never run Stage 6 on unrolled-back diverged `CORRECTED_DATA`) |
 
 ### 6. image, IQUV continuum (`stokes=IQUV` only)
 
@@ -408,7 +456,7 @@ Call `ms_record_stage_decision` (`ms-create_ms_record_stage_decision` in OpenCod
 ```python
 ms_record_stage_decision(
     seq=1,                                # increments across all stage attempts
-    stage="precal",                       # use "image_iquv" for Stage 6
+    stage="precal",                       # use "image_cal_check" for Check A, "image_iquv" for Stage 6
     try=1,                                # 1..5 per stage
     workdir="<workdir>",
     decision="next",                      # "next" | "retry" | "stop_ask_user"

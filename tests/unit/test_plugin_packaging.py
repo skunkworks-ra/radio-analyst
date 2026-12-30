@@ -456,7 +456,7 @@ def test_opencode_json_timeout_is_600s():
 
 
 def test_orchestrator_agents_sync_with_skill_grants():
-    """Root orchestrate agents (Claude Code + OpenCode) enforce the exact 16-tool whitelist."""
+    """Root orchestrate agents (Claude Code + OpenCode) enforce the exact 19-tool MCP whitelist."""
     expected_agent_files = sorted([f"{s}-stage.md" for s in STAGES] + ["orchestrate.md"])
     assert sorted(p.name for p in (REPO_ROOT / "agents").glob("*.md")) == expected_agent_files
     assert (
@@ -487,8 +487,9 @@ def test_orchestrator_agents_sync_with_skill_grants():
         for t in skill_tools
         if (m := _ORCH_TOOL_RE.match(t)) is not None
     )
-    assert len(want_mcp) == 18
-    assert sum(1 for t in want_mcp if t.startswith("ms-inspect_")) == 16
+    assert len(want_mcp) == 19
+    assert sum(1 for t in want_mcp if t.startswith("ms-inspect_")) == 17
+    assert "ms-inspect_ms_antenna_list" in want_mcp
     assert [t for t in want_mcp if not t.startswith("ms-inspect_")] == [
         "ms-create_ms_record_stage_decision",
         "ms-create_ms_report",

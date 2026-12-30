@@ -66,10 +66,13 @@ def load_antenna_config(filepath: str) -> dict:
     with open(filepath) as f:
         for line in f:
             s = line.strip()
-            if s.startswith("# observatory="):
-                observatory = s.split("=", 1)[1].strip()
-            elif s.startswith("# coordsys="):
-                coordsys = _normalize_coordsys(s.split("=", 1)[1])
+            if s.startswith("#") and "=" in s:
+                key, val = s.lstrip("#").split("=", 1)
+                key = key.strip().lower()
+                if key == "observatory":
+                    observatory = val.strip()
+                elif key == "coordsys":
+                    coordsys = _normalize_coordsys(val)
             elif s and not s.startswith("#"):
                 p = s.split()
                 x.append(float(p[0])); y.append(float(p[1])); z.append(float(p[2]))
@@ -133,12 +136,23 @@ sm.setnoise(mode="simplenoise", simplenoise=NOISE_SIGMA)
 sm.corrupt()
 sm.close()
 
-# --- Quick check ---
+# --- Quick check (per DATA_DESC_ID; safe on variable-shape multi-SPW MSs) ---
 tb = table()
 tb.open(MS_PATH)
-n_rows = tb.nrows()
-med_amp = float(np.median(np.abs(tb.getcol("DATA"))))
-tb.close()
+try:
+    n_rows = tb.nrows()
+    amps = []
+    ddids = sorted(set(int(x) for x in tb.getcol("DATA_DESC_ID"))) if n_rows > 0 else []
+    for ddid in ddids:
+        sub = tb.query(f"DATA_DESC_ID == {ddid}")
+        try:
+            if sub.nrows() > 0:
+                amps.append(np.abs(sub.getcol("DATA")).ravel())
+        finally:
+            sub.close()
+finally:
+    tb.close()
+med_amp = float(np.median(np.concatenate(amps))) if amps else 0.0
 print(f"Created {MS_PATH}: {n_rows} rows, median |DATA| = {med_amp:.4f} Jy")
 ```
 
@@ -150,7 +164,7 @@ Fix: use `usehourangle=False` with `referencetime` at `00:00:00 UTC` and compute
 
 ```python
 import astropy.units as u
-from astropy.coordinates import EarthLocation, SkyCoord
+from astropy.coordinates import EarthLocation
 from astropy.time import Time
 
 def utc_transit_hours(ra_deg: float, obs_lon_deg: float, ref_iso: str) -> float:
@@ -187,4 +201,6 @@ def utc_transit_hours(ra_deg: float, obs_lon_deg: float, ref_iso: str) -> float:
 | Omitting `sm.setauto(autocorrwt=0.0)` / `sm.setlimits(...)` | Writes unwanted `WEIGHT=1` autocorrelations and drops elevation/shadow cutoffs | Always call `sm.setlimits(shadowlimit=0.001, elevationlimit="8deg")` and `sm.setauto(autocorrwt=0.0)` in Stage 1 before `sm.settimes`. |
 | `usehourangle=True` with RAs `> 1 h` apart | Second source observed at wrong HA / below horizon | Switch to `usehourangle=False` with per-source UTC transit offsets. |
 | Missing `state_obs_mode` on `sm.observe` | All scans default to `OBSERVE_TARGET.ON_SOURCE` | Pass `state_obs_mode` (`CALIBRATE_FLUX#ON_SOURCE`, `CALIBRATE_BANDPASS#ON_SOURCE`, `CALIBRATE_PHASE#ON_SOURCE`, `OBSERVE_TARGET#ON_SOURCE`). |
-| `myms.putdata(rec)` when `rec` includes `antenna1`/`antenna2`, or omitting `adddefaultsortcolumns=False` | Risks error/unintended column write and iterates row-by-row instead of per-baseline | Use `myms.iterinit(columns=["ANTENNA1", "ANTENNA2"], adddefaultsortcolumns=False)` and pass only writable columns (`{"data": ..., "sigma": ..., "weight": ...}`) to `myms.putdata`. |
+| Whole-table `tb.getcol("DATA")` on variable-shape multi-SPW MSs, or omitting `"DATA_DESC_ID"` in `myms.iterinit` | `SIGABRT` heap corruption or silent truncation of SPW 1+ | Always iterate per `DATA_DESC_ID` (`tb.open(msname, nomodify=False)` -> `sub = tb.query(f"DATA_DESC_ID == {ddid}")` with `try/finally: sub.close()`). |
+| Table-level edits to `DATA` when `sm.corrupt()` does not follow | Leaves `CORRECTED_DATA` stale (zeros or pre-edit visibilities) | Mirror `DATA -> CORRECTED_DATA` whenever `"CORRECTED_DATA" in tb.colnames()`. |
+| `vp.setpbairy(telescope="MeerKAT", ...)` | `SEVERE` error; `sm.predict()` returns `False` | Call `vp.reset()`, `vp.setpbairy(telescope="OTHER", othertelescope="MeerKAT", ...)`, `vp.saveastable(vp_table)`, `vp.done()`, and `sm.setvp(dovp=True, vptable=vp_table)`. |

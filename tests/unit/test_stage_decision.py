@@ -296,3 +296,206 @@ class TestAuditHookToolCallEnrichment:
         assert r2["stage"] == "calibrate"
         assert r2["handoff"] == "STAGE HANDOFF: calibrate\nstatus: completed"
         assert r2["agent_id"] == "ses_cal_1"
+
+    def test_accepts_image_cal_check_stage_and_correlates_without_bleed(self, tmp_path):
+        """image_cal_check records cleanly and audit_hook maps each image-stage window 1:1."""
+        wd = tmp_path / "work_cal_check"
+        wd.mkdir()
+
+        # Pydantic input + stage_decision.run both accept stage="image_cal_check".
+        validated = server.RecordStageDecisionInput.model_validate(
+            {
+                "seq": 2,
+                "stage": "image_cal_check",
+                "try": 1,
+                "workdir": str(wd),
+                "decision": "next",
+                "deciding_metric": "residual_rms_jy = 0.03 vs max(0.0002, 10.0/100)",
+                "reason": "Check A calibrator snapshot DR-limited pass.",
+            }
+        )
+        assert validated.stage == "image_cal_check"
+        assert (
+            "image_cal_check" in server.RecordStageDecisionInput.model_fields["stage"].description
+        )
+
+        res = stage_decision.run(
+            seq=2,
+            stage="image_cal_check",
+            attempt=1,
+            workdir=str(wd),
+            decision="next",
+            deciding_metric="residual_rms_jy = 0.03 vs max(0.0002, 10.0/100)",
+            reason="Check A calibrator snapshot DR-limited pass.",
+        )
+        assert res["status"] == "ok"
+        assert (
+            Path(res["data"]["record_path"]["value"])
+            == wd / "orchestrator" / "02_image_cal_check_try1.json"
+        )
+
+        def _msg(mid: str, parts: list[dict]) -> dict:
+            return {"info": {"id": mid, "role": "assistant"}, "parts": parts}
+
+        def _task_part(call_id: str, prompt: str, output: str, ses_id: str) -> dict:
+            return {
+                "type": "tool",
+                "callID": call_id,
+                "tool": "task",
+                "state": {
+                    "input": {"subagent_type": "image-stage", "prompt": prompt},
+                    "output": output,
+                    "metadata": {"sessionId": ses_id},
+                },
+            }
+
+        def _check_part(call_id: str, image_path: str) -> dict:
+            return {
+                "type": "tool",
+                "callID": call_id,
+                "tool": "ms-inspect_ms_image_stats",
+                "state": {
+                    "input": {"image_path": image_path},
+                    "output": json.dumps({"residual_rms_jy": 0.001}),
+                    "metadata": {},
+                },
+            }
+
+        def _dec_part(call_id: str, seq: int, stage: str, attempt: int, reason: str) -> dict:
+            return {
+                "type": "tool",
+                "callID": call_id,
+                "tool": "ms-create_ms_record_stage_decision",
+                "state": {
+                    "input": {
+                        "params": {
+                            "seq": seq,
+                            "stage": stage,
+                            "try": attempt,
+                            "workdir": str(wd),
+                            "decision": "next",
+                            "deciding_metric": f"metric_{seq}",
+                            "reason": reason,
+                            "debug_directive": None,
+                            "png_reviewed": None,
+                        }
+                    },
+                    "output": json.dumps({"status": "ok"}),
+                    "metadata": {},
+                },
+            }
+
+        doc = {
+            "info": {"id": "ses_root"},
+            "messages": [
+                _msg(
+                    "m1",
+                    [
+                        _task_part(
+                            "c1",
+                            f"/data/obs.ms workdir={wd} stokes: I",
+                            "HANDOFF img1",
+                            "ses_img_1",
+                        )
+                    ],
+                ),
+                _msg("m2", [_check_part("ck1", f"{wd}/target_ms.image.pbcor")]),
+                _msg("m3", [_dec_part("d1", 1, "image", 1, "Advance to Check A.")]),
+                _msg(
+                    "m4",
+                    [
+                        _task_part(
+                            "c2",
+                            f"/data/obs.ms workdir={wd} field: J1234 passes: 1",
+                            "HANDOFF cal_noise",
+                            "ses_cal_check",
+                        )
+                    ],
+                ),
+                _msg("m5", [_check_part("ck2", f"{wd}/cal_noise.image.pbcor")]),
+                _msg(
+                    "m6",
+                    [_dec_part("d2", 2, "image_cal_check", 1, "Check A passed; route to Check D.")],
+                ),
+                _msg(
+                    "m7",
+                    [
+                        _task_part(
+                            "c3",
+                            f"/data/obs.ms workdir={wd} imagename: target_rflag",
+                            "HANDOFF rflag",
+                            "ses_img_2",
+                        )
+                    ],
+                ),
+                _msg("m8", [_check_part("ck3", f"{wd}/target_rflag.image.pbcor")]),
+                _msg("m9", [_dec_part("d3", 3, "image", 2, "Check D target_rflag clean.")]),
+                _msg(
+                    "m10",
+                    [
+                        _task_part(
+                            "c4",
+                            f"/data/obs.ms workdir={wd} stokes: IQUV",
+                            "HANDOFF iquv",
+                            "ses_img_iquv",
+                        )
+                    ],
+                ),
+                _msg("m11", [_check_part("ck4", f"{wd}/target_rflag_iquv.image.pbcor")]),
+                _msg("m12", [_dec_part("d4", 4, "image_iquv", 1, "Stage 6 IQUV verified.")]),
+            ],
+        }
+        export_file = tmp_path / "cal_check_session.json"
+        export_file.write_text(json.dumps(doc, indent=2))
+
+        written = audit_hook.build_audit_records_from_transcript(export_file)
+        assert [p.name for p in written] == [
+            "01_image_try1.json",
+            "02_image_cal_check_try1.json",
+            "03_image_try2.json",
+            "04_image_iquv_try1.json",
+        ]
+
+        expected = [
+            (
+                "01_image_try1.json",
+                "image",
+                1,
+                "ses_img_1",
+                "HANDOFF img1",
+                f"{wd}/target_ms.image.pbcor",
+            ),
+            (
+                "02_image_cal_check_try1.json",
+                "image_cal_check",
+                1,
+                "ses_cal_check",
+                "HANDOFF cal_noise",
+                f"{wd}/cal_noise.image.pbcor",
+            ),
+            (
+                "03_image_try2.json",
+                "image",
+                2,
+                "ses_img_2",
+                "HANDOFF rflag",
+                f"{wd}/target_rflag.image.pbcor",
+            ),
+            (
+                "04_image_iquv_try1.json",
+                "image_iquv",
+                1,
+                "ses_img_iquv",
+                "HANDOFF iquv",
+                f"{wd}/target_rflag_iquv.image.pbcor",
+            ),
+        ]
+        for fname, stage_name, attempt, ses_id, handoff, img_path in expected:
+            rec = json.loads((wd / "orchestrator" / fname).read_text())
+            assert rec["stage"] == stage_name
+            assert rec["attempt"] == attempt
+            assert rec["agent_id"] == ses_id
+            assert rec["handoff"] == handoff
+            assert "aux_runs" not in rec
+            assert len(rec["checks"]) == 1
+            assert rec["checks"][0]["tool_args"]["image_path"] == img_path

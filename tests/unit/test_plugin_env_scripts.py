@@ -809,3 +809,248 @@ def test_launcher_serves_a_build_that_finishes_during_the_wait(tmp_path, plugin_
     )
     assert "served" in proc.stderr, proc.stderr
     assert "build failed" not in proc.stderr
+
+
+# --- run-step.sh validation, isolation, and timeouts ----------------------
+
+
+def test_run_step_rejects_invalid_python_exe_before_backgrounding(tmp_path: Path):
+    script = tmp_path / "step.py"
+    script.write_text("print('should not run')\n")
+
+    non_exec = tmp_path / "not_executable"
+    non_exec.write_text("#!/bin/sh\necho nope\n")
+    non_exec.chmod(0o644)
+
+    a_dir = tmp_path / "dir_not_python"
+    a_dir.mkdir()
+
+    bad_candidates = [
+        "",
+        str(tmp_path / "missing_python"),
+        str(non_exec),
+        str(a_dir),
+        "definitely_missing_python_cmd_xyz",
+        "eval",  # shell builtin, not an executable file on PATH
+    ]
+    for bad_py in bad_candidates:
+        proc = subprocess.run(
+            ["bash", str(SCRIPTS / "run-step.sh"), bad_py, str(script), "--wait", "2"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 2, (
+            f"bad_py={bad_py!r}: rc={proc.returncode}, out={proc.stdout!r}, err={proc.stderr!r}"
+        )
+        assert "status=error" in proc.stderr, f"bad_py={bad_py!r}: err={proc.stderr!r}"
+        assert not (tmp_path / "step.py.pid").exists()
+        assert not (tmp_path / "step.py.log").exists()
+        assert not (tmp_path / "step.py.rc").exists()
+
+
+def test_run_step_rejects_invalid_option_values_and_env(tmp_path: Path):
+    import sys
+
+    script = tmp_path / "step.py"
+    script.write_text("print('ok')\n")
+
+    bad_cli_args = [
+        ["--wait"],
+        ["--wait", "abc"],
+        ["--interval", "0"],
+        ["--interval", "0.0"],
+        ["--interval", "-1"],
+        ["--max-wall-s", "-5"],
+        ["--stall-s", "nope"],
+        ["--bogus-flag"],
+    ]
+    for extra in bad_cli_args:
+        proc = subprocess.run(
+            ["bash", str(SCRIPTS / "run-step.sh"), sys.executable, str(script), *extra],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 2, f"extra={extra}: rc={proc.returncode}, err={proc.stderr!r}"
+        assert "status=error" in proc.stderr
+
+    for env_var in ("RA_RUN_STEP_MAX_WALL_S", "RA_RUN_STEP_STALL_S"):
+        env = dict(os.environ, **{env_var: "bad"})
+        proc = subprocess.run(
+            ["bash", str(SCRIPTS / "run-step.sh"), sys.executable, str(script), "--wait", "2"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 2, f"{env_var}: rc={proc.returncode}, err={proc.stderr!r}"
+        assert "status=error" in proc.stderr
+
+
+def test_run_step_max_wall_s_kills_process_group_and_trapping_grandchild(tmp_path: Path):
+    import sys
+
+    gc_pid_file = tmp_path / "grandchild.pid"
+    script = tmp_path / "noisy_with_grandchild.py"
+    script.write_text(
+        f"import subprocess, sys, time\n"
+        f"from pathlib import Path\n"
+        f"gc = subprocess.Popen([\n"
+        f"    sys.executable, '-c',\n"
+        f"    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)',\n"
+        f"])\n"
+        f"Path({str(gc_pid_file)!r}).write_text(str(gc.pid))\n"
+        f"for i in range(200):\n"
+        f"    print(f'tick {{i}}', flush=True)\n"
+        f"    time.sleep(0.15)\n"
+    )
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS / "run-step.sh"),
+            sys.executable,
+            str(script),
+            "--wait",
+            "15",
+            "--interval",
+            "0.2",
+            "--max-wall-s",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    assert "status=timeout" in proc.stdout
+    assert "max_wall_s=2" in proc.stdout
+    assert not (tmp_path / "noisy_with_grandchild.py.pid").exists()
+    assert not (tmp_path / "noisy_with_grandchild.py.rc").exists()
+
+    assert gc_pid_file.is_file()
+    gc_pid = int(gc_pid_file.read_text().strip())
+    # Grandchild trapped SIGTERM, so it must have been killed via SIGKILL to the process group.
+    with pytest.raises(ProcessLookupError):
+        os.kill(gc_pid, 0)
+
+
+def test_run_step_max_wall_s_env_var(tmp_path: Path):
+    import sys
+
+    script = tmp_path / "env_timeout.py"
+    script.write_text(
+        "import time\n"
+        "for i in range(100):\n"
+        "    print(f'work {i}', flush=True)\n"
+        "    time.sleep(0.2)\n"
+    )
+    env = dict(os.environ, RA_RUN_STEP_MAX_WALL_S="2")
+    proc = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS / "run-step.sh"),
+            sys.executable,
+            str(script),
+            "--wait",
+            "15",
+            "--interval",
+            "0.2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    assert "status=timeout" in proc.stdout
+    assert not (tmp_path / "env_timeout.py.pid").exists()
+
+
+def test_run_step_stall_s_kills_silent_script_and_allows_active_script(tmp_path: Path):
+    import sys
+
+    silent_script = tmp_path / "silent_hang.py"
+    silent_script.write_text("import time\nprint('starting', flush=True)\ntime.sleep(60)\n")
+    proc_silent = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS / "run-step.sh"),
+            sys.executable,
+            str(silent_script),
+            "--wait",
+            "15",
+            "--interval",
+            "0.2",
+            "--stall-s",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc_silent.returncode == 124, proc_silent.stdout + proc_silent.stderr
+    assert "status=stalled" in proc_silent.stdout
+    assert "max_stall_s=2" in proc_silent.stdout
+    assert not (tmp_path / "silent_hang.py.pid").exists()
+
+    active_script = tmp_path / "active_work.py"
+    active_script.write_text(
+        "import time\n"
+        "for i in range(8):\n"
+        "    print(f'progress {i}', flush=True)\n"
+        "    time.sleep(0.35)\n"
+        "print('all done', flush=True)\n"
+    )
+    env = dict(os.environ, RA_RUN_STEP_STALL_S="2")
+    proc_active = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS / "run-step.sh"),
+            sys.executable,
+            str(active_script),
+            "--wait",
+            "15",
+            "--interval",
+            "0.2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc_active.returncode == 0, proc_active.stdout + proc_active.stderr
+    assert "status=done rc=0" in proc_active.stdout
+    assert "all done" in proc_active.stdout
+
+
+def test_run_step_preserves_pythonpath_and_insulates_setsid_bootstrapper(tmp_path: Path):
+    import sys
+
+    site = tmp_path / "extra_site"
+    site.mkdir()
+    (site / "ra_test_site_mod.py").write_text("MARKER = 'loaded_from_pythonpath'\n")
+
+    # Hostile os.py in caller CWD must not break the -I setsid bootstrapper on macOS.
+    hostile_cwd = tmp_path / "hostile_cwd"
+    hostile_cwd.mkdir()
+    (hostile_cwd / "os.py").write_text("raise RuntimeError('cwd os.py should not be imported')\n")
+
+    work = tmp_path / "work"
+    work.mkdir()
+    script = work / "uses_pythonpath.py"
+    script.write_text("import ra_test_site_mod\nprint(ra_test_site_mod.MARKER, flush=True)\n")
+
+    env = dict(os.environ, PYTHONPATH=str(site))
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "run-step.sh"), sys.executable, str(script), "--wait", "10"],
+        cwd=str(hostile_cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "status=done rc=0" in proc.stdout
+    assert "loaded_from_pythonpath" in proc.stdout

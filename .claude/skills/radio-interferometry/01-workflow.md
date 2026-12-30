@@ -81,9 +81,10 @@ I5.  Spectral windows and frequency coverage (Step 1.5):
 
 I6.  Correlator polarization setup (Step 1.6):
      - Call ms_correlator_config(ms_path).
-     - Record polarization_basis (circular vs linear), full_stokes (if False,
-       only parallel hands RR+LL / XX+YY exist -- full polcal/IQUV impossible),
-       and cross-check dump_time_s against I3 integration_s.
+     - Record polarization_basis (circular vs linear), check full_stokes
+       against T.pol (if False, only parallel hands RR+LL / XX+YY exist --
+       full polcal/IQUV impossible), and cross-check dump_time_s against I3
+       integration_s.
      - Proceed to Phase 2 (01b-workflow-phase2.md I7--I12).
 ```
 

@@ -19,7 +19,7 @@ the entire calibration chain.
 ## Flux density standards
 
 ### Perley-Butler 2017 (VLA default)
-Applies to: VLA (`0.05--50 GHz`), uGMRT (northern standards)
+Applies to: VLA (`0.05--50 GHz` overall; per-source bounds in `util/calibrators.py` apply, e.g. `3C138` starts at `0.2 GHz` and extended sources carry narrower upper bounds), uGMRT (northern standards)
 Sources: 3C286, 3C48, 3C138, 3C147, CasA, CygA, TauA, VirA
 Scale: tied to Baars et al. 1977, updated with VLA monitoring data
 CASA standard name: `Perley-Butler 2017` (resolved automatically by `ms_setjy`)
@@ -45,13 +45,16 @@ A resolved calibrator treated as a point source will produce:
 
 ### When to worry
 
-The catalogue in `util/calibrators.py` stores safe UV ranges per band.
-If `ms_baseline_lengths` shows the maximum baseline exceeds the safe range,
-`ms_field_list` will issue a `CALIBRATOR_RESOLVED_WARNING`.
+The catalogue in `util/calibrators.py` stores safe UV ranges per band, and
+`ms_field_list` checks resolved status against both `util/calibrators.py`
+(`resolved_source == True`, `COMPLETE`) and the VLA calibrator list
+(`resolved_source == True`, `INFERRED`, with a warning naming `uvrange='...'`
+or flagging the source unusable). `ms_setjy` also emits a warning when a
+catalogued flux calibrator has `resolved=True` ("is resolved on long baselines").
 
-**When you see this warning:**
-1. Always run `ms_setjy(ms_path=..., workdir=..., usescratch=True, execute=False)` without passing `standard=` or `model=` -- `ms_setjy` automatically applies CASA's bundled component model and standard for catalogued sources (`10-precal-workflow.md` `P7`), or flags `skipped_no_standard` / `skipped_fields` when `manual_flux` is needed.
-2. Pass the `uvrange` from the `ms_field_list` warning to every solve on that field: `ms_initial_bandpass` (`10-precal-workflow.md` `P8a`), then `ms_gaincal` and `ms_bandpass` (`07-calibration-execution.md` `C2a`). When a solve has several calibrators, pass it as `uvrange_by_field` so the others keep all baselines.
+**When a calibrator is resolved or carries a `uvrange` warning:**
+1. Run `ms_setjy(ms_path=..., workdir=..., usescratch=True, execute=False)` without passing `standard=` -- `ms_setjy` resolves each field's flux standard from its observing frequency (`10-precal-workflow.md` `P7`), or reports `skipped_no_standard` / `skipped_fields` when `manual_flux` is needed. **Important:** `ms_setjy` writes a point-source flux model (`model=''` in CASA `setjy`); it does **not** automatically load CASA's bundled component models for extended sources.
+2. Restrict baselines using the `uvrange` from the `ms_field_list` warning (or `ms_phase_cal_lookup` `band.uvmin_kl`/`band.uvmax_kl`): pass `uvrange='...'` on single-field solves (`ms_initial_bandpass`, `G0`, `K`, `ms_bandpass`), and pass `uvrange_by_field={<field>: '...'}` on multi-calibrator `ms_gaincal` (`gain.G`, `07-calibration-execution.md` `C2a`) so point-source calibrators in the same call keep all baselines. If baselines exceed the safe UV limit for a heavily resolved source (`CasA`, `CygA`, `TauA`, `VirA`) with no usable `uvrange`, prefer an unresolved calibrator or escalate for a component model.
 3. Never call raw CASA `setjy` in bash (Tool Authority).
 
 ### Source-specific resolved calibrator notes
@@ -97,25 +100,26 @@ They are used for:
 observed as the flux/bandpass calibrator. When it is the only well-characterised
 calibrator in the observation, it can also serve as a position-angle calibrator.
 
-**Key properties (Perley & Butler 2013):**
-- Pol fraction rises from ~1.5% at 2.565 GHz to ~5.4% at 8.435 GHz
-- PA at S-band: negative, ranging from −112.9° (2.565 GHz) to −63.4° (8.435 GHz)
-- L-band nodes (< 2.0 GHz): PA is undefined due to Faraday rotation wrapping —
+**Key properties (NRAO VLA Observing Guide `3c48_2019` epoch in `util/pol_calibrators.py`):**
+- Pol fraction rises from ~1.55% at 2.565 GHz to ~5.43% at 8.435 GHz
+- PA at S-band: negative, ranging from −112.89° (2.565 GHz) to −63.38° (8.435 GHz)
+- L-band nodes (< 2.0 GHz, specifically `< 2.565 GHz`): PA is undefined (`pol_angle_deg=None`) due to Faraday rotation wrapping —
   do NOT include these frequencies in the polindex/polangle fit
-- Recommended pol_freq_range_ghz for S-band: (2.0, 9.0) — includes 14 nodes with
-  well-defined PA, excludes the three RM-wrapped L-band nodes
+- Explicit override range `(2.0, 9.0)` GHz covers 5 nodes (`2.565--8.435 GHz`; 14 total nodes with well-defined PA span `2.565--48.064 GHz`), excluding the three RM-wrapped L-band nodes. By default `ms_setjy_polcal` auto-brackets the observed band from `SPECTRAL_WINDOW`, so omit `pol_freq_range_*_ghz` unless overriding.
 
 **Setting the model with ms_setjy_polcal:**
 ```
 ms_setjy_polcal(
     ms_path=..., field='3C48', workdir=...,
-    reffreq_ghz=3.0,             # S-band centre
-    pol_freq_range_lo_ghz=2.0,
+    reffreq_ghz=3.0,             # optional; defaults to observed band centre
+    pol_freq_range_lo_ghz=2.0,   # optional explicit override
     pol_freq_range_hi_ghz=9.0,
 )
 ```
-This calls `fit_from_catalogue("3C48", ...)` and writes `setjy_polcal.py` using
-`standard='manual'` with the fitted polynomial coefficients.
+This calls `fit_pol_terms_from_catalogue("3C48", ...)` for `polindex`/`polangle`,
+probes CASA `Perley-Butler 2017` at run time for Stokes I (`flux@reffreq` + `spix`),
+and writes `setjy_polcal.py` using `standard='manual'` with the fitted polynomial
+coefficients.
 
 ### PKS1934-638 (MeerKAT)
 Unpolarised to < 0.2%. Do NOT use for polarisation angle calibration.
@@ -157,8 +161,11 @@ accessible via `ms_phase_cal_lookup`. Use it to:
    against the catalog. A match within 0.5° with pos_accuracy A or B is reliable.
 2. **Check viability at your band and array config** — quality codes P/S are
    usable; W is phase-only; X means do not use.
-3. **Get UV limits** — if `uvmax_kl` is set, the source is resolved at long
-   baselines. Pass it as `uvrange='<Nklambda'` to `ms_gaincal` / `ms_bandpass`.
+3. **Get UV limits** — if `band.uvmax_kl` or `band.uvmin_kl` is set, the source is
+   resolved at long or short baselines. Pass the resulting `uvrange` on single-field
+   solves (`ms_initial_bandpass`, `G0`, `K`, `ms_bandpass`), and as
+   `uvrange_by_field={<field>: '...'}` on multi-calibrator `ms_gaincal` (`gain.G`) so
+   point-source calibrators in the same call keep all baselines.
 
 ### Typical call pattern
 
@@ -175,20 +182,26 @@ ms_phase_cal_lookup(
 
 ### Reading the result
 
-- `status=NOT_FOUND` — the field is not a known VLA phase calibrator at this
-  band/config. Check whether it is a target field mislabelled as a calibrator,
-  or a southern-hemisphere source not in the VLA catalog.
-- `quality_at_config='P'` — excellent. Use for phase and amplitude calibration.
-- `quality_at_config='S'` — good. Use for both phase and amplitude calibration
+- `found == False` (`band == None`, `iau_name` `UNAVAILABLE` in `field_flags`) —
+  the field is not a known VLA phase calibrator at this band/config. Check whether
+  it is a target field mislabelled as a calibrator, or a southern-hemisphere source
+  not in the VLA catalog.
+- `band.quality_at_config == 'P'` — excellent. Use for phase and amplitude calibration.
+- `band.quality_at_config == 'S'` — good. Use for both phase and amplitude calibration
   but expect 3–10% closure errors; inspect solutions after `gaincal`.
-- `quality_at_config='W'` — phase-only. Do not use for amplitude calibration
+- `band.quality_at_config == 'W'` — phase-only. Do not use for amplitude calibration
   (`gaincal(calmode='p')` only). `fluxscale` will not give reliable results.
-- `quality_at_config='X'` — do not use. Too resolved or too weak. The source
+- `band.quality_at_config == 'X'` — do not use. Too resolved or too weak. The source
   may still be usable with a component model if one is available.
-- `uvmin_kl` set — confused at short spacings (extended structure). Pass
-  `uvrange='>Nklambda'` to `ms_gaincal` / `ms_bandpass`.
-- `uvmax_kl` set — resolved at long spacings. Pass `uvrange='<Nklambda'`
-  to `ms_gaincal` / `ms_bandpass`. Critical at A-config and X/K/Q bands.
+- `band.uvmin_kl` set — confused at short spacings (extended structure). Pass
+  `uvrange='>Nklambda'` on single-field solves (`ms_initial_bandpass`, `G0`, `K`,
+  `ms_bandpass`) and `uvrange_by_field={<field>: '>Nklambda'}` on multi-calibrator
+  `ms_gaincal` (`gain.G`).
+- `band.uvmax_kl` set — resolved at long spacings. Pass `uvrange='<Nklambda'` on
+  single-field solves (`ms_initial_bandpass`, `G0`, `K`, `ms_bandpass`) and
+  `uvrange_by_field={<field>: '<Nklambda'}` on multi-calibrator `ms_gaincal`
+  (`gain.G`) so point-source calibrators keep all baselines. Critical at A-config
+  and X/K/Q bands.
 
 ### When to call this
 

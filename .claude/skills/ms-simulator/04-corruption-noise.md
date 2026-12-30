@@ -8,7 +8,9 @@ Thermal noise and optional calibration corruptions (`SIM7`).
 C1  Select preset from user request (Presets table below). If Clean -> skip SIM7.
 C2  If bandpass corruption is requested (apply BEFORE thermal noise so additive noise is not scaled by B1*conj(B2)):
       - Do NOT call sm.setbandpass() -- disabled in CASA 6.7 (returns False with SEVERE exception).
-      - Inject per-antenna, per-channel complex bandpass B[ant, chan, receptor] directly onto DATA via casatools.table.
+      - Inject per-antenna, per-channel complex bandpass B[ant, chan, receptor] onto DATA per DATA_DESC_ID
+        via casatools.table (tb.open(..., nomodify=False) + tb.query(f"DATA_DESC_ID == {ddid}")), mirroring
+        DATA -> CORRECTED_DATA when CORRECTED_DATA exists (essential whenever sm.corrupt() does not follow).
 C3  Reopen MS with sm.openfromms(msname) (NEVER sm.open -- that destroys the MS).
 C4  Configure all desired CASA simulator corruptions BEFORE calling sm.corrupt() ONCE:
       1. Thermal noise (sm.setnoise):
@@ -23,8 +25,10 @@ C4  Configure all desired CASA simulator corruptions BEFORE calling sm.corrupt()
       Call sm.corrupt() ONCE, then sm.close().
 C5  If heterogeneous array AND not using tsys-atm:
       - Do NOT call sm.setnoise(mode="simplenoise"); inject per-baseline noise with
-        sigma_bl = sigma_ref * (D_ref^2)/(D1 * D2) via casatools.ms (adddefaultsortcolumns=False),
-        and update SIGMA = sigma_bl and WEIGHT = 1/sigma_bl^2 alongside DATA.
+        sigma_bl = sigma_ref * (D_ref^2)/(D1 * D2) per DATA_DESC_ID via casatools.table
+        (tb.open(..., nomodify=False) + tb.query(f"DATA_DESC_ID == {ddid}")), updating
+        DATA, SIGMA = sigma_bl, WEIGHT = 1/sigma_bl^2, and mirroring DATA -> CORRECTED_DATA
+        when CORRECTED_DATA exists.
 ```
 
 ## Realism presets
@@ -47,18 +51,22 @@ sm.corrupt()
 sm.close()
 ```
 
-Radiometer estimate: `sigma = SEFD / sqrt(2 * delta_nu * t_int)`.
+Radiometer estimate: `sigma = SEFD / sqrt(2 * delta_nu * t_int)`. Values below match `sefd_jy` in `src/ms_inspect/data/telescopes/{vla,meerkat,ugmrt}.yaml` (authoritative source):
 
-| Telescope | Band | Approx SEFD (Jy) |
+| Telescope | Band | SEFD (Jy) |
 |---|---|---|
 | VLA | L | 420 |
 | VLA | S | 370 |
 | VLA | C | 310 |
 | VLA | X | 250 |
-| MeerKAT | L | 420 |
-| MeerKAT | UHF | 830 |
-| uGMRT | Band-5 | 500 |
-| uGMRT | Band-4 | 670 |
+| MeerKAT | L | 400 |
+| MeerKAT | S | 380 |
+| uGMRT | Band-2 | 1500 |
+| uGMRT | Band-3 | 350 |
+| uGMRT | Band-4 | 285 |
+| uGMRT | Band-5 | 300 |
+
+(For other VLA bands see `vla.yaml`; MeerKAT UHF has no tabulated `sefd_jy` in `meerkat.yaml`.)
 
 ### Physically motivated noise (`tsys-atm`)
 
@@ -89,37 +97,55 @@ sm.close()
 
 ### Heterogeneous dish noise (when not using `tsys-atm`)
 
+Iterate per `DATA_DESC_ID` via `casatools.table` (avoids SPW 1+ truncation and variable-shape `SIGABRT` on multi-SPW MSs) and mirror `DATA -> CORRECTED_DATA` when present:
+
 ```python
-from casatools import ms as mstool
 import numpy as np
+from casatools import table
 
 rng = np.random.default_rng(42)
-myms = mstool()
-myms.open(msname, nomodify=False)
-myms.msselect({"baseline": "***"})
-
+diams = np.asarray(dish_diameters, dtype=float)
 sigma_ref = 0.1  # Jy on D_ref x D_ref baseline
 D_ref = 25.0     # m
 
-myms.iterinit(columns=["ANTENNA1", "ANTENNA2"], adddefaultsortcolumns=False)
-myms.iterorigin()
-while True:
-    rec = myms.getdata(["data", "sigma", "weight", "antenna1", "antenna2"])
-    a1, a2 = int(rec["antenna1"][0]), int(rec["antenna2"][0])
-    if a1 != a2:
-        sigma_bl = sigma_ref * (D_ref * D_ref) / (dish_diameters[a1] * dish_diameters[a2])
-        # Matches CASA simplenoise convention: std(Re) = std(Im) = sigma_bl
-        noise = sigma_bl * (
-            rng.normal(size=rec["data"].shape) + 1j * rng.normal(size=rec["data"].shape)
-        )
-        myms.putdata({
-            "data": rec["data"] + noise,
-            "sigma": np.full_like(rec["sigma"], sigma_bl),
-            "weight": np.full_like(rec["weight"], 1.0 / (sigma_bl * sigma_bl)),
-        })
-    if not myms.iternext():
-        break
-myms.close()
+tb = table()
+tb.open(msname, nomodify=False)
+try:
+    has_corr = "CORRECTED_DATA" in tb.colnames()
+    ddids = sorted(set(int(x) for x in tb.getcol("DATA_DESC_ID"))) if tb.nrows() > 0 else []
+    for ddid in ddids:
+        sub = tb.query(f"DATA_DESC_ID == {ddid}")
+        try:
+            if sub.nrows() == 0:
+                continue
+            a1 = sub.getcol("ANTENNA1")
+            a2 = sub.getcol("ANTENNA2")
+            cross = a1 != a2
+            if not np.any(cross):
+                continue
+            data = sub.getcol("DATA")      # shape: [n_pol, n_chan, n_row]
+            sigma = sub.getcol("SIGMA")    # shape: [n_pol, n_row]
+            weight = sub.getcol("WEIGHT")  # shape: [n_pol, n_row]
+            n_pol, n_chan, _ = data.shape
+            n_cross = int(np.sum(cross))
+            sigma_bl = sigma_ref * (D_ref * D_ref) / (diams[a1[cross]] * diams[a2[cross]])
+            # Matches CASA simplenoise convention: std(Re) = std(Im) = sigma_bl
+            noise = sigma_bl[None, None, :] * (
+                rng.normal(size=(n_pol, n_chan, n_cross))
+                + 1j * rng.normal(size=(n_pol, n_chan, n_cross))
+            )
+            data[:, :, cross] = data[:, :, cross] + noise.astype(data.dtype, copy=False)
+            sigma[:, cross] = sigma_bl[None, :].astype(sigma.dtype, copy=False)
+            weight[:, cross] = (1.0 / (sigma_bl[None, :] ** 2)).astype(weight.dtype, copy=False)
+            sub.putcol("DATA", data)
+            sub.putcol("SIGMA", sigma)
+            sub.putcol("WEIGHT", weight)
+            if has_corr:
+                sub.putcol("CORRECTED_DATA", data)
+        finally:
+            sub.close()
+finally:
+    tb.close()
 ```
 
 ## Calibration error recipes
@@ -140,35 +166,70 @@ sm.close()
 
 ### Bandpass corruption (CASA 6.7 table workaround)
 
-`sm.setbandpass()` is disabled in CASA 6.7 (`Corruption by simulated errors temporarily disabled`, returns `False`). Apply smooth antenna-based channel gains directly to `DATA` (before thermal noise, or after prediction):
+`sm.setbandpass()` is disabled in CASA 6.7 (`Corruption by simulated errors temporarily disabled`, returns `False`). Apply smooth antenna-based channel gains per `DATA_DESC_ID` directly to `DATA` (and mirror to `CORRECTED_DATA` when present so `CORRECTED_DATA` is never stale if `sm.corrupt()` does not follow):
 
 ```python
+import os
 import numpy as np
 from casatools import table
 
 rng = np.random.default_rng(42)
+tb_ant = table()
+tb_ant.open(os.path.join(msname, "ANTENNA"))
+try:
+    n_ant = tb_ant.nrows()
+finally:
+    tb_ant.close()
+
 tb = table()
 tb.open(msname, nomodify=False)
-data = tb.getcol("DATA")        # shape: [n_pol, n_chan, n_row]
-a1 = tb.getcol("ANTENNA1")
-a2 = tb.getcol("ANTENNA2")
-n_pol, n_chan, _ = data.shape
-n_ant = int(max(a1.max(), a2.max())) + 1
+try:
+    has_corr = "CORRECTED_DATA" in tb.colnames()
+    ddids = sorted(set(int(x) for x in tb.getcol("DATA_DESC_ID"))) if tb.nrows() > 0 else []
+    for ddid in ddids:
+        sub = tb.query(f"DATA_DESC_ID == {ddid}")
+        try:
+            if sub.nrows() == 0:
+                continue
+            data = sub.getcol("DATA")  # shape: [n_pol, n_chan, n_row]
+            a1 = sub.getcol("ANTENNA1")
+            a2 = sub.getcol("ANTENNA2")
+            n_pol, n_chan, _ = data.shape
 
-# Smooth 2% amplitude + 5 deg phase ripple per antenna & receptor (0=R/X, 1=L/Y)
-ch = np.linspace(-1.0, 1.0, n_chan)
-bp = np.ones((n_ant, n_chan, 2), dtype=np.complex128)
-for ant in range(n_ant):
-    for rec_idx in range(2):
-        amp = 1.0 + 0.02 * rng.normal() * ch + 0.01 * np.cos(np.pi * ch + rng.uniform(0, 2 * np.pi))
-        ph = np.radians(5.0) * rng.normal() * ch
-        bp[ant, :, rec_idx] = amp * np.exp(1j * ph)
+            # Smooth 2% amplitude + 5 deg phase ripple per antenna & receptor (0=R/X, 1=L/Y)
+            ch = np.linspace(-1.0, 1.0, n_chan)
+            bp = np.ones((n_ant, n_chan, 2), dtype=np.complex128)
+            for ant in range(n_ant):
+                for rec_idx in range(2):
+                    amp = (
+                        1.0
+                        + 0.02 * rng.normal() * ch
+                        + 0.01 * np.cos(np.pi * ch + rng.uniform(0, 2 * np.pi))
+                    )
+                    ph = np.radians(5.0) * rng.normal() * ch
+                    bp[ant, :, rec_idx] = amp * np.exp(1j * ph)
 
-# Exact receptor-pair mapping for both dual-pol (RR/LL, XX/YY) and full-pol (RR/RL/LR/LL, XX/XY/YX/YY)
-pairs = [(0, 0), (1, 1)] if n_pol == 2 else [(0, 0), (0, 1), (1, 0), (1, 1)]
-for p, (r1, r2) in enumerate(pairs):
-    data[p] *= bp[a1, :, r1].T * np.conj(bp[a2, :, r2].T)
+            # Exact receptor-pair mapping for single-pol, dual-pol, and full-pol
+            if n_pol == 1:
+                pairs = [(0, 0)]
+            elif n_pol == 2:
+                pairs = [(0, 0), (1, 1)]
+            elif n_pol == 4:
+                pairs = [(0, 0), (0, 1), (1, 0), (1, 1)]
+            else:
+                raise ValueError(f"Unsupported n_pol={n_pol} for DATA_DESC_ID={ddid}")
 
-tb.putcol("DATA", data)
-tb.close()
+            for p, (r1, r2) in enumerate(pairs):
+                gain = (bp[a1, :, r1].T * np.conj(bp[a2, :, r2].T)).astype(
+                    data.dtype, copy=False
+                )
+                data[p] = data[p] * gain
+
+            sub.putcol("DATA", data)
+            if has_corr:
+                sub.putcol("CORRECTED_DATA", data)
+        finally:
+            sub.close()
+finally:
+    tb.close()
 ```

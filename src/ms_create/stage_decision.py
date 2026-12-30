@@ -38,6 +38,7 @@ VALID_STAGES: tuple[str, ...] = (
     "calibrate",
     "polcal",
     "image",
+    "image_cal_check",
     "postcal",
     "selfcal",
     "image_iquv",

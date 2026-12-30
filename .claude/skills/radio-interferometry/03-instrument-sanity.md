@@ -91,9 +91,13 @@ polarized or unknown-pol calibrator. A zero-pol leakage calibrator
 (`leakage_zero_pol`, `poltype='Df'`) has `Q = U = 0`, so it needs no PA coverage.
 So does the position-angle solve (`Xf`).
 
-### Coverage (sky-frame PA range), for a `Df+QU` solve only
+### Coverage (effective spin-2 mod-180° PA spread), for a `Df+QU` solve only
 
-Coverage is a continuum, not a pass mark, but below 30 deg the D-term / source-QU
+Linear polarization rotates as `exp(+-2i * PA)` (periodic in 180°), so
+`ms_pol_cal_conditions` gates `Df+QU` on the effective spin-2 PA span
+`pa_spread_deg = 0.5 * circular_span(2 * PA)` in `[0, 180)` deg (max 90° for
+2 scans; `0.0` deg on equatorial mounts) rather than raw mod-360° `pa_sky_range_deg`.
+Coverage is a continuum, not a pass mark, but below 30° the D-term / source-QU
 separation becomes strongly degenerate. `09-polcal-execution.md` `T.pa_coverage`
 (under "Thresholds") gives what each range supports and what to say about the
 result: >= 60 deg well conditioned (>= 120 deg robust), 30--60 deg usable
@@ -161,7 +165,7 @@ Look for antennas with flag fraction substantially above the array median.
 | Single antenna, flag fraction 30–80% | Intermittent electronics, bad correlator connection |
 | Multiple adjacent antennas high | Arm-level failure (uGMRT) or baseline-board issue (VLA) |
 | All antennas high in a single scan | RFI event, correlator restart, pointing error |
-| High `n_flag_commands_online` but low data flag fraction | Online flags not applied yet: expected before preflag (`ms_apply_preflag` applies them); after preflag, check its `preflag_cmds.txt` |
+| High `flag_cmd_summary.n_unapplied` (or `by_reason['ONLINE']`) with low data flag fraction | Online flags not applied yet: expected before preflag (`ms_apply_preflag` applies them; also see `ms_online_flag_stats` `n_commands` / `ms_verify_import` `flag_file_n_commands`); after preflag, check its `preflag_cmds.txt` |
 
 ### Impact on calibration
 

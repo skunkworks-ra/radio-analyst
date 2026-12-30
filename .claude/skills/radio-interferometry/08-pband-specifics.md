@@ -14,11 +14,14 @@ Applies to VLA P-band (224--480 MHz) continuum observations in any configuration
 
 ## Flux density calibration at P-band
 
-Pre-calibration (`10-precal-workflow.md` `P7` / Step 4) sets the flux model
-automatically from `util/calibrators.py` without passing `standard=` or
-`model=` (`Perley-Butler 2017` is valid down to `50 MHz` in CASA 6.7 for
-3C147, 3C286, 3C48, and 3C138; `Scaife-Heald 2012` applies to low-band
-standards without PB17 coverage). Never import or call raw CASA `setjy` in bash.
+Pre-calibration (`10-precal-workflow.md` `P7` / Step 4) resolves the flux
+standard per field automatically from `util/calibrators.py` without passing
+`standard=` (`Perley-Butler 2017` is valid down to `50 MHz` for 3C147, 3C286,
+and 3C48, and down to `200 MHz` for 3C138 -- all covering VLA P-band;
+`util/calibrators.py` carries no `Scaife-Heald 2012` entries, so
+`Scaife-Heald 2012` applies only as an explicit `standard='Scaife-Heald 2012'`
+manual override for uncatalogued low-band standards). Never import or call raw
+CASA `setjy` in bash.
 
 Standard P-band flux calibrators:
 - **3C147** -- recommended; bright and compact at P-band
@@ -31,9 +34,13 @@ Standard P-band flux calibrators:
 
 **Always set `parang=True`** in `gaincal`, `bandpass`, and `applycal` at P-band.
 
-The VLA P-band feeds are dipoles fixed to the dish. As the dish rotates to track
-a source, the feed rotates with it (parallactic angle rotation). Omitting `parang=True`
-leaves an uncorrected time-variable phase slope that will corrupt gain solutions.
+The VLA P-band feeds are orthogonal linear dipoles (X/Y) fixed to an alt-az
+dish. As the sky rotates relative to the feed by parallactic angle `chi(t)`,
+linear polarization rotates between X and Y (modulating XX/YY amplitudes on
+polarized calibrators such as 3C286/3C138 and rotating XY/YX cross-hands).
+Omitting `parang=True` leaves this time-variable polarization-frame rotation
+uncorrected, corrupting gain amplitudes on polarized calibrators and all
+polarimetric solutions.
 
 ---
 
@@ -46,11 +53,16 @@ At P-band, the ionosphere is the dominant calibration challenge:
 - **Faraday rotation**: polarisation angle rotates ∝ RM / ν². At P-band this
   can be many turns even for modest rotation measures.
 - **Time variability**: the ionosphere changes on timescales of seconds to minutes.
-  Use `solint='int'` for gain calibration to track this variation.
+  Use fast phase-only gain calibration (`calmode='p'`, `solint='int'` or `'10s'`--`'30s'`
+  if SNR is low) to track this variation, followed by a per-scan `solint='inf'`,
+  `calmode='ap'` gain solve (with the fast phase table pre-applied) to avoid
+  injecting Rician amplitude bias into `fluxscale` (see the solint & applycal
+  recipe below).
 
-In the delay solve, expect antenna delays of ±20–50 ns relative to the reference
-antenna. Values much larger than 50 ns suggest a problem with that antenna or
-polarisation. Delays near zero for all antennas except the reference is correct.
+In the delay solve, the reference antenna has zero delay by definition, while
+other antennas typically show relative delays of ±20–50 ns at P-band. Values
+much larger than 50 ns on an antenna suggest a cabling, receiver, or
+polarisation problem.
 
 ---
 
@@ -96,8 +108,11 @@ Narrow RFI spikes can cause Gibbs ringing in adjacent channels. If strong
 Gibbs ringing is confirmed in inspection spectra, Hanning smoothing suppresses
 it at the cost of halving spectral resolution (effective channel width doubles,
 acceptable for continuum P-band work). Do **not** run raw `hanningsmooth` in
-bash (Tool Authority); escalate to the user or invoke `ms_casa_task`
-(`task_name='hanningsmooth'`) only with explicit approval before precal.
+bash (Tool Authority) and do **not** call `ms_casa_task(task='hanningsmooth', ...)`
+inside a pipeline stage: `ms_casa_task` forbids MS outputs, is not granted in
+`precal`, and `calibrate` restricts `ms_casa_task` to `flagmanager`. Treat
+Hanning smoothing as a standalone pre-precal CASA operation and escalate to
+the user before precal if confirmed necessary.
 
 ---
 
@@ -117,10 +132,24 @@ outputs show unexpected duplicate SPW IDs.
 
 | Solve step | Recommended solint | Reason |
 |---|---|---|
-| Initial phase (before BP) | `'int'` | Remove fast ionospheric phase per integration |
-| Delay | `'inf'` | Quasi-static; one value per calibrator scan is sufficient |
-| Bandpass | `'inf'` | Time-averaged BP over full calibrator scan |
-| Gain (amplitude+phase) | `'int'` | Ionosphere varies on integration timescales |
+| Initial phase (`initial_phase.G0`, `calmode='p'`) | `'int'` | Remove fast ionospheric phase per integration before K/B |
+| Delay (`delay.K`) | `'inf'` | Quasi-static; one value per calibrator scan group is sufficient |
+| Bandpass (`bandpass.B`) | `'inf'` | Time-averaged BP over full calibrator scan group |
+| Fast phase gain (`gain_p.G`, `calmode='p'`, all cals, `uvrange_by_field={G_UVRANGE_BY_FIELD}`) | `'int'` (or `'10s'`--`'30s'` if low SNR) | Track fast ionospheric phase without introducing amplitude noise |
+| Final amp+phase gain (`gain.G`, `calmode='ap'`, all cals, `uvrange_by_field={G_UVRANGE_BY_FIELD}`, applying `gain_p.G` with `interp='nearest'`) | `'inf'` (per scan) | Prevent positive Rician amplitude bias into `ms_fluxscale` from noisy per-integration amplitudes; use `calmode='ap'` (not `calmode='a'`) so `ms_workflow_status` recognizes the final gain solve on single-calibrator MSs |
+| Target-transfer phase (`gain_p_scan.G`, `calmode='p'`, all cals, `uvrange_by_field={G_UVRANGE_BY_FIELD}`, without `gain_p.G`) | `'inf'` (per scan; or moderately averaged `'30s'` if fast phase wrapping decorrelates `'inf'`) | Smooth per-scan phase for linear interpolation onto target scans without single-integration edge noise |
+
+**`applycal` wiring for the two-step P-band gain solve:** Because `gain_p.G` is
+pre-applied when solving `gain.G`, `{FINAL_GAIN_TABLE}` (`gain.fluxscaled` or
+`gain.G`) carries unbiased amplitudes and only near-zero residual phase:
+- **Calibrators (`7a`/`7b`):** include `gain_p.G` (`gainfield=<cal>`,
+  `interp='nearest'`) immediately before `{FINAL_GAIN_TABLE}` (`gainfield=<cal>`,
+  `interp='nearest'`).
+- **Science targets (`7c`):** include `gain_p_scan.G` (`gainfield=<phase_cal>`,
+  `interp='linear'`) immediately before `{FINAL_GAIN_TABLE}`
+  (`gainfield=<phase_cal>`, `interp='linear'`), so targets receive calibrated
+  phase without extrapolating a single noisy integration across multi-minute
+  target scans.
 
 Use `minsnr=2.0` for bandpass (P-band SNR is lower than at higher frequencies)
 and `minsnr=3.0` for gain calibration.

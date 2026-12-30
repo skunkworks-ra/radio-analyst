@@ -58,10 +58,13 @@ def load_antenna_config(filename: str) -> dict:
     with open(filepath) as f:
         for line in f:
             s = line.strip()
-            if s.startswith("# observatory="):
-                observatory = s.split("=", 1)[1].strip()
-            elif s.startswith("# coordsys="):
-                coordsys = _normalize_coordsys(s.split("=", 1)[1])
+            if s.startswith("#") and "=" in s:
+                key, val = s.lstrip("#").split("=", 1)
+                key = key.strip().lower()
+                if key == "observatory":
+                    observatory = val.strip()
+                elif key == "coordsys":
+                    coordsys = _normalize_coordsys(val)
             elif s and not s.startswith("#"):
                 parts = s.split()
                 x.append(float(parts[0]))
@@ -106,12 +109,39 @@ def load_antenna_config(filename: str) -> dict:
 
 - Config file: `meerkat.cfg` (`coordsys=LOC` -> `"local"`, shipped file has 80 positions with `12.0 m`; slice `[:64]` and set `diam=13.5` for standard MeerKAT).
 - Mount: `ALT-AZ`, dish: `13.5 m`, feed: `perfect X Y`, `me.observatory("MeerKAT")`.
-- Note on `sm.predict`: CASA's `vpmanager` does not ship a default MeerKAT beam and logs `WARN vpmanager does not have a beam for MeerKAT`; phase-center component predictions still succeed unattenuated (if off-axis primary-beam attenuation is needed, register one via `vpmanager().setpbairy(telescope="MeerKAT", dishdiam="13.5m", ...)`).
+- Note on `sm.predict`: CASA's `vpmanager` does not ship a default MeerKAT beam and logs `WARN vpmanager does not have a beam for MeerKAT`; phase-center component predictions still succeed unattenuated. If off-axis primary-beam attenuation is needed, register a custom Airy voltage pattern with `telescope="OTHER"` and `othertelescope="MeerKAT"` (calling `setpbairy(telescope="MeerKAT", ...)` directly fails with `SEVERE` in CASA 6.7), save it to a table, and pass it to `sm.setvp`:
+
+```python
+import os
+import shutil
+from casatools import vpmanager
+
+vp_table = "./meerkat_vp.tab"
+if os.path.exists(vp_table):
+    shutil.rmtree(vp_table)
+
+vp = vpmanager()
+vp.reset()
+vp.setpbairy(
+    telescope="OTHER",
+    othertelescope="MeerKAT",
+    dishdiam="13.5m",
+    blockagediam="0.0m",
+    maxrad="3.5deg",
+    reffreq="1.284GHz",
+    dopb=True,
+)
+vp.saveastable(vp_table)
+vp.done()
+
+# Inside the Stage 3 sm.openfromms(msname) block, before sm.predict(...):
+# sm.setvp(dovp=True, vptable=vp_table)
+```
 
 | Band | Freq range | Typical center | Default channels |
 |---|---|---|---|
-| UHF | 580--1015 MHz | 800 MHz | 64 x 1 MHz |
-| L | 900--1670 MHz | 1284 MHz | 64 x 1 MHz |
+| UHF | 544--1088 MHz | 800 MHz | 64 x 1 MHz |
+| L | 856--1712 MHz | 1284 MHz | 64 x 1 MHz |
 | S | 1750--3500 MHz | 2625 MHz | 64 x 2 MHz |
 
 ## uGMRT
@@ -121,7 +151,7 @@ def load_antenna_config(filename: str) -> dict:
 
 | Band | Freq range | Typical center | Default channels |
 |---|---|---|---|
-| Band-2 | 120--250 MHz | 185 MHz | 64 x 1 MHz |
+| Band-2 | 125--250 MHz | 185 MHz | 64 x 1 MHz |
 | Band-3 | 250--500 MHz | 375 MHz | 64 x 1 MHz |
 | Band-4 | 550--850 MHz | 700 MHz | 64 x 1 MHz |
 | Band-5 | 1000--1460 MHz | 1260 MHz | 64 x 1 MHz |

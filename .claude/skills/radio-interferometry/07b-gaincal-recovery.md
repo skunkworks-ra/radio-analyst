@@ -16,9 +16,10 @@ to a Recovery Tree (or Escalation).
 
 ## Recovery Tree 1: Caltable Not Produced or Refant Amp Outlier
 
-**Symptoms:** `gain.G` missing/empty, `n_antennas_lost == {N_ANT}`,
-`overall_flagged_frac == 1.0`, or `{REFANT}` in `outliers.amp_outliers_by_antenna`
-(`count >= 2`).
+**Symptoms:** `gain.G` missing/empty, `n_antennas_lost >= {N_ANT}`,
+`active_flagged_frac` is `null` or `== 1.0`, any `<f>` in `{CAL_FIELDS}` is
+missing from `active_flagged_frac_by_field` or has `null` / `1.0`, or `{REFANT}`
+in `outliers.amp_outliers_by_antenna` (`count >= 2`).
 
 1. **Verify refant:** `ms_antenna_list(ms_path={CAL_MS})` -- confirm `{REFANT}`
    appears in the list; if not, switch to top 3 from `ms_refant` in order.
@@ -70,8 +71,8 @@ to a Recovery Tree (or Escalation).
 
 ## Recovery Tree 3: Excessive Flag Jump at applycal (`>= 15` percentage points)
 
-**Symptoms:** `C11`, `C12`, or `C13` raised a field's `per_field.flag_fraction`
-on `{FULL_MS}` by `>= 0.15`.
+**Symptoms:** `C11`, `C12`, or `C13` raised a field's adjusted flag jump
+(`after - before - {UV_JUMP}`) on `{FULL_MS}` by `>= 0.15`.
 
 1. **Restore pre-applycal flags first (mandatory before any inspection or retry):**
    Run `C13r` steps 1--2 (`ms_casa_task` `flagmanager(mode='list')` then
@@ -98,29 +99,38 @@ on `{FULL_MS}` by `>= 0.15`.
    - Spread across all antennas -> systematic RFI; stop and escalate to precal.
 5. **Retry with higher SNR (if unresolved):** apply Tree 2 option 3 (writing
    winner to `{WORKDIR}/gain.G`), re-run `C9`--`C10`, and re-apply cleanly once.
-6. **Escalate:** if the jump stays `>= 0.15` after recovery -> restore the
-   pre-applycal flag version again and hard stop.
+6. **Escalate:** if the adjusted jump (`after - before - {UV_JUMP}`) stays
+   `>= 0.15` after recovery -> restore the pre-applycal flag version again and
+   hard stop.
 
 ---
 
-## Recovery Tree 4: Low Coverage (`overall_flagged_frac >= 0.50`)
+## Recovery Tree 4: Low Coverage (`active_flagged_frac >= 0.50`)
 
-**Symptoms:** `gain.G` exists, but `overall_flagged_frac >= 0.50`.
+**Symptoms:** `gain.G` exists, but `active_flagged_frac >= 0.50` (when
+`{G_UVRANGE_BY_FIELD}` is empty), OR any `<f>` in `{CAL_FIELDS}` has
+`active_flagged_frac_by_field[<f>] >= 0.50` or
+`len(antennas_lost_by_field[<f>]) >= 0.50 * {N_ANT}`.
 
 1. **Inspect missing antennas:** `ms_calsol_stats('{WORKDIR}/gain.G',
    workdir={WORKDIR})` (`flagged_frac`, `n_antennas_lost`, `antennas_lost`,
-   `outliers`).
-   - 1--2 antennas missing -> try Tree 1 Retry A (alternate refants).
-   - `> 3` antennas missing -> continue below.
+   `antennas_lost_by_field`, `active_flagged_frac_by_field`, `outliers`).
+   Compare newly lost antennas per field against `{PRIOR_DEAD_ANTS_BY_FIELD}[<f>]`:
+   - `1--3` newly lost antennas -> try Tree 1 Retry A (alternate refants) first;
+     if coverage remains `< 50%`, continue below.
+   - `0` newly lost antennas (spread across antennas) or `> 3` newly lost ->
+     continue below (escalate if newly lost stays `> {MAX_NEW_LOST_ANTS}`).
 2. **Relax `minblperant`:** retry `ms_gaincal` (Step 4) into `{WORKDIR}/gain.G`
-   with `minblperant=3` (from `{MINBLPERANT}`). If `overall_flagged_frac < 0.50`,
-   keep and note.
+   with `minblperant=3` (from `{MINBLPERANT}`). If `active_flagged_frac` and
+   every `active_flagged_frac_by_field[<f>]` drop `< 0.50` (and `< 50%`
+   antennas lost per field), keep and note.
 3. **Average more data per solution:** run Tree 2 option 3, writing the winning
    setting to `{WORKDIR}/gain.G`.
 4. **Check prior caltables:** `ms_calsol_stats('{WORKDIR}/bandpass.B',
    workdir={WORKDIR})`. If bandpass is corrupt -> restart from `C6` (Step 3).
-5. **Escalate:** if `overall_flagged_frac >= 0.50` persists after all retries,
-   stop and escalate to data-quality review.
+5. **Escalate:** if `active_flagged_frac >= 0.50` (or any field
+   `active_flagged_frac_by_field[<f>] >= 0.50` or `>= 50%` antennas lost)
+   persists after all retries, stop and escalate to data-quality review.
 
 ---
 
@@ -132,8 +142,8 @@ Stop and report if **any** hold:
 |---|---|
 | All 3 refants fail to produce `gain.G` | Check MS structure (`ms_antenna_list`, `ms_field_list`) |
 | SNR stays `< 2.0` after refant + averaging retries | Data quality too poor for science goal |
-| Bright flux calibrator flags jump `> 0.20` after restore + recovery | Strong RFI or hardware issue; escalate to precal + online flags |
-| Coverage never reaches `50%` (`overall_flagged_frac >= 0.50`) | Verify field/scan selection with `ms_field_list` (`n_scans` / `scan_schedule`) |
+| Any applied field's adjusted flag jump (`after - before - {UV_JUMP}`) stays `>= 0.15` after restore + recovery | Strong RFI or hardware issue; escalate to precal + online flags |
+| Coverage never reaches `50%` (`active_flagged_frac >= 0.50`, or any field `active_flagged_frac_by_field >= 0.50` / `>= 50%` antennas lost) | Verify field/scan selection with `ms_field_list` (`n_scans` / `scan_schedule`) |
 | Refant missing from `ms_antenna_list` | MS antenna table corrupt or incomplete |
 
 Report: refants tried in order, SNR / flagged fraction at each attempt, the
