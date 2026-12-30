@@ -1,6 +1,6 @@
 {
   "name": "radio-analyst",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "CASA data reduction for radio interferometers (VLA, MeerKAT, uGMRT): 64 MCP tools, interferometrist skills, and inspect/precal/calibrate/polcal/image workflows",
   "author": {
     "name": "Srikrishna Sekhar and Preshanth Jagannathan",
