@@ -26,7 +26,7 @@ on:
 
 permissions:
   contents: read
-  packages: write
+  packages: read
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/radio-analyst-ci
@@ -37,20 +37,23 @@ jobs:
     # needs the image) rather than fail.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     outputs:
       image: ${{ env.IMAGE }}:${{ github.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/ci.Dockerfile
@@ -67,7 +70,7 @@ jobs:
     container:
       image: ${{ needs.build-image.outputs.image }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: pixi install
         run: pixi install --manifest-path pixi.toml
@@ -99,7 +102,7 @@ jobs:
     container:
       image: ${{ needs.build-image.outputs.image }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - uses: ./.github/actions/casadata
 
@@ -110,6 +113,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: [build-image, smoke-free]
     runs-on: ubuntu-latest
+    environment: claude
     container:
       image: ${{ needs.build-image.outputs.image }}
     env:
@@ -118,7 +122,7 @@ jobs:
       # default budget, as they do for users (the environment is built ahead
       # of the launch, not inside it).
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: pixi install
         run: pixi install --manifest-path pixi.toml
@@ -183,7 +187,7 @@ jobs:
     outputs:
       matrix: ${{ steps.gen.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - id: gen
         run: |
           python3 -c "
@@ -203,7 +207,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.tool-probe-setup.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: pixi install
         run: pixi install --manifest-path pixi.toml
@@ -219,7 +223,7 @@ jobs:
             --server "${{ matrix.server }}" --tool "${{ matrix.tool }}" \
             --smoke-ms smoke.ms --out "results/${{ matrix.tool }}.layer1.json"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: tool-probe-layer1-${{ matrix.tool }}
@@ -229,6 +233,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.run_llm_layer
     needs: [build-image, tool-probe-setup]
     runs-on: ubuntu-latest
+    environment: claude
     container:
       image: ${{ needs.build-image.outputs.image }}
     env:
@@ -238,7 +243,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.tool-probe-setup.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: pixi install
         run: pixi install --manifest-path pixi.toml
@@ -255,7 +260,7 @@ jobs:
             --smoke-ms smoke.ms --out "results/${{ matrix.tool }}.layer2.json"
         continue-on-error: true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: tool-probe-layer2-${{ matrix.tool }}
@@ -266,9 +271,9 @@ jobs:
     needs: [tool-probe, tool-probe-llm]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: tool-probe-layer*
           path: downloaded-artifacts
@@ -277,7 +282,7 @@ jobs:
       - name: Merge into lookup-table report
         run: python3 scripts/ci/merge_tool_report.py --results-dir downloaded-artifacts --out tool_probe_report.csv
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tool-probe-report
           path: tool_probe_report.csv
