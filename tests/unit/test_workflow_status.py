@@ -1211,3 +1211,736 @@ def test_reduction_log_wipes_attempt1_p4b_flag_data_on_preflag_retry(tmp_path):
         "ms_flag_data",
         "ms_flag_data",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Polarisation revocation, failed-retry invalidation, per-field postcal state,
+# flagmanager versionname scoping, dual-intent calibrator count, 0-scan fallback
+# ---------------------------------------------------------------------------
+
+
+def _log_raw(workdir, entry: dict):
+    import json
+
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+    with open(workdir / STAGE_LOG_NAME, "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def _restore_entry(ms, versionname=None, *, in_params=False, vis_only=False):
+    entry: dict = {
+        "stage": "ms_casa_task:flagmanager",
+        "exists": True,
+        "at": "2026-09-02T00:00:00Z",
+    }
+    if vis_only:
+        entry["product"] = ""
+        entry["params"] = {
+            "task": "flagmanager",
+            "params": {
+                "vis": str(ms),
+                "mode": "restore",
+                **({"versionname": versionname} if versionname is not None else {}),
+            },
+        }
+        entry["measurement"] = {"mode": "restore"}
+    else:
+        entry["product"] = str(ms)
+        if in_params:
+            entry["params"] = {
+                "vis": str(ms),
+                "mode": "restore",
+                **({"versionname": versionname} if versionname is not None else {}),
+            }
+            entry["measurement"] = {"modifies_in_place": [str(ms)], "mode": "restore"}
+        else:
+            meas = {"modifies_in_place": [str(ms)], "mode": "restore"}
+            if versionname is not None:
+                meas["versionname"] = versionname
+            entry["measurement"] = meas
+    return entry
+
+
+def test_pol_apply_revoked_by_non_pol_calonly_unkeyed_malformed_and_unreadable(
+    fake_ms, monkeypatch
+):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    _xf(workdir)
+
+    # Pol calonly alone must NOT grant pol_applied_target.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "corrected_data": True,
+            "applymode": "calonly",
+            "pol_types": ["Kcross", "Df", "Xf"],
+        },
+    )
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is False
+
+    # Full pol calflag grants coverage; calibrator-only non-pol apply must NOT revoke target.
+    _pol_apply(workdir, ms)
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is True
+    _apply(workdir, ms, "J1331+3030", pol_types=())
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is True
+
+    # Failed applycal (corrected_data=False) neither grants nor revokes pol coverage.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={"field": "T", "corrected_data": False, "pol_types": []},
+    )
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is True
+
+    # Subsequent non-pol calflag apply on target revokes pol_applied_target.
+    _apply(workdir, ms, "T", pol_types=())
+    d_revoked = _run(ms, workdir, "IQUV")["data"]
+    assert d_revoked["pol_applied_target"]["value"] is False
+    assert d_revoked["next_recommended_step"] == "applycal_pol_target"
+
+    # Re-apply pol, then non-pol calonly overwrites CORRECTED_DATA -> revokes pol AND target.
+    _pol_apply(workdir, ms)
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is True
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={"field": "T", "corrected_data": True, "applymode": "calonly", "pol_types": []},
+    )
+    d_calonly = _run(ms, workdir, "IQUV")["data"]
+    assert d_calonly["pol_applied_target"]["value"] is False
+    assert d_calonly["target_applied_all_fields"]["value"] is False
+    assert d_calonly["next_recommended_step"] == "applycal_target"
+
+    # Re-apply pol, then pol calonly also revokes prior pol calflag coverage.
+    _pol_apply(workdir, ms)
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is True
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "corrected_data": True,
+            "applymode": "calonly",
+            "pol_types": ["Kcross", "Df", "Xf"],
+        },
+    )
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is False
+
+    # Re-apply pol, then malformed string pol_types="Xf" must not iterate chars and revokes.
+    _pol_apply(workdir, ms)
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={"field": "T", "corrected_data": True, "pol_types": "Xf"},
+    )
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is False
+
+    # Re-apply pol, then unkeyed applycal (missing pol_types) revokes and warns.
+    _pol_apply(workdir, ms)
+    _log(workdir, "applycal", product=str(ms), measurement={"field": "T", "corrected_data": True})
+    res_unkeyed = _run(ms, workdir, "IQUV")
+    assert res_unkeyed["data"]["pol_applied_target"]["value"] is False
+    assert any("do not record the solve kind" in w for w in res_unkeyed["warnings"])
+
+    # Re-apply pol, then non-pol applycal with unreadable field conservatively clears coverage.
+    _pol_apply(workdir, ms)
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is True
+    _apply(workdir, ms, "NOPE", pol_types=())
+    res_unread = _run(ms, workdir, "IQUV")
+    assert res_unread["data"]["pol_applied_target"]["value"] is False
+    assert any("matches no field" in w for w in res_unread["warnings"])
+
+
+def test_pol_apply_multi_target_partial_revocation_and_recovery(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (["CAL", "T1", "T2"], {1, 2}, None, None),
+    )
+    _solved(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    _xf(workdir)
+
+    _apply(workdir, ms, "T1,T2", pol_types=("Kcross", "Df", "Xf"))
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is True
+
+    # Non-pol applycal on T1 revokes T1 only; re-applying pol to T1 restores full coverage.
+    _apply(workdir, ms, "T1", pol_types=())
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is False
+    _apply(workdir, ms, "T1", pol_types=("Kcross", "Df", "Xf"))
+    assert _run(ms, workdir, "IQUV")["data"]["pol_applied_target"]["value"] is True
+
+
+def test_pol_solves_failed_retry_invalidates_only_failed_product_and_recovers(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _stokes_i_done(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir, "Df+QU")
+    _xf(workdir)
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "applycal_pol_target"
+
+    # Failed retry on dterms.D invalidates Df while keeping Kcross and Xf valid.
+    _log_raw(
+        workdir,
+        {
+            "stage": "polcal",
+            "product": "/w/dterms.D",
+            "exists": False,
+            "measurement": {"poltype": "Df+QU"},
+        },
+    )
+    d1 = _run(ms, workdir, "IQUV")["data"]
+    assert d1["polcal_solves_completed"] == ["Kcross", "Xf"]
+    assert d1["next_recommended_step"] == "polcal"
+
+    # Failed retry on kcross.K invalidates Kcross as well.
+    _log_raw(
+        workdir,
+        {
+            "stage": "gaincal",
+            "product": "/w/kcross.K",
+            "exists": False,
+            "measurement": {"gaintype": "KCROSS"},
+        },
+    )
+    assert _run(ms, workdir, "IQUV")["data"]["polcal_solves_completed"] == ["Xf"]
+
+    # Succeeding retries (including params fallback when measurement value is blank) restore solves.
+    _log_raw(
+        workdir,
+        {
+            "stage": "gaincal",
+            "product": "/w/kcross.K",
+            "exists": True,
+            "params": {"gaintype": "KCROSS"},
+            "measurement": {"gaintype": "   "},
+        },
+    )
+    _dterms(workdir, "Df")
+    d2 = _run(ms, workdir, "IQUV")["data"]
+    assert d2["polcal_solves_completed"] == ["Kcross", "Df", "Xf"]
+    assert d2["next_recommended_step"] == "applycal_pol_target"
+
+
+def test_target_postcal_checked_per_field_interleaved_and_reapply_invalidation(
+    fake_ms, monkeypatch
+):
+    from ms_inspect.util.workflow_state import target_postcal_checked
+
+    ms, workdir = fake_ms
+    names = ["CAL", "T1", "T2"]
+    target_ids = {1, 2}
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (names, target_ids, None, None),
+    )
+    _solved(ms, workdir, monkeypatch)
+
+    # Interleaved apply(T1) -> check(T1) -> apply(T2) -> check(T2) satisfies both fields.
+    _apply(workdir, ms, "T1")
+    _log(
+        workdir,
+        "spw_amp_severity",
+        product=str(ms),
+        measurement={"datacolumn": "CORRECTED_DATA", "field": "T1"},
+    )
+    _apply(workdir, ms, "T2")
+    _log(
+        workdir,
+        "spw_amp_severity",
+        product=str(ms),
+        measurement={"datacolumn": "CORRECTED_DATA", "field": "T2"},
+    )
+    res_ok = _run(ms, workdir)["data"]
+    assert res_ok["target_spectrum_checked"]["value"] is True
+    assert res_ok["next_recommended_step"] == "first_image"
+
+    # Re-applying T1 invalidates only T1 (T2 stays checked until T1 is re-checked).
+    entries = [
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T1,T2"},
+        },
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1"},
+        },
+        {"stage": "applycal", "product": str(ms), "exists": True, "measurement": {"field": "T1"}},
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T2"},
+        },
+    ]
+    assert target_postcal_checked(entries, ms.resolve(), names, target_ids) == (False, 0, True)
+    entries.append(
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1"},
+        }
+    )
+    assert target_postcal_checked(entries, ms.resolve(), names, target_ids) == (True, 0, True)
+
+
+def test_target_postcal_checked_restore_calonly_failed_applycal_and_unkeyed_reset(
+    fake_ms, monkeypatch
+):
+    from ms_inspect.util.workflow_state import target_postcal_checked
+
+    ms, workdir = fake_ms
+    ms_r = ms.resolve()
+    names = ["CAL", "T1"]
+    target_ids = {1}
+
+    # applycal(T1) -> check(T1) -> applycal_1 restore -> (False, 0, False).
+    entries_restore = [
+        {"stage": "applycal", "product": str(ms), "exists": True, "measurement": {"field": "T1"}},
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1"},
+        },
+        _restore_entry(ms, "applycal_1"),
+    ]
+    assert target_postcal_checked(entries_restore, ms_r, names, target_ids) == (False, 0, False)
+
+    # calonly alone (in measurement OR only in params) -> (False, 0, False).
+    for calonly_entry in (
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T1", "applymode": "calonly"},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"applymode": "calonly"},
+            "measurement": {"field": "T1"},
+        },
+    ):
+        assert target_postcal_checked([calonly_entry], ms_r, names, target_ids) == (False, 0, False)
+
+    # calflag(T1) -> check(T1) -> calonly(T1) -> (False, 0, True), and checking without a
+    # fresh calflag still stays (False, 0, True).
+    entries_calonly_after = [
+        {"stage": "applycal", "product": str(ms), "exists": True, "measurement": {"field": "T1"}},
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1"},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T1", "applymode": "calonly"},
+        },
+    ]
+    assert target_postcal_checked(entries_calonly_after, ms_r, names, target_ids) == (
+        False,
+        0,
+        True,
+    )
+    entries_calonly_after.append(
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1"},
+        }
+    )
+    assert target_postcal_checked(entries_calonly_after, ms_r, names, target_ids) == (
+        False,
+        0,
+        True,
+    )
+
+    # calflag(T1) -> rflag(unkeyed) -> calonly(T1) -> calflag(T1) -> check(T1) resets unkeyed=0.
+    entries_unkeyed_reset = [
+        {"stage": "applycal", "product": str(ms), "exists": True, "measurement": {"field": "T1"}},
+        {
+            "stage": "rflag",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"flagged_fraction": 0.1},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T1", "applymode": "calonly"},
+        },
+        {"stage": "applycal", "product": str(ms), "exists": True, "measurement": {"field": "T1"}},
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1"},
+        },
+    ]
+    assert target_postcal_checked(entries_unkeyed_reset, ms_r, names, target_ids) == (
+        True,
+        0,
+        True,
+    )
+
+    # applycal(T1, corrected_data=False) followed by applycal(CAL, corrected_data=True)
+    # must NOT mark target_applied or any_apply=True.
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (names, target_ids, None, None),
+    )
+    _solved(ms, workdir, monkeypatch)
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={"field": "T1", "corrected_data": False, "pol_types": []},
+    )
+    _apply(workdir, ms, "CAL")
+    res = _run(ms, workdir)["data"]
+    assert res["target_applied_all_fields"]["value"] is False
+    assert res["target_spectrum_checked"]["value"] is False
+    assert res["next_recommended_step"] == "applycal_target"
+    entries_failed = [
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T1", "corrected_data": False},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "CAL", "corrected_data": True},
+        },
+    ]
+    assert target_postcal_checked(entries_failed, ms_r, names, target_ids) == (False, 0, False)
+
+
+def test_flagmanager_restore_versionname_scoping_and_boundaries(fake_ms, monkeypatch):
+    from ms_inspect.util.workflow_state import (
+        flagmanager_restore_kind,
+        flagmanager_restore_version,
+        is_postcal_flag_restore_version,
+    )
+
+    for v in (
+        "before_rflag",
+        "before_rflag_2",
+        "BEFORE_RFLAG_3",
+        "before_postcal_flag",
+        "before_postcal_flag_2",
+        "postcal_1",
+        "postcal_rflag",
+    ):
+        assert is_postcal_flag_restore_version(v) is True, v
+
+    for v in (
+        "before_rflagging",
+        "before_rflag_",
+        "before_postcal_flag_",
+        "postcal_",
+        "before_initial_rflag",
+        "before_initial_rflag_2",
+        "applycal_1",
+        "pre_selfcal",
+        "before_preflag",
+        "flagdata_1",
+        "Original",
+        "",
+        "   ",
+        None,
+        123,
+        "v1",
+    ):
+        assert is_postcal_flag_restore_version(v) is False, repr(v)
+
+    ms, workdir = fake_ms
+    ms_r = ms.resolve()
+    # vis-only nested params entry matches target and handles non-string versionname safely.
+    assert (
+        flagmanager_restore_kind(_restore_entry(ms, "before_rflag_2", vis_only=True), ms_r)
+        == "postcal"
+    )
+    assert flagmanager_restore_kind(_restore_entry(ms, 42, vis_only=True), ms_r) == "applycal"
+    assert flagmanager_restore_version(_restore_entry(ms, 42, vis_only=True)) == ""
+
+    # End-to-end: before_rflag restore preserves target_applied & pol_applied_target while
+    # clearing target_spectrum_checked so workflow_status asks for postcal_target_rfi.
+    _solved(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    _xf(workdir)
+    _pol_apply(workdir, ms)
+    _log(workdir, "rflag", product=str(ms), measurement={"field": "T"})
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "first_image"
+
+    _log_raw(workdir, _restore_entry(ms, "before_rflag_2", in_params=True))
+    d_postcal_rb = _run(ms, workdir, "IQUV")["data"]
+    assert d_postcal_rb["target_applied_all_fields"]["value"] is True
+    assert d_postcal_rb["pol_applied_target"]["value"] is True
+    assert d_postcal_rb["target_spectrum_checked"]["value"] is False
+    assert d_postcal_rb["next_recommended_step"] == "postcal_target_rfi"
+
+    # Re-verifying target spectrum advances cleanly back to first_image.
+    _log(
+        workdir,
+        "spw_amp_severity",
+        product=str(ms),
+        measurement={"datacolumn": "CORRECTED_DATA", "field": "T"},
+    )
+    assert _run(ms, workdir, "IQUV")["data"]["next_recommended_step"] == "first_image"
+
+    # Unknown / empty / pre-applycal restores invalidate target_applied and pol_applied_target.
+    for bad_ver in ("before_initial_rflag", "", None, "applycal_1"):
+        _pol_apply(workdir, ms)
+        _log_raw(workdir, _restore_entry(ms, bad_ver))
+        d_bad = _run(ms, workdir, "IQUV")["data"]
+        assert d_bad["target_applied_all_fields"]["value"] is False
+        assert d_bad["pol_applied_target"]["value"] is False
+        assert d_bad["next_recommended_step"] == "applycal_target"
+
+
+def test_probe_calibrator_count_dual_intent_and_unlabelled_with_mocked_msmd(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    (ms / "FIELD").mkdir()
+
+    class _FakeMsmd:
+        def __init__(self, fieldnames, scans_to_fields, field_intents):
+            self._fieldnames = fieldnames
+            self._scans = scans_to_fields
+            self._intents = field_intents
+
+        def fieldnames(self):
+            return list(self._fieldnames)
+
+        def scannumbers(self):
+            return list(self._scans.keys())
+
+        def fieldsforscan(self, scan):
+            return list(self._scans[scan])
+
+        def intentsforfield(self, fid):
+            return list(self._intents.get(fid, []))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    # 1. 2-cal do_split=False with dual-intent phase cal (CALIBRATE_PHASE + OBSERVE_TARGET).
+    monkeypatch.setattr(
+        workflow_status,
+        "open_msmd",
+        lambda _p: _FakeMsmd(
+            ["3C286", "J1234", "SRC"],
+            {1: [0], 2: [1], 3: [2]},
+            {
+                0: ["CALIBRATE_FLUX#ON_SOURCE"],
+                1: ["CALIBRATE_PHASE#ON_SOURCE", "OBSERVE_TARGET#ON_SOURCE"],
+                2: ["OBSERVE_TARGET#ON_SOURCE"],
+            },
+        ),
+    )
+    assert (
+        workflow_status._probe_calibrator_count(
+            ms,
+            True,
+            workdir / "calibrators.ms",
+            False,
+            True,
+            ["3C286", "J1234", "SRC"],
+            {1, 2},
+            None,
+        )
+        == 2
+    )
+
+    # 2. 1-cal calibrator-as-target do_split=False (CALIBRATE_FLUX + OBSERVE_TARGET).
+    monkeypatch.setattr(
+        workflow_status,
+        "open_msmd",
+        lambda _p: _FakeMsmd(
+            ["3C286"],
+            {1: [0]},
+            {0: ["CALIBRATE_FLUX#ON_SOURCE", "OBSERVE_TARGET#ON_SOURCE"]},
+        ),
+    )
+    assert (
+        workflow_status._probe_calibrator_count(
+            ms, True, workdir / "calibrators.ms", False, True, ["3C286"], {0}, None
+        )
+        == 1
+    )
+
+    # 3. Unlabelled/UNSPECIFIED target + explicit cal under do_split=False excludes target,
+    #    and technical-only dual-intent target (CALIBRATE_POINTING) + 0-scan setup field excluded.
+    monkeypatch.setattr(
+        workflow_status,
+        "open_msmd",
+        lambda _p: _FakeMsmd(
+            ["3C286", "UNLABELED_T", "POINTING_T", "UNUSED_SETUP"],
+            {1: [0], 2: [1], 3: [2]},
+            {
+                0: ["CALIBRATE_FLUX#ON_SOURCE"],
+                1: ["UNSPECIFIED#UNSPECIFIED"],
+                2: ["OBSERVE_TARGET#ON_SOURCE", "CALIBRATE_POINTING#ON_SOURCE"],
+                3: ["CALIBRATE_PHASE#ON_SOURCE"],
+            },
+        ),
+    )
+    assert (
+        workflow_status._probe_calibrator_count(
+            ms,
+            True,
+            workdir / "calibrators.ms",
+            False,
+            True,
+            ["3C286", "UNLABELED_T", "POINTING_T", "UNUSED_SETUP"],
+            {1, 2},
+            None,
+        )
+        == 1
+    )
+
+    # 4. All-UNSPECIFIED MS (target_fields_note set, no explicit cal intents) -> None.
+    monkeypatch.setattr(
+        workflow_status,
+        "open_msmd",
+        lambda _p: _FakeMsmd(
+            ["A", "B"],
+            {1: [0], 2: [1]},
+            {0: ["UNSPECIFIED"], 1: ["UNSPECIFIED"]},
+        ),
+    )
+    assert (
+        workflow_status._probe_calibrator_count(
+            ms,
+            True,
+            workdir / "calibrators.ms",
+            False,
+            True,
+            ["A", "B"],
+            {0, 1},
+            "no intent containing TARGET in the MS",
+        )
+        is None
+    )
+
+
+def test_probe_target_fields_no_target_intent_uses_active_scans_and_falls_back_cleanly(
+    monkeypatch,
+):
+    from ms_inspect.util import workflow_state
+
+    class _FakeMsmd:
+        def __init__(self, names, intents, fields_for_intent, scans, scan_fields, fail_scans=False):
+            self._names = names
+            self._intents = intents
+            self._ffi = fields_for_intent
+            self._scans = scans
+            self._sf = scan_fields
+            self._fail_scans = fail_scans
+
+        def fieldnames(self):
+            return list(self._names)
+
+        def intents(self):
+            return list(self._intents)
+
+        def fieldsforintent(self, intent):
+            return list(self._ffi.get(intent, []))
+
+        def scannumbers(self):
+            if self._fail_scans:
+                raise RuntimeError("scannumbers unavailable")
+            return list(self._scans)
+
+        def fieldsforscan(self, scan):
+            return list(self._sf.get(scan, []))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    # 1. No TARGET intent + scans present -> restricts fallback to active scanned fields only.
+    monkeypatch.setattr(
+        workflow_state,
+        "open_msmd",
+        lambda _p: _FakeMsmd(
+            ["CAL", "SRC", "SETUP_0SCAN_A", "SETUP_0SCAN_B"],
+            ["UNSPECIFIED"],
+            {},
+            [1, 2],
+            {1: [0], 2: [1]},
+        ),
+    )
+    names, ids, err, note = workflow_state.probe_target_fields("/fake.ms")
+    assert err is None
+    assert names == ["CAL", "SRC", "SETUP_0SCAN_A", "SETUP_0SCAN_B"]
+    assert ids == {0, 1}
+    assert note and "active scanned" in note
+
+    # 2. No TARGET intent + empty scans -> falls back to all fields.
+    monkeypatch.setattr(
+        workflow_state,
+        "open_msmd",
+        lambda _p: _FakeMsmd(["A", "B"], [], {}, [], {}),
+    )
+    names2, ids2, err2, note2 = workflow_state.probe_target_fields("/fake.ms")
+    assert err2 is None and names2 == ["A", "B"] and ids2 == {0, 1} and note2 is not None
+
+    # 3. No TARGET intent + scannumbers() raising -> degrades cleanly to all fields (no error).
+    monkeypatch.setattr(
+        workflow_state,
+        "open_msmd",
+        lambda _p: _FakeMsmd(["A", "B"], [], {}, [], {}, fail_scans=True),
+    )
+    names3, ids3, err3, note3 = workflow_state.probe_target_fields("/fake.ms")
+    assert err3 is None and names3 == ["A", "B"] and ids3 == {0, 1} and note3 is not None
+
+    # 4. Explicit TARGET intent bounds out-of-range field IDs cleanly.
+    monkeypatch.setattr(
+        workflow_state,
+        "open_msmd",
+        lambda _p: _FakeMsmd(
+            ["CAL", "SRC"],
+            ["OBSERVE_TARGET#ON_SOURCE"],
+            {"OBSERVE_TARGET#ON_SOURCE": [1, 99]},
+            [],
+            {},
+        ),
+    )
+    names4, ids4, err4, note4 = workflow_state.probe_target_fields("/fake.ms")
+    assert err4 is None and note4 is None and names4 == ["CAL", "SRC"] and ids4 == {1}

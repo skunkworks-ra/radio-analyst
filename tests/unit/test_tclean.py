@@ -2029,3 +2029,295 @@ class TestTcleanGeometryAndProvenanceWarnings:
         )
         assert res_exec["status"] == "ok"
         assert captured["psfphasecenter"] == psf_pc
+
+
+class TestTcleanPreflightStageLogGuards:
+    """CASA-free tests for _collect_param_warnings stage_log & narrowed-except guards."""
+
+    @staticmethod
+    def _call_preflight(ms_path: Path, workdir: Path, **overrides):
+        from ms_modify.tclean import _collect_param_warnings
+
+        kwargs = dict(
+            field="T1",
+            spw="",
+            stokes="I",
+            specmode="mfs",
+            deconvolver="hogbom",
+            gridder="standard",
+            wprojplanes=None,
+            cfcache=None,
+            pblimit=-0.1,
+            pbmask=0.1,
+            usemask="pb",
+            mask=None,
+            nsigma=3.0,
+            niter=100,
+            nchan=None,
+            start=None,
+            width=None,
+            outframe=None,
+            scales=None,
+            imagename=str(workdir / "img"),
+            outlierfile_path=None,
+            workdir_path=workdir,
+            ms_str=str(ms_path),
+            n_spw=2,
+            datacolumn="corrected",
+        )
+        kwargs.update(overrides)
+        return _collect_param_warnings(**kwargs)
+
+    @staticmethod
+    def _write_log(workdir: Path, entries: list[dict]) -> None:
+        import json
+
+        from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+        (workdir / STAGE_LOG_NAME).write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+
+    def test_datacolumn_data_skips_target_probe_and_keeps_spw_provenance(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "corrected_data": True},
+                },
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "DATA", "spw": "0"},
+                },
+            ],
+        )
+
+        called = False
+
+        def _unexpected_probe(_ms):
+            nonlocal called
+            called = True
+            raise AssertionError("probe_target_fields must not be called for datacolumn='data'")
+
+        monkeypatch.setattr(tclean, "probe_target_fields", _unexpected_probe)
+        warnings, errors = self._call_preflight(ms, wd, datacolumn="data", spw="0,1", n_spw=2)
+        assert not called
+        assert errors == []
+        assert not any("Pre-imaging target spectrum check" in w for w in warnings)
+        assert any("SPW provenance mismatch" in w for w in warnings)
+
+    def test_corrected_skips_target_probe_without_active_calflag_applycal(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        called = 0
+
+        def _count_probe(_ms):
+            nonlocal called
+            called += 1
+            return None, None, "CASANotAvailableError: missing", None
+
+        monkeypatch.setattr(tclean, "probe_target_fields", _count_probe)
+
+        cases = [
+            ("empty_log", None),
+            (
+                "pre_applycal",
+                [{"stage": "bandpass", "product": str(tmp_path / "bp.B"), "exists": True}],
+            ),
+            (
+                "failed_applycal",
+                [
+                    {
+                        "stage": "applycal",
+                        "product": str(ms),
+                        "exists": True,
+                        "measurement": {"field": "T1", "corrected_data": False},
+                    }
+                ],
+            ),
+            (
+                "calonly_only",
+                [
+                    {
+                        "stage": "applycal",
+                        "product": str(ms),
+                        "exists": True,
+                        "measurement": {
+                            "field": "T1",
+                            "corrected_data": True,
+                            "applymode": "calonly",
+                        },
+                    }
+                ],
+            ),
+            (
+                "rolled_back_applycal",
+                [
+                    {
+                        "stage": "applycal",
+                        "product": str(ms),
+                        "exists": True,
+                        "measurement": {"field": "T1", "corrected_data": True},
+                    },
+                    {
+                        "stage": "ms_casa_task:flagmanager",
+                        "product": str(ms),
+                        "exists": True,
+                        "measurement": {
+                            "modifies_in_place": [str(ms)],
+                            "mode": "restore",
+                            "versionname": "applycal_1",
+                        },
+                    },
+                ],
+            ),
+        ]
+
+        for label, entries in cases:
+            wd = tmp_path / f"wd_{label}"
+            wd.mkdir()
+            if entries is not None:
+                self._write_log(wd, entries)
+            warnings, errors = self._call_preflight(ms, wd, datacolumn="corrected")
+            assert errors == [], label
+            assert not any("Pre-imaging target spectrum check" in w for w in warnings), label
+        assert called == 0
+
+    def test_corrected_active_applycal_per_field_postcal_restore_and_probe_err(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        monkeypatch.setattr(
+            tclean,
+            "probe_target_fields",
+            lambda _ms: (["CAL", "T1", "T2"], {1, 2}, None, None),
+        )
+
+        # Interleaved per-field apply + check clears the missing-spectrum warning.
+        entries = [
+            {
+                "stage": "applycal",
+                "product": str(ms),
+                "exists": True,
+                "measurement": {"field": "T1", "corrected_data": True},
+            }
+        ]
+        self._write_log(wd, entries)
+        w1, _ = self._call_preflight(ms, wd)
+        assert any("Pre-imaging target spectrum check missing" in w for w in w1)
+
+        entries.extend(
+            [
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T2", "corrected_data": True},
+                },
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T2"},
+                },
+            ]
+        )
+        self._write_log(wd, entries)
+        w2, _ = self._call_preflight(ms, wd)
+        assert not any("Pre-imaging target spectrum check" in w for w in w2)
+
+        # Postcal flag restore (before_rflag) re-triggers the missing-spectrum warning.
+        entries.append(
+            {
+                "stage": "ms_casa_task:flagmanager",
+                "product": str(ms),
+                "exists": True,
+                "measurement": {
+                    "modifies_in_place": [str(ms)],
+                    "mode": "restore",
+                    "versionname": "before_rflag",
+                },
+            }
+        )
+        self._write_log(wd, entries)
+        w3, _ = self._call_preflight(ms, wd)
+        assert any("Pre-imaging target spectrum check missing" in w for w in w3)
+
+        # Probe error emits warning cleanly without raising.
+        monkeypatch.setattr(
+            tclean,
+            "probe_target_fields",
+            lambda _ms: (None, None, "CASANotAvailableError: casatools missing", None),
+        )
+        w4, _ = self._call_preflight(ms, wd)
+        assert any("Pre-imaging target spectrum check not evaluated" in w for w in w4)
+
+    def test_narrowed_except_propagates_code_errors_and_handles_oserror(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "corrected_data": True},
+                }
+            ],
+        )
+
+        monkeypatch.setattr(
+            tclean, "probe_target_fields", lambda _ms: (["CAL", "T1"], {1}, None, None)
+        )
+
+        for exc_cls in (TypeError, AttributeError):
+
+            def _boom(*_a, _exc=exc_cls, **_k):
+                raise _exc("unexpected bug")
+
+            monkeypatch.setattr(tclean, "target_postcal_checked", _boom)
+            with pytest.raises(exc_cls, match="unexpected bug"):
+                self._call_preflight(ms, wd)
+
+        # Unreadable stage_log (OSError) degrades cleanly instead of raising.
+        def _os_err(_wd):
+            raise PermissionError("cannot read stage_log.jsonl")
+
+        monkeypatch.setattr(tclean, "read_stage_log", _os_err)
+        warnings, errors = self._call_preflight(ms, wd)
+        assert errors == []
+        assert not any("Pre-imaging target spectrum check" in w for w in warnings)

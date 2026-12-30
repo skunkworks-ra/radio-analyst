@@ -44,8 +44,34 @@ from pathlib import Path
 from ms_inspect.util.calibrators import role_from_intents
 from ms_inspect.util.casa_context import open_msmd, open_table
 from ms_inspect.util.formatting import field, response_envelope
-from ms_inspect.util.selection import match_field_names
 from ms_inspect.util.stage_log import STAGE_LOG_NAME, completed_stages, products_for, read_stage_log
+from ms_inspect.util.workflow_state import (
+    APPLYCAL_STAGE as _APPLYCAL,
+)
+from ms_inspect.util.workflow_state import (
+    applycal_succeeded as _applycal_succeeded,
+)
+from ms_inspect.util.workflow_state import (
+    entry_measurement as _measurement,
+)
+from ms_inspect.util.workflow_state import (
+    entry_same_ms as _same_ms,
+)
+from ms_inspect.util.workflow_state import (
+    fields_covered as _fields_covered,
+)
+from ms_inspect.util.workflow_state import (
+    flagmanager_restore_kind as _flagmanager_restore_kind,
+)
+from ms_inspect.util.workflow_state import (
+    is_calflag_apply as _is_calflag_apply,
+)
+from ms_inspect.util.workflow_state import (
+    probe_target_fields as _probe_target_fields,
+)
+from ms_inspect.util.workflow_state import (
+    target_postcal_checked as _target_postcal_checked,
+)
 
 TOOL_NAME = "ms_workflow_status"
 
@@ -58,11 +84,6 @@ _SETJY = "setjy"
 _SETJY_POLCAL = "setjy_polcal"
 _INITIAL_BANDPASS = "initial_bandpass"
 _INITIAL_RFLAG = "initial_rflag"
-_APPLYCAL = "applycal"
-_SPW_AMP_SEVERITY = "spw_amp_severity"
-_POSTCAL_FLAG = "postcal_flag"
-_RFLAG = "rflag"
-_POSTCAL_STAGES = frozenset({_SPW_AMP_SEVERITY, _POSTCAL_FLAG, _RFLAG})
 _TCLEAN = "tclean"
 
 #: Final-solve stages. Multi-calibrator reductions require all three; single-calibrator
@@ -76,7 +97,6 @@ _POL_DTERMS = "Df"
 _POL_XF = "Xf"
 _POLCAL = "polcal"
 _GAINCAL = "gaincal"
-_FLAGMANAGER_TASK = "ms_casa_task:flagmanager"
 _CAL_ROLES = frozenset(
     {
         "flux",
@@ -91,93 +111,9 @@ _CAL_ROLES = frozenset(
 )
 
 
-def _measurement(entry: dict) -> dict:
-    m = entry.get("measurement")
-    return m if isinstance(m, dict) else {}
-
-
-def _same_ms(entry: dict, target: Path) -> bool:
-    product = entry.get("product")
-    if not isinstance(product, str):
-        return False
-    try:
-        return Path(product).expanduser().resolve() == target
-    except Exception:
-        return False
-
-
-def _fields_covered(sel: object, names: list[str]) -> set[int] | None:
-    """Field ids a recorded ``field`` selection covers. None when it cannot be read.
-
-    An empty selection selects every field, as it does in CASA.
-    """
-    if not isinstance(sel, str):
-        return None
-    if not sel.strip():
-        return set(range(len(names)))
-    try:
-        return set(match_field_names(names, sel))
-    except ValueError:
-        return None
-
-
-def _probe_target_fields(
-    ms_str: str,
-) -> tuple[list[str] | None, set[int] | None, str | None, str | None]:
-    """(FIELD names, target field ids, error, inference note). Target = any intent containing TARGET.
-
-    With no target intent in the MS, every field is a target: the coverage
-    rule then asks that every field was applied, which is the safe reading.
-    """
-    try:
-        with open_msmd(ms_str) as msmd:
-            names = [str(n) for n in msmd.fieldnames()]
-            ids: set[int] = set()
-            for intent in msmd.intents():
-                if "TARGET" in str(intent).upper():
-                    ids.update(int(x) for x in msmd.fieldsforintent(str(intent)))
-    except Exception as exc:
-        return None, None, f"{type(exc).__name__}: {exc}", None
-    if not ids:
-        return (
-            names,
-            set(range(len(names))),
-            None,
-            "no intent containing TARGET in the MS; every field is counted as a target",
-        )
-    return names, ids, None, None
-
-
-def _is_calflag_apply(entry: dict) -> bool:
-    """True for final applymode='calflag' applies (missing key defaults to 'calflag')."""
-    mode = str(_measurement(entry).get("applymode", "calflag")).strip().lower()
-    return mode in ("", "calflag", "calflagstrict")
-
-
 def _is_flagmanager_restore(entry: dict, target: Path) -> bool:
-    """True when a completed ms_casa_task:flagmanager restored flags on ``target``."""
-    if entry.get("exists") is not True or entry.get("stage") != _FLAGMANAGER_TASK:
-        return False
-    m = _measurement(entry)
-    params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
-    inner_params = params.get("params") if isinstance(params.get("params"), dict) else {}
-    mode = (
-        str(m.get("mode") or params.get("mode") or inner_params.get("mode") or "").strip().lower()
-    )
-    if mode != "restore":
-        return False
-    if _same_ms(entry, target):
-        return True
-    mod = m.get("modifies_in_place")
-    if isinstance(mod, list):
-        for item in mod:
-            if isinstance(item, str):
-                try:
-                    if Path(item).expanduser().resolve() == target:
-                        return True
-                except Exception:
-                    pass
-    return False
+    """True when a completed flagmanager restore invalidates prior applycal state on ``target``."""
+    return _flagmanager_restore_kind(entry, target) == "applycal"
 
 
 def _has_final_ap_gain_solve(entries: list[dict]) -> tuple[bool, int]:
@@ -245,13 +181,17 @@ def _probe_calibrator_count(
                     active_fids = {int(f) for s in scans for f in msmd.fieldsforscan(s)}
                 else:
                     active_fids = set(range(len(names)))
-                if not is_cal_split and target_fields_note is None and target_ids is not None:
-                    active_fids -= target_ids
                 cal_names: set[str] = set()
                 has_explicit_cal_intent = False
                 for fid in active_fids:
                     if not (0 <= fid < len(names)):
                         continue
+                    is_target_fid = (
+                        not is_cal_split
+                        and target_fields_note is None
+                        and target_ids is not None
+                        and fid in target_ids
+                    )
                     try:
                         f_intents = [str(x) for x in msmd.intentsforfield(fid)]
                     except Exception:
@@ -266,7 +206,7 @@ def _probe_calibrator_count(
                         if not (roles & _CAL_ROLES):
                             continue
                         has_explicit_cal_intent = True
-                    elif not is_cal_split and target_fields_note is not None:
+                    elif is_target_fid or (not is_cal_split and target_fields_note is not None):
                         continue
                     cal_names.add(names[fid])
                 if (
@@ -289,46 +229,94 @@ def _pol_state(
 ) -> tuple[list[str], bool, int]:
     """(pol solves completed, pol apply on every target field recorded, lines without keys).
 
+    Tracks the latest entry per canonical product path for gaincal/polcal solves
+    so a failed retry (exists=False) invalidates an earlier success on that
+    caltable. Tracks per-field polarisation apply coverage on ``target``, revoking
+    fields whenever a later applycal overwrites ``CORRECTED_DATA`` without all
+    three polarisation kinds or with a non-calflag applymode (e.g. ``calonly``).
     A gaincal, polcal or applycal line written before these tools recorded the
-    solve kind has no key to read. It does not count, and it is counted so the
+    solve kind has no key to read; it does not count, and is counted so the
     caller can say so.
     """
-    solves: set[str] = set()
+    latest_solve_by_key: dict[tuple[str, str], dict] = {}
     covered: set[int] = set()
     unkeyed = 0
-    for e in entries:
+
+    for idx, e in enumerate(entries):
         if _is_flagmanager_restore(e, target):
             covered.clear()
             continue
+        stage = e.get("stage")
+        if stage in (_GAINCAL, _POLCAL):
+            prod = e.get("product")
+            if isinstance(prod, str) and prod.strip():
+                try:
+                    prod_key = str(Path(prod).expanduser().resolve())
+                except Exception:
+                    prod_key = prod.strip()
+            else:
+                prod_key = f"__anon_{idx}"
+            latest_solve_by_key[(stage, prod_key)] = e
+            continue
+        if not _applycal_succeeded(e):
+            continue
+        m = _measurement(e)
+        if "pol_types" not in m:
+            unkeyed += 1
+            if _same_ms(e, target):
+                fids = _fields_covered(m.get("field"), names)
+                if fids is None:
+                    covered.clear()
+                else:
+                    covered -= fids
+            continue
+        if not _same_ms(e, target):
+            continue
+        fids = _fields_covered(m.get("field"), names)
+        raw_pol = m.get("pol_types")
+        kinds = [str(k).lower() for k in raw_pol] if isinstance(raw_pol, (list, tuple)) else []
+        has_all_pol = (
+            any(k.startswith("kcross") for k in kinds)
+            and any(k.startswith("df") for k in kinds)
+            and any(k.startswith("x") for k in kinds)
+        )
+        if has_all_pol and _is_calflag_apply(e):
+            if fids is not None:
+                covered |= fids
+        else:
+            if fids is None:
+                covered.clear()
+            else:
+                covered -= fids
+
+    solves: set[str] = set()
+    for e in latest_solve_by_key.values():
         if e.get("exists") is not True:
             continue
-        stage, m = e.get("stage"), _measurement(e)
+        stage = e.get("stage")
+        m = _measurement(e)
+        params = e.get("params") if isinstance(e.get("params"), dict) else {}
         if stage == _GAINCAL:
-            if "gaintype" not in m:
+            raw_gt = m.get("gaintype")
+            if raw_gt is None or (isinstance(raw_gt, str) and not raw_gt.strip()):
+                raw_gt = params.get("gaintype")
+            gt = raw_gt.strip().upper() if isinstance(raw_gt, str) else ""
+            if not gt:
                 unkeyed += 1
-            elif str(m["gaintype"]).upper() == "KCROSS":
+            elif gt == "KCROSS":
                 solves.add(_POL_KCROSS)
         elif stage == _POLCAL:
-            poltype = str(m.get("poltype", ""))
-            if "poltype" not in m:
+            raw_pt = m.get("poltype")
+            if raw_pt is None or (isinstance(raw_pt, str) and not raw_pt.strip()):
+                raw_pt = params.get("poltype")
+            pt = raw_pt.strip() if isinstance(raw_pt, str) else ""
+            if not pt:
                 unkeyed += 1
-            elif poltype.lower().startswith("df"):
+            elif pt.lower().startswith("df"):
                 solves.add(_POL_DTERMS)
-            elif poltype.upper().startswith("X"):
+            elif pt.upper().startswith("X"):
                 solves.add(_POL_XF)
-        elif stage == _APPLYCAL:
-            if "pol_types" not in m:
-                unkeyed += 1
-                continue
-            if not _same_ms(e, target) or not _is_calflag_apply(e):
-                continue
-            kinds = [str(k).lower() for k in m.get("pol_types") or []]
-            if (
-                any(k.startswith("kcross") for k in kinds)
-                and any(k.startswith("df") for k in kinds)
-                and any(k.startswith("x") for k in kinds)
-            ):
-                covered |= _fields_covered(m.get("field"), names) or set()
+
     order = (_POL_KCROSS, _POL_DTERMS, _POL_XF)
     applied = bool(target_ids) and target_ids <= covered
     return [k for k in order if k in solves], applied, unkeyed
@@ -350,14 +338,20 @@ def _target_applied(
         if _is_flagmanager_restore(e, target):
             any_apply = False
             covered.clear()
+            unreadable.clear()
             continue
-        if e.get("exists") is not True or e.get("stage") != _APPLYCAL:
+        if not _applycal_succeeded(e) or not _same_ms(e, target):
             continue
-        if not _same_ms(e, target) or not _is_calflag_apply(e):
-            continue
-        any_apply = True
         sel = _measurement(e).get("field")
         ids = _fields_covered(sel, names)
+        if not _is_calflag_apply(e):
+            if ids is None:
+                unreadable.append(repr(sel))
+                covered.clear()
+            else:
+                covered -= ids
+            continue
+        any_apply = True
         if ids is None:
             unreadable.append(repr(sel))
             continue
@@ -394,47 +388,6 @@ def _initial_bandpass_on(entries: list[dict], target: Path) -> bool:
         if isinstance(product, str) and Path(product).expanduser().resolve() == target:
             return True
     return False
-
-
-def _target_postcal_checked(
-    entries: list[dict], target: Path, names: list[str], target_ids: set[int]
-) -> tuple[bool, int, bool]:
-    """(postcal covered every target field after the last target applycal, lines without field,
-    any applycal touched a target field).
-
-    Presence only: a check counts because it ran on those fields, whatever it
-    measured. Judging the measured values is the caller's job. A postcal line
-    without a recorded ``field`` (written by an older tool) does not count, and
-    is counted so the caller can say so.
-    """
-    last_applycal_idx: int | None = None
-    for idx, e in enumerate(entries):
-        if e.get("exists") is not True or e.get("stage") != _APPLYCAL:
-            continue
-        if not _same_ms(e, target):
-            continue
-        # A calibrator-only re-apply does not change target CORRECTED_DATA, so it
-        # does not invalidate a postcal check already done on the target.
-        if (_fields_covered(_measurement(e).get("field"), names) or set()) & target_ids:
-            last_applycal_idx = idx
-    if last_applycal_idx is None:
-        return False, 0, False
-    covered: set[int] = set()
-    unkeyed = 0
-    for e in entries[last_applycal_idx + 1 :]:
-        if e.get("exists") is not True or e.get("stage") not in _POSTCAL_STAGES:
-            continue
-        if not _same_ms(e, target):
-            continue
-        m = _measurement(e)
-        col = str(m.get("datacolumn", "CORRECTED_DATA")).upper()
-        if e.get("stage") == _SPW_AMP_SEVERITY and col != "CORRECTED_DATA":
-            continue
-        if "field" not in m:
-            unkeyed += 1
-            continue
-        covered |= _fields_covered(m.get("field"), names) or set()
-    return bool(target_ids) and target_ids <= covered, unkeyed, True
 
 
 def _probe_corrected(ms_str: str) -> tuple[bool | None, str | None]:
