@@ -4126,3 +4126,559 @@ class TestReplayOrderingRollbacksAndPruning:
         recs_miss = reduction_log.load_effective_records(wd_miss)
         assert len(recs_miss) == 1
         assert recs_miss[0]["tool"] == "ms_tclean"
+
+    def test_spw_aware_applycal_dedup_patterns_and_fail_safe(self, tmp_path):
+        ms = _make_ms(tmp_path / "full.ms")
+        g1 = _make_caltable(tmp_path / "b1.G")
+        g2 = _make_caltable(tmp_path / "b2.G")
+        g3 = _make_caltable(tmp_path / "b3.G")
+
+        def _ap(spw, gt, **extra):
+            params = {
+                "ms_path": str(ms),
+                "field": extra.pop("field", "TARGET"),
+                "gaintable": [str(gt)],
+                **({"spw": spw} if spw is not None else {}),
+                **extra,
+            }
+            meas = {
+                "field": params["field"],
+                "applymode": params.get("applymode", "calflag"),
+                **({"spw": spw} if spw is not None else {}),
+            }
+            return {"stage": "applycal", "product": str(ms), "params": params, "measurement": meas}
+
+        # 1. Disjoint (0~7 + 8~15), overlapping (0~7 + 4~11), narrowing ('' + 0~7) ALL kept.
+        for label, seq, expected_spws in (
+            ("disjoint", [_ap("0~7", g1), _ap("8~15", g2)], ["0~7", "8~15"]),
+            ("overlapping", [_ap("0~7", g1), _ap("4~11", g2)], ["0~7", "4~11"]),
+            ("narrowing", [_ap("", g1), _ap("0~7", g2)], ["", "0~7"]),
+            # Widening (0~7 -> '') drops earlier cleanly.
+            ("widening", [_ap("0~7", g1), _ap("", g2)], [""]),
+            # Interleaved re-apply (0~7 -> 8~15 -> 0~7) drops first 0~7 and keeps [8~15, 0~7].
+            (
+                "interleaved_reapply",
+                [_ap("0~7", g1), _ap("8~15", g2), _ap("0~7", g3)],
+                ["8~15", "0~7"],
+            ),
+            # Unparseable CASA SPW syntax fails safe: never drops!
+            ("unparseable_neg_then_range", [_ap("!0", g1), _ap("1~7", g2)], ["!0", "1~7"]),
+            ("unparseable_range_then_neg", [_ap("1~7", g1), _ap("!0", g2)], ["1~7", "!0"]),
+            (
+                "unparseable_freq",
+                [_ap("1.4~1.6GHz", g1), _ap("0~7", g2)],
+                ["1.4~1.6GHz", "0~7"],
+            ),
+        ):
+            wd = tmp_path / f"ap_{label}"
+            wd.mkdir()
+            _append_stage_entries(wd, seq)
+            recs = reduction_log.load_effective_records(wd)
+            assert [r["params"].get("spw", "") for r in recs] == expected_spws, label
+
+        # 2. Malformed non-string spw=42 fails safe: never drops even identical 42+42.
+        wd_bad = tmp_path / "ap_malformed"
+        wd_bad.mkdir()
+        _append_stage_entries(
+            wd_bad,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(g1)],
+                        "spw": 42,
+                    },
+                    "measurement": {"field": "TARGET", "spw": 42},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(g1)],
+                        "spw": 42,
+                    },
+                    "measurement": {"field": "TARGET", "spw": 42},
+                },
+            ],
+        )
+        assert len(reduction_log.load_effective_records(wd_bad)) == 2
+
+        # 3. Sparse record missing "field" is NOT dropped by a later field="" applycal.
+        wd_sparse = tmp_path / "ap_sparse"
+        wd_sparse.mkdir()
+        _append_stage_entries(
+            wd_sparse,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "gaintable": [str(g1)]},
+                    "measurement": {"applymode": "calflag"},
+                },
+                _ap("", g2, field=""),
+            ],
+        )
+        assert len(reduction_log.load_effective_records(wd_sparse)) == 2
+
+    def test_spw_scoped_calonly_hi_rollback_orphan_guard_and_initial_bandpass(self, tmp_path):
+        ms = _make_ms(tmp_path / "full.ms")
+        cal_ms = _make_ms(tmp_path / "calibrators.ms")
+        b1_g = _make_caltable(tmp_path / "band1.G")
+        b2_g = _make_caltable(tmp_path / "band2.G")
+        good_b1 = _make_caltable(tmp_path / "good_band1.G")
+
+        # 1. calonly(0~7) -> calflag(8~15) -> tclean(0~7) KEEPS calonly(0~7)!
+        wd_keep = tmp_path / "calonly_keep_spw"
+        wd_keep.mkdir()
+        img_k = wd_keep / "b1.image"
+        img_k.mkdir()
+        _append_stage_entries(
+            wd_keep,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "0~7",
+                        "gaintable": [str(b1_g)],
+                        "applymode": "calonly",
+                    },
+                    "measurement": {"field": "TARGET", "spw": "0~7", "applymode": "calonly"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "8~15",
+                        "gaintable": [str(b2_g)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "TARGET", "spw": "8~15", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img_k),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "0~7",
+                        "imagename": str(wd_keep / "b1"),
+                        "savemodel": "none",
+                    },
+                },
+            ],
+        )
+        recs_k = reduction_log.load_effective_records(wd_keep)
+        assert [r["tool"] for r in recs_k] == ["ms_applycal", "ms_applycal", "ms_tclean"]
+        assert recs_k[0]["params"]["applymode"] == "calonly"
+
+        # Same sequence with reader on disjoint 8~15 DROPS calonly(0~7).
+        wd_drop = tmp_path / "calonly_drop_spw"
+        wd_drop.mkdir()
+        img_d = wd_drop / "b2.image"
+        img_d.mkdir()
+        _append_stage_entries(
+            wd_drop,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "0~7",
+                        "gaintable": [str(b1_g)],
+                        "applymode": "calonly",
+                    },
+                    "measurement": {"field": "TARGET", "spw": "0~7", "applymode": "calonly"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "8~15",
+                        "gaintable": [str(b2_g)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "TARGET", "spw": "8~15", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img_d),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "8~15",
+                        "imagename": str(wd_drop / "b2"),
+                        "savemodel": "none",
+                    },
+                },
+            ],
+        )
+        recs_d = reduction_log.load_effective_records(wd_drop)
+        assert [r["tool"] for r in recs_d] == ["ms_applycal", "ms_tclean"]
+        assert recs_d[0]["params"]["spw"] == "8~15"
+
+        # 2. Rolled-back 0~7 followed by kept 8~15 MUST NOT orphan-prune band1.G!
+        wd_rb = tmp_path / "rollback_no_orphan_cascade"
+        wd_rb.mkdir()
+        _append_stage_entries(
+            wd_rb,
+            [
+                {
+                    "stage": "gaincal",
+                    "product": str(b1_g),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(b1_g), "spw": "0~7"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "0~7",
+                        "gaintable": [str(b1_g)],
+                    },
+                    "measurement": {"field": "TARGET", "spw": "0~7", "applymode": "calflag"},
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+                    },
+                    "measurement": {"mode": "restore", "versionname": "applycal_1"},
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(b2_g),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(b2_g), "spw": "8~15"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "8~15",
+                        "gaintable": [str(b2_g)],
+                    },
+                    "measurement": {"field": "TARGET", "spw": "8~15", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_rb = reduction_log.load_effective_records(wd_rb)
+        assert [r["tool"] for r in recs_rb] == ["ms_gaincal", "ms_gaincal", "ms_applycal"]
+        assert recs_rb[0]["outputs"]["product"] == str(b1_g)
+        assert recs_rb[1]["outputs"]["product"] == str(b2_g)
+
+        # Replacement on overlapping 0~7 DOES cleanly orphan-prune rolled-back band1.G!
+        wd_rb2 = tmp_path / "rollback_same_spw_prunes"
+        wd_rb2.mkdir()
+        _append_stage_entries(
+            wd_rb2,
+            [
+                {
+                    "stage": "gaincal",
+                    "product": str(b1_g),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(b1_g), "spw": "0~7"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "0~7",
+                        "gaintable": [str(b1_g)],
+                    },
+                    "measurement": {"field": "TARGET", "spw": "0~7", "applymode": "calflag"},
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+                    },
+                    "measurement": {"mode": "restore", "versionname": "applycal_1"},
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(good_b1),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(good_b1), "spw": "0~7"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "0~7",
+                        "gaintable": [str(good_b1)],
+                    },
+                    "measurement": {"field": "TARGET", "spw": "0~7", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_rb2 = reduction_log.load_effective_records(wd_rb2)
+        assert [r["tool"] for r in recs_rb2] == ["ms_gaincal", "ms_applycal"]
+        assert recs_rb2[0]["outputs"]["product"] == str(good_b1)
+
+        # 3. initial_bandpass all_spw scoped against disjoint vs overlapping initial_rflag.
+        wd_ib = tmp_path / "ib_all_spw_disjoint"
+        wd_ib.mkdir()
+        ib_g = _make_caltable(wd_ib / "init.g")
+        ib_b = _make_caltable(wd_ib / "init.b")
+        p1 = {"ms_path": str(cal_ms), "workdir": str(wd_ib), "all_spw": "0~7", "ref_ant": "ea01"}
+        p2 = {"ms_path": str(cal_ms), "workdir": str(wd_ib), "all_spw": "0~7", "ref_ant": "ea02"}
+        _append_stage_entries(
+            wd_ib,
+            [
+                {"stage": "initial_bandpass", "product": str(ib_g), "params": p1},
+                {"stage": "initial_bandpass", "product": str(ib_b), "params": p1},
+                {"stage": "initial_bandpass", "product": str(cal_ms), "params": p1},
+                {
+                    "stage": "initial_rflag",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "field": "3C147", "spw": "8~15"},
+                    "measurement": {"field": "3C147", "spw": "8~15"},
+                },
+                {"stage": "initial_bandpass", "product": str(ib_g), "params": p2},
+                {"stage": "initial_bandpass", "product": str(ib_b), "params": p2},
+                {"stage": "initial_bandpass", "product": str(cal_ms), "params": p2},
+            ],
+        )
+        recs_ib = reduction_log.load_effective_records(wd_ib)
+        assert [r["tool"] for r in recs_ib] == ["ms_apply_initial_rflag", "ms_initial_bandpass"]
+        assert recs_ib[1]["params"]["ref_ant"] == "ea02"
+
+    def test_spw_forward_eviction_canonical_sig_and_setjy_dedup(self, tmp_path):
+        ms = _make_ms(tmp_path / "full.ms")
+        cal_ms = _make_ms(tmp_path / "calibrators.ms")
+        b1_g = _make_caltable(tmp_path / "b1.G")
+        b2_g = _make_caltable(tmp_path / "b2.G")
+
+        # 1. Forward-pass eviction is SPW-scoped AND canonicalizes "0, 1" == "0~1" & "*" == "".
+        wd_f = tmp_path / "fwd_spw"
+        wd_f.mkdir()
+        img_f = wd_f / "src.image"
+        img_f.mkdir()
+        _append_stage_entries(
+            wd_f,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "0, 1",
+                        "gaintable": [str(b1_g)],
+                    },
+                    "measurement": {"field": "TARGET", "spw": "0,1", "applymode": "calflag"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "8~15",
+                        "gaintable": [str(b2_g)],
+                    },
+                    "measurement": {"field": "TARGET", "spw": "8~15", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img_f),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "imagename": str(wd_f / "src"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                # Exact semantic duplicate of first applycal ("0~1" == "0, 1"), NOT evicted by 8~15!
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "0~1",
+                        "gaintable": [str(b1_g)],
+                    },
+                    "measurement": {"field": "TARGET", "spw": "0~1", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_f = reduction_log.load_effective_records(wd_f)
+        assert [r["tool"] for r in recs_f] == ["ms_applycal", "ms_applycal", "ms_tclean"]
+
+        # "*" == "" canonical sig collapse across tclean (incl. measurement-only spw).
+        wd_star = tmp_path / "fwd_star"
+        wd_star.mkdir()
+        img_s = wd_star / "star.image"
+        img_s.mkdir()
+        _append_stage_entries(
+            wd_star,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(b1_g)],
+                    },
+                    "measurement": {"field": "TARGET", "spw": "*", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img_s),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "imagename": str(wd_star / "star"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "spw": "",
+                        "gaintable": [str(b1_g)],
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_star = reduction_log.load_effective_records(wd_star)
+        assert [r["tool"] for r in recs_star] == ["ms_applycal", "ms_tclean"]
+
+        # 2. setjy_polcal & setjy SPW-cover dedup (disjoint, interleaved reapply, widening,
+        #    and full_pol-narrowed measurement["spw"]).
+        wd_sj = tmp_path / "setjy_spw"
+        wd_sj.mkdir()
+        _append_stage_entries(
+            wd_sj,
+            [
+                # Disjoint setjy_polcal: 0~7 then 8~15 then 0~7 -> first 0~7 dropped, [8~15, 0~7] kept.
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(cal_ms),
+                    "params": {
+                        "ms_path": str(cal_ms),
+                        "field": "3C286",
+                        "spw": "0~7",
+                        "polindex_deg": 1,
+                    },
+                    "measurement": {"field": "3C286", "spw": "0~7"},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(cal_ms),
+                    "params": {
+                        "ms_path": str(cal_ms),
+                        "field": "3C286",
+                        "spw": "8~15",
+                        "polindex_deg": 2,
+                    },
+                    "measurement": {"field": "3C286", "spw": "8~15"},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(cal_ms),
+                    "params": {
+                        "ms_path": str(cal_ms),
+                        "field": "3C286",
+                        "spw": "0~7",
+                        "polindex_deg": 3,
+                    },
+                    "measurement": {"field": "3C286", "spw": "0~7"},
+                },
+                # Disjoint setjy: 0~7 and 8~15 both preserved!
+                {
+                    "stage": "setjy",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "spw": "0~7", "usescratch": True},
+                    "measurement": {"spw": "0~7"},
+                },
+                {
+                    "stage": "setjy",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "spw": "8~15", "usescratch": True},
+                    "measurement": {"spw": "8~15"},
+                },
+            ],
+        )
+        recs_sj = reduction_log.load_effective_records(wd_sj)
+        polcals = [r for r in recs_sj if r["tool"] == "ms_setjy_polcal"]
+        setjys = [r for r in recs_sj if r["tool"] == "ms_setjy"]
+        assert [(r["params"]["spw"], r["params"]["polindex_deg"]) for r in polcals] == [
+            ("8~15", 2),
+            ("0~7", 3),
+        ]
+        assert [r["params"]["spw"] for r in setjys] == ["0~7", "8~15"]
+
+        # setjy_polcal with measurement["spw"]="2~9" (narrowed from params["spw"]="0~9")
+        # must NOT falsely drop an earlier setjy_polcal(spw="0~1")!
+        wd_nar = tmp_path / "setjy_polcal_narrow_meas"
+        wd_nar.mkdir()
+        _append_stage_entries(
+            wd_nar,
+            [
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "field": "3C286", "spw": "0~1"},
+                    "measurement": {"field": "3C286", "spw": "0~1"},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "field": "3C286", "spw": "0~9"},
+                    "measurement": {"field": "3C286", "spw": "2~9"},
+                },
+            ],
+        )
+        assert len(reduction_log.load_effective_records(wd_nar)) == 2
+
+        # Widening setjy(0~7 -> "") drops the earlier narrower setjy.
+        wd_wide = tmp_path / "setjy_wide"
+        wd_wide.mkdir()
+        _append_stage_entries(
+            wd_wide,
+            [
+                {
+                    "stage": "setjy",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "spw": "0~7", "usescratch": False},
+                    "measurement": {"spw": "0~7"},
+                },
+                {
+                    "stage": "setjy",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "spw": "", "usescratch": True},
+                    "measurement": {"spw": ""},
+                },
+            ],
+        )
+        recs_wide = reduction_log.load_effective_records(wd_wide)
+        assert len(recs_wide) == 1 and recs_wide[0]["params"]["usescratch"] is True

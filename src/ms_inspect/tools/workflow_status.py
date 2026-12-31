@@ -44,12 +44,20 @@ from pathlib import Path
 from ms_inspect.util.calibrators import role_from_intents
 from ms_inspect.util.casa_context import open_msmd, open_table
 from ms_inspect.util.formatting import field, response_envelope
+from ms_inspect.util.selection import format_spw_ranges
 from ms_inspect.util.stage_log import STAGE_LOG_NAME, completed_stages, products_for, read_stage_log
 from ms_inspect.util.workflow_state import (
     APPLYCAL_STAGE as _APPLYCAL,
 )
 from ms_inspect.util.workflow_state import (
-    applycal_succeeded as _applycal_succeeded,
+    POSTCAL_STAGES as _POSTCAL_STAGES,
+)
+from ms_inspect.util.workflow_state import (
+    SpwCoverage,
+    active_applycal_coverage,
+    entry_spw_sel,
+    evaluate_spw_coverage,
+    probe_field_observed_spws,
 )
 from ms_inspect.util.workflow_state import (
     entry_measurement as _measurement,
@@ -58,13 +66,7 @@ from ms_inspect.util.workflow_state import (
     entry_same_ms as _same_ms,
 )
 from ms_inspect.util.workflow_state import (
-    fields_covered as _fields_covered,
-)
-from ms_inspect.util.workflow_state import (
     flagmanager_restore_kind as _flagmanager_restore_kind,
-)
-from ms_inspect.util.workflow_state import (
-    is_calflag_apply as _is_calflag_apply,
 )
 from ms_inspect.util.workflow_state import (
     probe_target_fields as _probe_target_fields,
@@ -224,70 +226,29 @@ def _probe_calibrator_count(
     return None
 
 
-def _pol_state(
-    entries: list[dict], target: Path, names: list[str], target_ids: set[int]
-) -> tuple[list[str], bool, int]:
-    """(pol solves completed, pol apply on every target field recorded, lines without keys).
+def _pol_solves_state(entries: list[dict]) -> tuple[list[str], int]:
+    """(pol solves completed, unkeyed solve line count).
 
     Tracks the latest entry per canonical product path for gaincal/polcal solves
     so a failed retry (exists=False) invalidates an earlier success on that
-    caltable. Tracks per-field polarisation apply coverage on ``target``, revoking
-    fields whenever a later applycal overwrites ``CORRECTED_DATA`` without all
-    three polarisation kinds or with a non-calflag applymode (e.g. ``calonly``).
-    A gaincal, polcal or applycal line written before these tools recorded the
-    solve kind has no key to read; it does not count, and is counted so the
-    caller can say so.
+    caltable.
     """
     latest_solve_by_key: dict[tuple[str, str], dict] = {}
-    covered: set[int] = set()
     unkeyed = 0
 
     for idx, e in enumerate(entries):
-        if _is_flagmanager_restore(e, target):
-            covered.clear()
-            continue
         stage = e.get("stage")
-        if stage in (_GAINCAL, _POLCAL):
-            prod = e.get("product")
-            if isinstance(prod, str) and prod.strip():
-                try:
-                    prod_key = str(Path(prod).expanduser().resolve())
-                except Exception:
-                    prod_key = prod.strip()
-            else:
-                prod_key = f"__anon_{idx}"
-            latest_solve_by_key[(stage, prod_key)] = e
+        if stage not in (_GAINCAL, _POLCAL):
             continue
-        if not _applycal_succeeded(e):
-            continue
-        m = _measurement(e)
-        if "pol_types" not in m:
-            unkeyed += 1
-            if _same_ms(e, target):
-                fids = _fields_covered(m.get("field"), names)
-                if fids is None:
-                    covered.clear()
-                else:
-                    covered -= fids
-            continue
-        if not _same_ms(e, target):
-            continue
-        fids = _fields_covered(m.get("field"), names)
-        raw_pol = m.get("pol_types")
-        kinds = [str(k).lower() for k in raw_pol] if isinstance(raw_pol, (list, tuple)) else []
-        has_all_pol = (
-            any(k.startswith("kcross") for k in kinds)
-            and any(k.startswith("df") for k in kinds)
-            and any(k.startswith("x") for k in kinds)
-        )
-        if has_all_pol and _is_calflag_apply(e):
-            if fids is not None:
-                covered |= fids
+        prod = e.get("product")
+        if isinstance(prod, str) and prod.strip():
+            try:
+                prod_key = str(Path(prod).expanduser().resolve())
+            except Exception:
+                prod_key = prod.strip()
         else:
-            if fids is None:
-                covered.clear()
-            else:
-                covered -= fids
+            prod_key = f"__anon_{idx}"
+        latest_solve_by_key[(stage, prod_key)] = e
 
     solves: set[str] = set()
     for e in latest_solve_by_key.values():
@@ -318,45 +279,52 @@ def _pol_state(
                 solves.add(_POL_XF)
 
     order = (_POL_KCROSS, _POL_DTERMS, _POL_XF)
-    applied = bool(target_ids) and target_ids <= covered
-    return [k for k in order if k in solves], applied, unkeyed
+    return [k for k in order if k in solves], unkeyed
 
 
-def _target_applied(
-    entries: list[dict], target: Path, names: list[str], target_ids: set[int]
-) -> tuple[bool, bool, list[str]]:
-    """(any applycal on ``target``, every target field applied, unreadable selections).
-
-    The first value is the plain presence answer, kept for the log-versus-MS
-    warnings. The second is the gate: the recorded ``field`` selections of the
-    completed applycal entries on ``target`` must together cover every target field.
-    """
-    any_apply = False
-    covered: set[int] = set()
-    unreadable: list[str] = []
-    for e in entries:
-        if _is_flagmanager_restore(e, target):
-            any_apply = False
-            covered.clear()
-            unreadable.clear()
-            continue
-        if not _applycal_succeeded(e) or not _same_ms(e, target):
-            continue
-        sel = _measurement(e).get("field")
-        ids = _fields_covered(sel, names)
-        if not _is_calflag_apply(e):
-            if ids is None:
-                unreadable.append(repr(sel))
-                covered.clear()
+def _format_uncalibrated_spw_map(
+    uncovered_by_field: dict[int, set[int] | None],
+    cov_by_field: dict[int, SpwCoverage],
+    names: list[str],
+) -> dict[str, list[int] | str]:
+    """Format uncovered target SpWs per field name without producing empty-range strings."""
+    out: dict[str, list[int] | str] = {}
+    for fid, missing in uncovered_by_field.items():
+        fname = names[fid] if fid < len(names) else str(fid)
+        if missing is not None:
+            out[fname] = sorted(missing)
+        else:
+            cov = cov_by_field.get(fid, SpwCoverage.empty())
+            if cov.is_empty():
+                out[fname] = "all (none applied)"
             else:
-                covered -= ids
-            continue
-        any_apply = True
-        if ids is None:
-            unreadable.append(repr(sel))
-            continue
-        covered |= ids
-    return any_apply, bool(target_ids) and target_ids <= covered, unreadable
+                out[fname] = f"unknown (only SpWs '{cov.format_covered()}' applied)"
+    return out
+
+
+def _format_partial_spw_warning(
+    label: str,
+    uncovered_by_field: dict[int, set[int] | None],
+    cov_by_field: dict[int, SpwCoverage],
+    names: list[str],
+) -> str:
+    """Build a concise warning summarizing partial SpW coverage across target fields."""
+    details: list[str] = []
+    for fid, missing in uncovered_by_field.items():
+        fname = names[fid] if fid < len(names) else str(fid)
+        cov = cov_by_field.get(fid, SpwCoverage.empty())
+        if missing is not None:
+            details.append(
+                f"{fname!r}: covered {cov.format_covered()}, "
+                f"uncalibrated '{format_spw_ranges(missing)}'"
+            )
+        elif cov.is_empty():
+            details.append(f"{fname!r}: none applied")
+        else:
+            details.append(
+                f"{fname!r}: only SpWs '{cov.format_covered()}' applied (MS SpW probe unavailable)"
+            )
+    return f"Partial {label} SpW coverage on target field(s): {'; '.join(details)}."
 
 
 def _initial_rflag_mode(entries: list[dict]) -> str | None:
@@ -506,9 +474,83 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
     )
     names_ = target_names or []
     ids_ = target_ids or set()
-    any_target_apply, target_applied, unreadable_apply = _target_applied(entries, p, names_, ids_)
-    target_postcal_checked, unkeyed_postcal, _ = _target_postcal_checked(entries, p, names_, ids_)
-    pol_solves_done, pol_applied_target, unkeyed = _pol_state(entries, p, names_, ids_)
+    apply_state = active_applycal_coverage(entries, p, names_)
+    any_target_apply = apply_state.any_calflag_apply
+    unreadable_apply = apply_state.unreadable_fields
+    unreadable_apply_spws = apply_state.unreadable_spws
+
+    has_partial_calflag = any(
+        (cov := apply_state.calflag_by_field.get(fid)) is not None and cov.is_partial()
+        for fid in ids_
+    )
+    has_partial_pol = pol and any(
+        (pcov := apply_state.pol_by_field.get(fid)) is not None and pcov.is_partial()
+        for fid in ids_
+    )
+    has_scoped_postcal = any_target_apply and any(
+        e.get("exists") is True
+        and _same_ms(e, p)
+        and e.get("stage") in _POSTCAL_STAGES
+        and entry_spw_sel(e) not in ("", "*")
+        for e in entries
+    )
+
+    observed_spws_by_field: dict[int, set[int]] | None = None
+    n_spw_fallback: int | None = None
+    if (
+        ms_valid
+        and target_fields_error is None
+        and ids_
+        and (has_partial_calflag or has_partial_pol or has_scoped_postcal)
+    ):
+        observed_spws_by_field = probe_field_observed_spws(ms_str, ids_)
+        casa_calls.append("msmd.spwsforfield + MAIN FLAG — observed target SpWs")
+        if observed_spws_by_field is None and (p / "SPECTRAL_WINDOW").exists():
+            try:
+                with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+                    n_spw_fallback = int(tb.nrows())
+            except Exception:
+                n_spw_fallback = None
+
+    target_applied, uncovered_target_by_field = evaluate_spw_coverage(
+        apply_state.calflag_by_field,
+        ids_,
+        observed_spws_by_field,
+        n_spw=n_spw_fallback,
+        require_applied_when_empty_obs=True,
+    )
+    target_postcal_checked, unkeyed_postcal, _ = _target_postcal_checked(
+        entries,
+        p,
+        names_,
+        ids_,
+        observed_spws_by_field=observed_spws_by_field,
+        n_spw=n_spw_fallback,
+    )
+    pol_solves_done, unkeyed_pol_solves = _pol_solves_state(entries)
+    unkeyed = unkeyed_pol_solves + apply_state.unkeyed_pol_applies
+    pol_applied_target, uncovered_pol_by_field = evaluate_spw_coverage(
+        apply_state.pol_by_field,
+        ids_,
+        observed_spws_by_field,
+        n_spw=n_spw_fallback,
+        require_applied_when_empty_obs=True,
+    )
+    has_any_pol_on_target = any(
+        not apply_state.pol_by_field.get(fid, SpwCoverage.empty()).is_empty() for fid in ids_
+    )
+    uncalibrated_target_spws = (
+        _format_uncalibrated_spw_map(
+            uncovered_target_by_field, apply_state.calflag_by_field, names_
+        )
+        if (has_partial_calflag and not target_applied)
+        else {}
+    )
+    uncalibrated_pol_target_spws = (
+        _format_uncalibrated_spw_map(uncovered_pol_by_field, apply_state.pol_by_field, names_)
+        if (pol and has_partial_pol and not pol_applied_target)
+        else {}
+    )
     pol_solved = (
         _POL_KCROSS in pol_solves_done
         and _POL_DTERMS in pol_solves_done
@@ -590,6 +632,29 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
         warnings.append(
             f"applycal line(s) on {ms_str} record a field selection that matches no field"
             f" in the MS ({', '.join(unreadable_apply)}). They do not count toward the target."
+        )
+    if unreadable_apply_spws:
+        warnings.append(
+            f"applycal line(s) on {ms_str} record an unreadable SpW selection"
+            f" ({', '.join(unreadable_apply_spws)}). They do not count toward SpW coverage."
+        )
+    if uncalibrated_target_spws:
+        warnings.append(
+            _format_partial_spw_warning(
+                "applycal",
+                uncovered_target_by_field,
+                apply_state.calflag_by_field,
+                names_,
+            )
+        )
+    if uncalibrated_pol_target_spws:
+        warnings.append(
+            _format_partial_spw_warning(
+                "polarization applycal",
+                uncovered_pol_by_field,
+                apply_state.pol_by_field,
+                names_,
+            )
         )
     if unkeyed_postcal:
         warnings.append(
@@ -674,8 +739,8 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
                 "PARTIAL",
                 note=(
                     "CORRECTED_DATA column exists on the target MS, but the recorded applycal"
-                    " field selections do not cover every target field"
-                    " (see target_applied_all_fields)."
+                    " field/SpW selections do not cover every target field and observed"
+                    " unflagged SpW (see target_applied_all_fields and uncalibrated_target_spws)."
                 ),
             )
             if (corrected_target is True and any_target_apply and not target_applied)
@@ -716,6 +781,7 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
             if target_fields_error is not None
             else field(target_applied)
         ),
+        "uncalibrated_target_spws": uncalibrated_target_spws,
         "target_spectrum_checked": (
             field(None, "UNAVAILABLE", note="target fields unknown: probe failed")
             if target_fields_error is not None
@@ -727,7 +793,21 @@ def run(ms_path: str, workdir: str, stokes: str = "I") -> dict:
     }
     if pol:
         data["polcal_solves_completed"] = pol_solves_done
-        data["pol_applied_target"] = field(pol_applied_target)
+        data["pol_applied_target"] = (
+            field(True)
+            if pol_applied_target
+            else field(
+                False,
+                "PARTIAL",
+                note=(
+                    "Polarization applycal does not cover every target field and observed"
+                    " unflagged SpW (see uncalibrated_pol_target_spws)."
+                ),
+            )
+            if has_any_pol_on_target
+            else field(False)
+        )
+        data["uncalibrated_pol_target_spws"] = uncalibrated_pol_target_spws
     return response_envelope(
         tool_name=TOOL_NAME,
         ms_path=ms_path,
