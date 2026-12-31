@@ -234,7 +234,7 @@ directly in bash (not even for read-only inspection, diagnostics, or scratch-MS 
 | `{STOKES}` | Step 0 | the `stokes:` argument; omitted -> `'I'`, also when polcal ran |
 | `{POINTING_CENTERS}` | `ms_field_list` | RA/Dec of each target pointing and `mosaic_groups[]` (`extent_ra_arcmin`, `extent_dec_arcmin`, `max_extent_arcmin`) |
 | `{PHASECENTER}` | `ms_field_list` | `mosaic_groups[].bbox_center_j2000` (MANDATORY on every multi-pointing mosaic; check `central_field_id` / `central_field_name` / `central_field_offset_arcmin` for hollow mosaics) |
-| `{SURVIVING_SPWS}` | `postcal` / `ms_spw_amp_severity` | comma-separated clean continuum SPWs (or `''` if all SPWs are clean) |
+| `{SURVIVING_SPWS}` | `postcal` / `ms_spw_amp_severity` | comma-separated clean continuum SPWs (or `''` if all SPWs are clean; strip any `:chan` suffix before `ms_spw_amp_severity`, keeping `:chan` intact for `ms_tclean`) |
 | `{MAX_BASELINE_M}` | `ms_baseline_lengths` | `max_baseline_m` |
 | `{CENTER_FREQ_HZ}` | `ms_radiometer_estimate` | `center_freq_hz` (also read `min_freq_hz` for PB `imsize` and `max_freq_hz` for wideband/cube `cell`) |
 | `{BANDWIDTH_HZ}` | `ms_radiometer_estimate` | `total_bw_hz` (`eff_bw_hz` is unflagged effective bandwidth; for thermal RMS only) |
@@ -297,8 +297,9 @@ residual spike of incoherent data looks like a source.
 2. Spectrum, on continuum SPWs only (never spectral-line or maser SPWs, never
    rest-frequency line windows): `ms_spw_amp_severity(ms_path,
    datacolumn=('DATA' if {DATACOLUMN} == 'data' else 'CORRECTED_DATA'),
-   field='{TARGET_FIELD}', spw='{SURVIVING_SPWS}', workdir={WORKDIR})`,
-   checked against `T.spectrum`.
+   field='{TARGET_FIELD}', spw=<{SURVIVING_SPWS} stripped of any :chan suffix>,
+   workdir={WORKDIR})`, checked against `T.spectrum` (keep any `:chan` suffix
+   in `{SURVIVING_SPWS}` intact for `ms_tclean`).
 3. Pass -> Step 1. Fail -> stop and report "run postcal" (A3). RFI triage
    and `{SURVIVING_SPWS}` come from 13-postcal-rfi-flagging.md.
 

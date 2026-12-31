@@ -135,47 +135,63 @@ S1.  Verify prerequisites and extract prior state (Step 1):
          while DATA remains unpeeled; gaincal/applycal read DATA and would
          un-peel CORRECTED_DATA -- split CORRECTED_DATA to a new DATA-only MS
          first if selfcal is wanted). If failed -> hard stop.
-       * Extract {BASE_GAINTABLE}, {BASE_GAINFIELD}, {BASE_INTERP},
-         {BASE_SPWMAP} (= params.spwmap or []), and {BASE_POL_TYPES}
-         (= measurement.pol_types) strictly from the latest completed
-         applymode='calflag' applycal entry on {VIS} covering {TARGET_FIELD}
-         whose gaintable excludes pcal1.g and unity.g (if any; do NOT exclude
-         pre-selfcal applycal entries merely because a later
-         flagmanager(mode='restore') ran). If the pointings in {TARGET_FIELD}
-         do NOT share one single prior applycal stack (e.g. separate
-         phase-calibrator groups), hard stop and selfcal each phase-cal group
-         separately. Also note any other OBSERVE_TARGET fields on {VIS} that
-         had a completed applymode='calflag' applycal (excluding pcal1.g /
-         unity.g) as {OTHER_APPLIED_TARGETS} with their stacks for rollback.
+       * Scan the latest pre-selfcal batch of completed applymode='calflag' /
+         'calflagstrict' applycal entries on {VIS} covering {TARGET_FIELD}
+         (excluding pcal1.g and unity.g; stop at any pre-selfcal applycal-type
+         flagmanager(mode='restore') such as 07 C13r, while ignoring a crashed
+         S6 flagmanager(mode='restore') after pcal1.g):
+         - Extract {BASE_SPW} = union of SPWs across those entries
+           (measurement.spw or params.spw or '', treating '*' as ''; '' if any
+           entry covers all SPWs), and {I_GAINTABLE}, {I_GAINFIELD},
+           {I_INTERP}, {I_SPWMAP} (= params.spwmap or []) = the shared
+           Stokes-I base stack (with any kcross.K / dterms.D / polangle.X and
+           aligned entries stripped). If the pointings in {TARGET_FIELD} do NOT
+           share one single Stokes-I prior applycal stack (e.g. separate
+           phase-calibrator groups), hard stop and selfcal each phase-cal group
+           separately.
+         - Extract {POL_BASE_SPW} = union of SPWs across those entries whose
+           measurement.pol_types holds Kcross, Df, Xf ('' if all-SPW, 'none'
+           if no pol applycal exists) and {BASE_POL_TYPES} (=
+           measurement.pol_types from the latest pol applycal, else []).
+         - Also note any other OBSERVE_TARGET fields on {VIS} with completed
+           pre-selfcal calflag/calflagstrict applycal (excluding pcal1.g /
+           unity.g) as {OTHER_APPLIED_TARGETS}, recording each target's pre-S4
+           Stokes-I stack/SPW plus (if any) pol stack/SPW for rollback.
        * Detect pre-calibrated DATA-only split MS: {IS_PRECAL_SPLIT} = True
          iff {TCLEAN_PARAMS}.datacolumn == 'data' AND stage_log.jsonl has no
          prior pre-selfcal applycal (excluding pcal1.g / unity.g) / preflag /
          calibrate entries on {VIS}.
        * Find the gain.G gaincal entry (if present) -> note prior refant
          ({PRIOR_REFANT}).
-     - Set {SPW} = explicit spw: argument if given, else {TCLEAN_PARAMS}.spw
-       (whole-SPW syntax or ''). Set {PB_LEVEL} = explicit pb_level / pbmask
-       (default 0.1).
+     - Set {SPW} = explicit spw: argument if given, else {TCLEAN_PARAMS}.spw,
+       stripped of any :chan suffix (whole-SPW syntax or ''). If {BASE_SPW}
+       is non-empty and {SPW} is non-empty with any SPW outside {BASE_SPW} ->
+       hard stop (S2 also enforces {GAINCAL_SPW} <= {BASE_SPW} when {SPW} ==
+       ''). Set {PB_LEVEL} = explicit pb_level / pbmask (default 0.1).
      - Resolve {POL_TABLES} and {PARANG}:
-       * If {IS_PRECAL_SPLIT}: set {BASE_GAINTABLE} = [], {BASE_GAINFIELD} =
-         [], {BASE_INTERP} = [], {BASE_SPWMAP} = [], {POL_TABLES} = [],
-         {PARANG} = False.
+       * If {IS_PRECAL_SPLIT}: set {I_GAINTABLE} = {BASE_GAINTABLE} = [],
+         {I_GAINFIELD} = {BASE_GAINFIELD} = [], {I_INTERP} = {BASE_INTERP} =
+         [], {I_SPWMAP} = {BASE_SPWMAP} = [], {BASE_SPW} = '', {POL_BASE_SPW}
+         = 'none', {POL_TABLES} = [], {PARANG} = False.
        * Else: set {PARANG} = True. If pol_tables: arg is supplied, set
          {POL_TABLES} to those paths in order [kcross.K, dterms.D, polangle.X];
-         else keep any pol tables already in {BASE_GAINTABLE}.
-         Strip any existing pol tables (kcross.K / dterms.D / polangle.X) and
-         their aligned gainfield / interp / spwmap entries from
-         {BASE_GAINTABLE}, then append {POL_TABLES} once with gainfield='',
-         interp='nearest', and aligned spwmap (preserving any multiband
-         kcross.K spwmap = [min_spw_id] * n_spw from stage_log.jsonl, [] for
-         per-SPW tables, or empty [] if all tables are per-SPW). Verify every
-         table in {BASE_GAINTABLE} exists on disk.
+         else keep any pol tables from the active pol applycal. Build
+         {BASE_GAINTABLE} = {I_GAINTABLE} + {POL_TABLES} (deduplicated once),
+         appending gainfield='', interp='nearest', and aligned spwmap
+         (preserving any multiband kcross.K spwmap = [kcross_spw_id] * n_spw
+         from stage_log.jsonl, [] for per-SPW tables, or empty [] if all
+         tables are per-SPW). Verify every table in {BASE_GAINTABLE} exists on
+         disk.
+     - Call ms_spectral_window_list({VIS}) (reused in S2) -> set
+       {POL_SPW_SCOPE} = active (has_data != False) 4-corr full-Stokes SPWs
+       (cross-hands RL/LR or XY/YX) intersected with ({SPW} or {BASE_SPW})
+       when non-empty.
      - Recover any crashed prior S4--S6 attempt on {VIS} BEFORE calling
        ms_workflow_status (inspect the latest applycal or
        ms_casa_task:flagmanager(mode='restore') entry on {VIS}):
        * If that latest entry is an applycal containing pcal1.g -> run full S6
          Rollback Steps 1--3 (quarantine stray {IMAGENAME}_sc1.*, restore
-         pre-S4 applycal_* flagbackup, AND re-apply {BASE_GAINTABLE} / unity.g
+         pre-S4 applycal_* flagbackup, AND re-apply pre-S4 stacks / unity.g
          to restore CORRECTED_DATA and target coverage).
        * Else if that latest entry is flagmanager(mode='restore') (mid-rollback
          crash before Step 3) -> quarantine any stray {IMAGENAME}_sc1.* and run
@@ -184,13 +200,15 @@ S1.  Verify prerequisites and extract prior state (Step 1):
        ({POL_TABLES} or {BASE_POL_TYPES}) else 'I'):
        * Set {CAL_MS} = '{WORKDIR}/calibrators.ms' if
          calibrators_ms_present == True, else {VIS}.
-       * Check T.prereq: if {IS_PRECAL_SPLIT}, require 'tclean' in
-         stages_completed; else require corrected_populated_target == True AND
-         next_recommended_step == 'selfcal_or_done'. If failed -> hard stop.
+       * Check T.prereq (full coverage, or verified PARTIAL partial-SPW
+         coverage on ({SPW} or {BASE_SPW}) and when IQUV on ({POL_SPW_SCOPE}
+         or {POL_BASE_SPW}) with {POL_BASE_SPW} != 'none', or 'tclean' in
+         stages_completed on {IS_PRECAL_SPLIT}). If failed -> hard stop.
      - If not {IS_PRECAL_SPLIT}: call ms_verify_priorcals({CAL_MS}, {WORKDIR})
        -> record {PRIORCALS} and verify it matches the prefix of
        {BASE_GAINTABLE}.
-     - Call ms_verify_model({VIS}, field={TARGET_FIELD}) -> check T.prereq:
+     - Call ms_verify_model({VIS}, field={TARGET_FIELD}, spw=({SPW} or
+       {BASE_SPW})) -> check T.prereq:
        * Every target field must be listed in per_field[] with no note saying
          'pinned at MODEL=1 Jy default' ('outside plausible band' alone is
          fine for a faint target). Quantitative override for a genuine ~1 Jy
@@ -234,11 +252,16 @@ S2.  Assess whether selfcal is warranted (Step 2):
          stop (residuals RFI-dominated; run postcal before selfcal).
        Else ({IS_PRECAL_SPLIT}, no CORRECTED_DATA): mark ms_residual_stats
        not_checked in the summary.
-     - Call ms_spectral_window_list({VIS}) -> set {GAINCAL_SPW} = {SPW} if
-       non-empty, else suggested.science_spw_string if present, else
-       comma-separated spw_id values from spectral_windows[] with non-null
-       correlations.
-     - Call ms_refant({VIS}, field={TARGET_FIELD}):
+     - Reuse ms_spectral_window_list({VIS}) from S1 -> set {GAINCAL_SPW} =
+       {SPW} if non-empty, else suggested.science_spw_string if present, else
+       suggested.all_spw_string (active has_data != False SPWs with non-null
+       correlations). If {BASE_SPW} is non-empty and {GAINCAL_SPW} contains
+       any SPW outside {BASE_SPW} -> hard stop.
+       When {POL_TABLES} is non-empty and {POL_BASE_SPW} not in ('', 'none'):
+       set {NON_POL_SPW} = {GAINCAL_SPW} - {POL_BASE_SPW} and {POL_APPLY_SPW}
+       = intersect({GAINCAL_SPW}, {POL_BASE_SPW}); else {NON_POL_SPW} = '' and
+       {POL_APPLY_SPW} = {GAINCAL_SPW}.
+     - Call ms_refant({VIS}, field={TARGET_FIELD}, spw={GAINCAL_SPW}):
        * Record {PRIOR_DEAD_ANTS} = set of antennas with flag_score == 0.0
          (already 100% flagged on {TARGET_FIELD}).
        * Keep {PRIOR_REFANT} whenever its flag_score > 0 (or null, not
@@ -249,10 +272,14 @@ S3.  Solve phase-only gains pcal1.g against MODEL_DATA (Step 3):
      - Call ms_gaincal({VIS}, caltable='{WORKDIR}/pcal1.g',
        field={SOLVE_TARGET_FIELD}, target_fields={TARGET_FIELD},
        spw={GAINCAL_SPW}, solint='inf', refant={REFANT}, gaintype='G',
-       calmode='p', minsnr=3.0, gaintable={BASE_GAINTABLE},
-       gainfield={BASE_GAINFIELD}, interp={BASE_INTERP},
-       spwmap={BASE_SPWMAP} (if non-empty), parang={PARANG},
-       workdir={WORKDIR}, execute=False) -> run via run-step.sh.
+       calmode='p', minsnr=3.0,
+       gaintable=({I_GAINTABLE} if ({POL_TABLES} and {NON_POL_SPW}) else {BASE_GAINTABLE}),
+       gainfield=({I_GAINFIELD} if ({POL_TABLES} and {NON_POL_SPW}) else {BASE_GAINFIELD}),
+       interp=({I_INTERP} if ({POL_TABLES} and {NON_POL_SPW}) else {BASE_INTERP}),
+       spwmap=({I_SPWMAP} if ({POL_TABLES} and {NON_POL_SPW}) else {BASE_SPWMAP}) (if non-empty),
+       parang={PARANG}, workdir={WORKDIR}, execute=False) -> run via run-step.sh.
+       (Omitting {POL_TABLES} on mixed 2-corr + 4-corr runs prevents missing
+       pol-table rows from flagging 2-corr SPWs out of parallel-hand pcal1.g.)
      - Check T.pcal:
        * If gaincal_pcal1_g.py exited with rc=1 AND {WORKDIR}/pcal1.g was NOT
          created on disk (zero target solutions above minsnr=3.0) -> retry
@@ -276,16 +303,31 @@ S3.  Solve phase-only gains pcal1.g against MODEL_DATA (Step 3):
        output_dir={WORKDIR}) (only after T.pcal passes).
 
 S4.  Apply full stack + pcal1.g to {TARGET_FIELD} (Step 4):
-     - Call ms_applycal(ms_path={VIS}, field={TARGET_FIELD},
-       gaintable={BASE_GAINTABLE} + ['{WORKDIR}/pcal1.g'],
-       gainfield={BASE_GAINFIELD} + [''],
-       interp={BASE_INTERP} + ['nearest'],
+     - If {POL_TABLES} and {NON_POL_SPW} are both non-empty (mixed 2-corr +
+       4-corr), split into two disjoint sequential calls:
+       * S4a: ms_applycal(ms_path={VIS}, field={TARGET_FIELD},
+         spw={NON_POL_SPW}, gaintable={I_GAINTABLE} + ['{WORKDIR}/pcal1.g'],
+         gainfield={I_GAINFIELD} + [''], interp={I_INTERP} + ['nearest'],
+         spwmap={I_SPWMAP} + [[]] (if {I_SPWMAP} is non-empty), calwt=False,
+         applymode='calflag', parang={PARANG}, flagbackup=True,
+         workdir={WORKDIR}, execute=False) -> run via run-step.sh.
+       * S4b (if {POL_APPLY_SPW} is non-empty): ms_applycal(ms_path={VIS},
+         field={TARGET_FIELD}, spw={POL_APPLY_SPW},
+         gaintable={BASE_GAINTABLE} + ['{WORKDIR}/pcal1.g'],
+         gainfield={BASE_GAINFIELD} + [''], interp={BASE_INTERP} + ['nearest'],
+         spwmap={BASE_SPWMAP} + [[]] (if {BASE_SPWMAP} is non-empty),
+         calwt=False, applymode='calflag', parang={PARANG}, flagbackup=False,
+         workdir={WORKDIR}, execute=False) -> run via run-step.sh.
+     - Else (Stokes I only, or all {GAINCAL_SPW} SPWs are inside
+       {POL_BASE_SPW}): single ms_applycal(ms_path={VIS}, field={TARGET_FIELD},
+       spw={GAINCAL_SPW}, gaintable={BASE_GAINTABLE} + ['{WORKDIR}/pcal1.g'],
+       gainfield={BASE_GAINFIELD} + [''], interp={BASE_INTERP} + ['nearest'],
        spwmap={BASE_SPWMAP} + [[]] (if {BASE_SPWMAP} is non-empty),
        calwt=False, applymode='calflag', parang={PARANG}, flagbackup=True,
        workdir={WORKDIR}, execute=False) -> run via run-step.sh.
      - Confirm {WORKDIR}/stage_log.jsonl last applycal entry for {VIS}
-       records corrected_data == True (and expected pol_types when
-       {POL_TABLES} is non-empty, T.apply).
+       records corrected_data == True (and expected pol_types when both
+       {POL_TABLES} and {POL_APPLY_SPW} are non-empty, T.apply).
 
 S5.  Re-image with identical parameters as {IMAGENAME}_sc1 (Step 5):
      - Read {TCLEAN_SCRIPT} (and cross-check {TCLEAN_PARAMS}) so every imaging
@@ -342,19 +384,27 @@ S6.  Measure {IMAGENAME}_sc1 and compare before vs after (Step 5):
         workdir={WORKDIR}, execute=True).
      3. Restore CORRECTED_DATA and stage_log.jsonl coverage:
         * If {BASE_GAINTABLE} is non-empty: immediately re-run ms_applycal on
-          {VIS} for {TARGET_FIELD} (and for any {OTHER_APPLIED_TARGETS} using
-          their pre-S4 stacks so multi-target coverage in ms_workflow_status is
-          preserved) with gaintable={BASE_GAINTABLE},
-          gainfield={BASE_GAINFIELD}, interp={BASE_INTERP},
-          spwmap={BASE_SPWMAP} (if non-empty), calwt=False,
-          applymode='calflag', parang={PARANG}, flagbackup=False,
-          workdir={WORKDIR}, execute=False -> run via run-step.sh.
+          {VIS} (flagbackup=False, calwt=False, applymode='calflag',
+          parang={PARANG}):
+          - If {POL_TABLES} is non-empty AND ({BASE_SPW} == '' with
+            {POL_BASE_SPW} not in ('', 'none'), OR {BASE_SPW} includes SPWs
+            outside {POL_BASE_SPW}): re-apply {I_GAINTABLE} on
+            spw=({BASE_SPW} - {POL_BASE_SPW} if {BASE_SPW} != '' else '')
+            (and any Stokes-I / non-pol {OTHER_APPLIED_TARGETS} stacks/SPWs)
+            FIRST, THEN re-apply {BASE_GAINTABLE} on spw={POL_BASE_SPW} (and
+            any pol {OTHER_APPLIED_TARGETS} stacks/SPWs) LAST so the final
+            applycal line for {VIS} carries pol_types=['Kcross','Df','Xf'].
+          - Else: re-apply {BASE_GAINTABLE} on spw={BASE_SPW} for
+            {TARGET_FIELD} (and {OTHER_APPLIED_TARGETS} with their pre-S4
+            stacks/SPWs, running any non-pol targets before pol targets when
+            {POL_TABLES} is non-empty).
+          Run each script via run-step.sh.
         * Else ({IS_PRECAL_SPLIT} == True, {BASE_GAINTABLE} == []): overwrite
           the diverged CORRECTED_DATA column with 1.0 * DATA (parang=False) via
           ms_casa_task(task='gencal', params={'vis': {VIS}, 'caltable':
           '{WORKDIR}/unity.g', 'caltype': 'amp', 'parameter': [1.0]},
           workdir={WORKDIR}, execute=True) followed by ms_applycal(ms_path={VIS},
-          field=<all OBSERVE_TARGET field names on {VIS}>,
+          field=<all OBSERVE_TARGET field names on {VIS}>, spw={SPW},
           gaintable=['{WORKDIR}/unity.g'], gainfield=[''], interp=['nearest'],
           calwt=False, applymode='calflag', parang=False, flagbackup=False,
           workdir={WORKDIR}, execute=False) -> run via run-step.sh.
@@ -373,7 +423,9 @@ Side rules:
 - **Full prior calibration stack is mandatory in BOTH S3 (`ms_gaincal`) and S4
   (`ms_applycal`).** Both read `DATA` and apply `gaintable` on the fly (except
   on a pre-calibrated `DATA`-only split MS where `{BASE_GAINTABLE} == []` and
-  `{PARANG} == False`).
+  `{PARANG} == False`). On mixed 2-corr + 4-corr MSs where `{NON_POL_SPW}` is
+  non-empty, `S3` and `S4a` use `{I_GAINTABLE}` on non-pol SPWs while `S4b`
+  applies `{BASE_GAINTABLE}` (including `{POL_TABLES}`) on `{POL_APPLY_SPW}`.
 - **`ms_casa_task` is granted ONLY for `flagmanager(mode='list'|'restore')`
   (rollback / crashed-attempt recovery) and `gencal(caltype='amp',
   parameter=[1.0])` (solely for `{IS_PRECAL_SPLIT}` rollback).** Never use
@@ -391,10 +443,10 @@ Throughout this table, `sigma_res` denotes `residual_out_mask_rms_jy` (else
 
 | Name | Limit |
 |---|---|
-| `T.prereq` | Normal MS: `ms_workflow_status` `corrected_populated_target == True` and `next_recommended_step == 'selfcal_or_done'`; pre-calibrated split MS (`datacolumn='data'`): `'tclean' in stages_completed`. First-pass image exists, `{TCLEAN_PARAMS}.ms_path` resolves to `{VIS}`, `{TCLEAN_PARAMS}.savemodel == 'modelcolumn'` with no later target `savemodel='modelcolumn'` pass, no `ms_casa_task:uvsub` peeled-only `CORRECTED_DATA` on `{VIS}`, and `{TARGET_FIELD}` shares one prior `applycal` stack. `ms_verify_model({VIS}, field={TARGET_FIELD})`: every target field present by name, no `'pinned at MODEL=1 Jy default'` note (`outside plausible band` alone is fine; quantitative override on a genuine ~1 Jy compact target ONLY when `stage_log.jsonl` confirms `savemodel == 'modelcolumn'` on `{VIS}` AND (`abs(par_amp - 1.0) > 1e-5` OR `par_amp_std > 1e-5` OR `par_phase_rms > 1e-3`)), `status != 'UNAVAILABLE'` on single pointing (or `>= 1` target field on a multi-pointing mosaic) |
+| `T.prereq` | Normal MS: `ms_workflow_status` full coverage (`corrected_populated_target == True`, `next_recommended_step == 'selfcal_or_done'`, plus `pol_applied_target == True` if IQUV) OR explicit partial `({SPW} or {BASE_SPW})` with `'tclean' in stages_completed`, `next_recommended_step in ('selfcal_or_done', 'applycal_target', 'applycal_pol_target')`, `corrected_populated_target` `True` or `PARTIAL` (non-empty all-`list[int]` `uncalibrated_target_spws` disjoint from `{SPW} or {BASE_SPW}`), and when IQUV `'Kcross'/'Df'/'Xf'` in `polcal_solves_completed` with `{POL_BASE_SPW} != 'none'` and `pol_applied_target` `True` or `PARTIAL` (non-empty all-`list[int]` `uncalibrated_pol_target_spws` disjoint from `{POL_SPW_SCOPE} or {POL_BASE_SPW}`); pre-calibrated split MS (`datacolumn='data'`): `'tclean' in stages_completed`. First-pass image exists, `{TCLEAN_PARAMS}.ms_path` resolves to `{VIS}`, `{TCLEAN_PARAMS}.savemodel == 'modelcolumn'` with no later target `savemodel='modelcolumn'` pass, no `ms_casa_task:uvsub` peeled-only `CORRECTED_DATA` on `{VIS}`, `{TARGET_FIELD}` shares one Stokes-I prior `applycal` stack, and `{SPW}`/`{GAINCAL_SPW}` stays within `{BASE_SPW}`. `ms_verify_model({VIS}, field={TARGET_FIELD}, spw=({SPW} or {BASE_SPW}))`: every target field present by name, no `'pinned at MODEL=1 Jy default'` note (`outside plausible band` alone is fine; quantitative override on a genuine ~1 Jy compact target ONLY when `stage_log.jsonl` confirms `savemodel == 'modelcolumn'` on `{VIS}` AND (`abs(par_amp - 1.0) > 1e-5` OR `par_amp_std > 1e-5` OR `par_phase_rms > 1e-3`)), `status != 'UNAVAILABLE'` on single pointing (or `>= 1` target field on a multi-pointing mosaic) |
 | `T.warrant` | First-pass `dynamic_range >= 30`; `flat_noise_min_jy`, `flat_noise_peak_jy`, and `sigma_res` all non-null (`UNAVAILABLE` -> clean stop, cannot verify unbowled model) with bowl gate `abs(min(0, flat_noise_min_jy)) <= max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)`; `model_neg_to_pos_flux_ratio < 0.25`; when `CORRECTED_DATA` exists, `ms_residual_stats` across every target pointing and every in-scope SPW in `{SPW}` (with `median_amp > 0`): `p95_amp / median_amp <= 10.0` |
 | `T.pcal` | Initial `minsnr=3.0`; if `pcal1.g` is not created (zero solutions, `rc=1`) or `active_flagged_frac is None` or `active_flagged_frac > 0.30` -> retry once with `minsnr=2.0`; after retry, absent `pcal1.g`, `active_flagged_frac is None`, `active_flagged_frac > 0.50`, or `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > max(3, int(0.15 * n_antennas))` -> clean stop (do NOT apply); if `phase_mean_abs_max_deg is not None and phase_mean_abs_max_deg < 1.0 and all((r is None or r < 1.0) for r in phase_rms_deg)` -> clean stop (near-zero phase error; do NOT apply or re-image) |
-| `T.apply` | Full prior stack `{BASE_GAINTABLE}` (including `{POL_TABLES}` if `stokes=IQUV`, never duplicated) + `pcal1.g` (`gainfield=''`, `interp='nearest'`), `calwt=False`, `applymode='calflag'`, `parang={PARANG}`, `flagbackup=True`; `stage_log.jsonl` confirms `corrected_data == True` and expected `pol_types` |
+| `T.apply` | Full prior stack `{BASE_GAINTABLE}` (including `{POL_TABLES}` if `stokes=IQUV`, never duplicated) + `pcal1.g` (`gainfield=''`, `interp='nearest'`), `spw={GAINCAL_SPW}` (or on mixed 2-corr + 4-corr MSs: `S4a` `{I_GAINTABLE} + [pcal1.g]` on `{NON_POL_SPW}` with `flagbackup=True`, then `S4b` `{BASE_GAINTABLE} + [pcal1.g]` on `{POL_APPLY_SPW}` with `flagbackup=False` when `{POL_APPLY_SPW}` is non-empty), `calwt=False`, `applymode='calflag'`, `parang={PARANG}`; `stage_log.jsonl` last `applycal` confirms `corrected_data == True` and expected `pol_types` when both `{POL_TABLES}` and `{POL_APPLY_SPW}` are non-empty |
 | `T.converge` | `{IMAGENAME}_sc1` `ms_tclean` has `converged == True` (`stopcode in (2, 8)`); else run Rollback |
 | `T.improve` | `dr_change_pct = 100 * (DR_after - DR_before) / DR_before`: `<= 0%` (or `abs(min(0, flat_noise_min_jy)) > max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)` when all three are non-null, else warn `bowl_gate: not_checked (UNAVAILABLE)`, or `model_neg_to_pos_flux_ratio >= 0.25`) -> diverged / no gain (run Rollback, keep first-pass image); `0..10%` -> negligible (stop, no further selfcal recommended); `10..50%` -> moderate (recommend one more round to user, stop); `>= 50%` -> significant (strongly recommend full selfcal loop to user, stop) |
 | `T.done` | Either clean stop at `S2`/`S3`, verified rollback at `S5`/`S6`, or accepted `{IMAGENAME}_sc1` with before/after table (`rms_jy`, `sigma_res` = `residual_out_mask_rms_jy` / `residual_rms_jy`, `dynamic_range`, `residual_dynamic_range`, `peak_jy`, `flat_noise_peak_jy`, `flat_noise_min_jy`, `negative_to_peak_ratio`, bowl-gate status, `model_neg_to_pos_flux_ratio`), `pcal1.g` stats, plot/PNG paths, and `T.improve` verdict; never iterates automatically |
@@ -419,13 +471,15 @@ for `field`, `spw`, `refant`, `gaintable`, `gainfield`, `interp`, and
 | `{SC1_PBCOR}`, `{SC1_PSF}` | disk (`{IMAGENAME}_sc1`) | `{IMAGENAME}_sc1.image.pbcor` + `.psf` (or `.tt0` variants when `{IS_MTMFS}`) |
 | `{TARGET_FIELD}` | `{TCLEAN_PARAMS}.field` via `ms_field_list` | explicit comma-separated target field names (never IDs, wildcards, or mosaic `group_name`) |
 | `{SOLVE_TARGET_FIELD}` | `S1` `ms_verify_model` | subset of `{TARGET_FIELD}` with `status != 'UNAVAILABLE'` (excludes zero-model outer mosaic pointings) |
-| `{SPW}`, `{GAINCAL_SPW}` | `spw:` arg or `{TCLEAN_PARAMS}.spw`, fallback `ms_spectral_window_list` | surviving continuum SPWs (whole-SPW syntax); `{GAINCAL_SPW}` falls back to `suggested.science_spw_string` else SPWs with non-null `correlations` |
+| `{SPW}`, `{GAINCAL_SPW}` | `spw:` arg or `{TCLEAN_PARAMS}.spw`, fallback `ms_spectral_window_list` | surviving continuum SPWs stripped of `:chan` (whole-SPW syntax or `''`; must stay within `{BASE_SPW}`); `{GAINCAL_SPW}` falls back to `suggested.science_spw_string` else `suggested.all_spw_string` (`has_data != False`, non-null `correlations`) |
 | `{PB_LEVEL}` | `pbmask` / default `0.1` | science PB boundary matching first-pass `ms_image_stats` |
 | `{IS_PRECAL_SPLIT}`, `{PARANG}` | `S1` `stage_log.jsonl` | `{IS_PRECAL_SPLIT}` True on `DATA`-only split MS (`{PARANG} = False`); else False (`{PARANG} = True`) |
 | `{PRIORCALS}` | `ms_verify_priorcals({CAL_MS}, {WORKDIR})` | `priorcals_list` (`[]` on `{IS_PRECAL_SPLIT}`) |
-| `{BASE_GAINTABLE}`, `{BASE_GAINFIELD}`, `{BASE_INTERP}`, `{BASE_SPWMAP}`, `{BASE_POL_TYPES}` | `Read({WORKDIR}/stage_log.jsonl)` + `pol_tables:` arg | complete prior target calibration stack from the latest completed `applymode='calflag'` target `applycal` on `{VIS}` (`{PRIORCALS}` + `delay.K` + `bandpass.B` + `{FINAL_GAIN_TABLE}` + deduplicated `{POL_TABLES}`; `[]` on `{IS_PRECAL_SPLIT}`) |
-| `{POL_TABLES}` | `pol_tables:` arg or `{BASE_GAINTABLE}` | `[kcross.K, dterms.D, polangle.X]` when `stokes=IQUV`, else `[]` |
-| `{REFANT}`, `{PRIOR_REFANT}`, `{PRIOR_DEAD_ANTS}` | `ms_refant({VIS}, field={TARGET_FIELD})` + `stage_log.jsonl` | healthy reference antenna (preferring `calibrate`'s refant) and set of antennas with `flag_score == 0.0` on `{TARGET_FIELD}` |
+| `{I_GAINTABLE}`, `{I_GAINFIELD}`, `{I_INTERP}`, `{I_SPWMAP}` | `S1` `stage_log.jsonl` | shared pre-selfcal Stokes-I target stack (without `{POL_TABLES}`; `[]` on `{IS_PRECAL_SPLIT}`) |
+| `{BASE_GAINTABLE}`, `{BASE_GAINFIELD}`, `{BASE_INTERP}`, `{BASE_SPWMAP}`, `{BASE_SPW}`, `{POL_BASE_SPW}`, `{BASE_POL_TYPES}` | `Read({WORKDIR}/stage_log.jsonl)` + `pol_tables:` arg | full prior target stack (`{I_GAINTABLE}` + deduplicated `{POL_TABLES}`), union `{BASE_SPW}` across active pre-selfcal `calflag`/`calflagstrict` target `applycal` entries (`'*'` -> `''`), and union `{POL_BASE_SPW}` across full-pol (`Kcross`+`Df`+`Xf`) entries (`''` all-SPW, `'none'` if absent) |
+| `{POL_SPW_SCOPE}`, `{NON_POL_SPW}`, `{POL_APPLY_SPW}` | `S1`/`S2` `ms_spectral_window_list({VIS})` | active 4-corr full-Stokes SPWs in `({SPW} or {BASE_SPW})`; mixed-corr split `{NON_POL_SPW} = {GAINCAL_SPW} - {POL_BASE_SPW}` and `{POL_APPLY_SPW} = intersect({GAINCAL_SPW}, {POL_BASE_SPW})` |
+| `{POL_TABLES}` | `pol_tables:` arg or active pol `applycal` | `[kcross.K, dterms.D, polangle.X]` when `stokes=IQUV`, else `[]` |
+| `{REFANT}`, `{PRIOR_REFANT}`, `{PRIOR_DEAD_ANTS}` | `ms_refant({VIS}, field={TARGET_FIELD}, spw={GAINCAL_SPW})` + `stage_log.jsonl` | healthy reference antenna (preferring `calibrate`'s refant) and set of antennas with `flag_score == 0.0` on `{TARGET_FIELD}` |
 
 ---
 
@@ -433,14 +487,16 @@ for `field`, `spw`, `refant`, `gaintable`, `gainfield`, `interp`, and
 
 ```python
 ms_field_list(ms_path={VIS})
+ms_spectral_window_list(ms_path={VIS})  # reused in S2; derives {POL_SPW_SCOPE}
 ms_workflow_status(ms_path={VIS}, workdir={WORKDIR}, stokes='IQUV' if ({POL_TABLES} or {BASE_POL_TYPES}) else 'I')
 ms_verify_priorcals(ms_path={CAL_MS}, workdir={WORKDIR})  # skip if {IS_PRECAL_SPLIT}
-ms_verify_model(ms_path={VIS}, field={TARGET_FIELD})
+ms_verify_model(ms_path={VIS}, field={TARGET_FIELD}, spw=({SPW} or {BASE_SPW}))
 ```
 
 Also `Read({WORKDIR}/stage_log.jsonl)` to extract `{TCLEAN_PARAMS}`,
-`{TCLEAN_SCRIPT}`, and `{BASE_GAINTABLE}` / `{BASE_GAINFIELD}` /
-`{BASE_INTERP}` / `{BASE_SPWMAP}` / `{BASE_POL_TYPES}`.
+`{TCLEAN_SCRIPT}`, `{I_GAINTABLE}` / `{I_GAINFIELD}` / `{I_INTERP}` /
+`{I_SPWMAP}`, `{BASE_GAINTABLE}` / `{BASE_GAINFIELD}` / `{BASE_INTERP}` /
+`{BASE_SPWMAP}`, `{BASE_SPW}`, `{POL_BASE_SPW}`, and `{BASE_POL_TYPES}`.
 
 ---
 
@@ -460,8 +516,8 @@ ms_residual_stats(
     workdir  = {WORKDIR},
 )
 
-ms_spectral_window_list(ms_path={VIS})
-ms_refant(ms_path={VIS}, field={TARGET_FIELD})
+# Reuse ms_spectral_window_list({VIS}) from S1 to derive {GAINCAL_SPW}, {NON_POL_SPW}, {POL_APPLY_SPW}
+ms_refant(ms_path={VIS}, field={TARGET_FIELD}, spw={GAINCAL_SPW})
 ```
 
 ---
@@ -480,10 +536,10 @@ ms_gaincal(
     gaintype      = 'G',
     calmode       = 'p',
     minsnr        = 3.0,          # retry once with 2.0 if active_flagged_frac > 0.30
-    gaintable     = {BASE_GAINTABLE},
-    gainfield     = {BASE_GAINFIELD},
-    interp        = {BASE_INTERP},
-    spwmap        = {BASE_SPWMAP}, # omit when empty
+    gaintable     = {I_GAINTABLE} if ({POL_TABLES} and {NON_POL_SPW}) else {BASE_GAINTABLE},
+    gainfield     = {I_GAINFIELD} if ({POL_TABLES} and {NON_POL_SPW}) else {BASE_GAINFIELD},
+    interp        = {I_INTERP} if ({POL_TABLES} and {NON_POL_SPW}) else {BASE_INTERP},
+    spwmap        = {I_SPWMAP} if ({POL_TABLES} and {NON_POL_SPW}) else {BASE_SPWMAP},  # omit when empty
     parang        = {PARANG},
     workdir       = {WORKDIR},
     execute       = False,
@@ -503,9 +559,11 @@ ms_plot_caltable_library(
 ## Step 4 -- Apply full stack + pcal1.g to targets (S4)
 
 ```python
+# Standard single-stack path (Stokes I only, or all {GAINCAL_SPW} inside {POL_BASE_SPW}):
 ms_applycal(
     ms_path    = {VIS},
     field      = {TARGET_FIELD},
+    spw        = {GAINCAL_SPW},
     gaintable  = {BASE_GAINTABLE} + ['{WORKDIR}/pcal1.g'],
     gainfield  = {BASE_GAINFIELD} + [''],
     interp     = {BASE_INTERP} + ['nearest'],
@@ -518,6 +576,12 @@ ms_applycal(
     execute    = False,
 )  # -> run via run-step.sh
 ```
+
+On mixed 2-corr + 4-corr MSs (`{POL_TABLES}` and `{NON_POL_SPW}` both
+non-empty), split into two disjoint sequential calls: `S4a` (`spw={NON_POL_SPW}`,
+`{I_GAINTABLE} + [pcal1.g]`, `flagbackup=True`) followed by `S4b` (when
+`{POL_APPLY_SPW}` is non-empty: `spw={POL_APPLY_SPW}`,
+`{BASE_GAINTABLE} + [pcal1.g]`, `flagbackup=False`).
 
 ---
 
@@ -541,10 +605,8 @@ If `S5` did not converge OR `S6` diverged / violated bowl or positivity gates,
 run the `S6` Rollback: move `{IMAGENAME}_sc1.*` to `{WORKDIR}/rejected/`,
 restore the pre-`S4` `applycal_*` flagbackup via `ms_casa_task(task='flagmanager',
 params={'vis': {VIS}, 'mode': 'list'|'restore', 'merge': 'replace'},
-workdir={WORKDIR}, execute=True)`, and restore `CORRECTED_DATA` by re-running
-`ms_applycal` (`flagbackup=False`) with `{BASE_GAINTABLE}` (covering
-`{TARGET_FIELD}` and any `{OTHER_APPLIED_TARGETS}`) -- or on `{IS_PRECAL_SPLIT}`,
-creating `{WORKDIR}/unity.g` via `ms_casa_task(task='gencal', params={'vis':
-{VIS}, 'caltable': '{WORKDIR}/unity.g', 'caltype': 'amp', 'parameter': [1.0]},
-workdir={WORKDIR}, execute=True)` and applying it (`parang=False`,
+workdir={WORKDIR}, execute=True)`, and restore `CORRECTED_DATA` by re-running `ms_applycal` (`flagbackup=False`) with `{BASE_GAINTABLE}` on `spw={BASE_SPW}` (or on mixed 2-corr + 4-corr MSs, `{I_GAINTABLE}` on `spw=({BASE_SPW} - {POL_BASE_SPW} if {BASE_SPW} != '' else '')` first, then `{BASE_GAINTABLE}` on `spw={POL_BASE_SPW}` last, ordering any `{OTHER_APPLIED_TARGETS}` non-pol applies before pol applies) -- or on `{IS_PRECAL_SPLIT}`, creating `{WORKDIR}/unity.g` via
+`ms_casa_task(task='gencal', params={'vis': {VIS}, 'caltable':
+'{WORKDIR}/unity.g', 'caltype': 'amp', 'parameter': [1.0]}, workdir={WORKDIR},
+execute=True)` and applying it (`spw={SPW}`, `parang=False`,
 `flagbackup=False`) via `run-step.sh`.

@@ -54,11 +54,14 @@ C2.  Placeholders:
             {} when there is none. A field with no uvrange warning (a point
             source) is never listed: it is solved on all baselines. Pass it
             to G.
-     C2b. ms_spectral_window_list({CAL_MS}) -> filter to SPWs with
-          non-null correlations (and to explicit user spw: if given) to
-          set {ALL_SPW}, {ALL_SPW_WHOLE} ({ALL_SPW} stripped of any :chan
-          suffix, whole-SPW IDs only), {CENTER_CHANNELS}, {WIDE_CHANNELS};
-          record per-SPW spw_name and total_bw_hz.
+     C2b. ms_spectral_window_list({CAL_MS}) -> filter active
+          (has_data != False) SPWs (suggested.science_spw_string if
+          present, else suggested.all_spw_string) with non-null
+          correlations, intersected with explicit user spw: (if given,
+          stripped of any :chan suffix) -> set strictly whole-SPW
+          {ALL_SPW_WHOLE} (hard stop if empty; never pass "" fallback),
+          and filter {CENTER_CHANNELS}, {WIDE_CHANNELS} to
+          {ALL_SPW_WHOLE}; record per-SPW spw_name and total_bw_hz.
           If band_name starts with 'P' (VLA P-band): Read
           08-pband-specifics.md (or ../08-pband-specifics.md from
           bundles/calibrate.md) for solint/minsnr overrides.
@@ -90,7 +93,7 @@ C2.  Placeholders:
           must add for antennas with no solution. A <= 1 or M == 0 -> 0.
      C2d. ms_verify_priorcals({CAL_MS}, workdir) -> {PRIORCALS}
           (priorcals_list).
-     C2e. ms_refant({CAL_MS}, field=<cal>) for each distinct calibrator
+     C2e. ms_refant({CAL_MS}, field=<cal>, spw={ALL_SPW_WHOLE}) for each distinct calibrator
           in {CAL_FIELDS} -> disqualify any antenna with flag_score near
           0 on any calibrator or in {UV_EXCLUDED_ANTS} (flag_score null =
           not measured, never dead: do not disqualify, do not stop, rank on
@@ -282,18 +285,19 @@ C10. Pre-applycal gate and antenna-set intersection (Step 6):
            applycal blindly).
 
 C11. Applycal 7a -- flux calibrator on {FULL_MS} (Step 7):
-     ms_flag_summary({FULL_MS}, field={FLUX_FIELD}, spw={ALL_SPW}) before
-     -> ms_applycal(7a) -> run ->
-     ms_flag_summary({FULL_MS}, field={FLUX_FIELD}, spw={ALL_SPW}) after.
+     ms_flag_summary({FULL_MS}, field={FLUX_FIELD}, spw={ALL_SPW_WHOLE})
+     before -> ms_applycal(7a) -> run ->
+     ms_flag_summary({FULL_MS}, field={FLUX_FIELD}, spw={ALL_SPW_WHOLE})
+     after.
      Check T.flag_jump (after - before - {UV_JUMP}; if >= 0.15, run C13r recovery).
 
 C12. Applycal 7b -- EVERY calibrator in {TRANSFER_CALS} individually on
      {FULL_MS} (Step 7; skip if {TRANSFER_CALS} is empty):
      For each <cal> in {TRANSFER_CALS} (one call each, gainfield=<cal>,
      flagbackup=False):
-     ms_flag_summary({FULL_MS}, field=<cal>, spw={ALL_SPW}) before ->
+     ms_flag_summary({FULL_MS}, field=<cal>, spw={ALL_SPW_WHOLE}) before ->
      ms_applycal(7b, <cal>) -> run ->
-     ms_flag_summary({FULL_MS}, field=<cal>, spw={ALL_SPW}) after.
+     ms_flag_summary({FULL_MS}, field=<cal>, spw={ALL_SPW_WHOLE}) after.
      Check T.flag_jump (after - before - {UV_JUMP}; if >= 0.15, run C13r recovery).
 
 C13. Applycal 7c -- science target(s) on {FULL_MS} (Step 7):
@@ -301,9 +305,9 @@ C13. Applycal 7c -- science target(s) on {FULL_MS} (Step 7):
      nearest_phase_cal if non-null else {FLUX_FIELD}; interp='linear';
      flagbackup=True on the FIRST 7c call and flagbackup=False on any
      additional target calls in this batch):
-     ms_flag_summary({FULL_MS}, field=<target>, spw={ALL_SPW}) before ->
+     ms_flag_summary({FULL_MS}, field=<target>, spw={ALL_SPW_WHOLE}) before ->
      ms_applycal(7c, <target>) -> run ->
-     ms_flag_summary({FULL_MS}, field=<target>, spw={ALL_SPW}) after.
+     ms_flag_summary({FULL_MS}, field=<target>, spw={ALL_SPW_WHOLE}) after.
      Check T.flag_jump (after - before - {UV_JUMP}; if >= 0.15, run C13r recovery).
 
      C13r. Flag-jump recovery (when delta >= 0.15, at most ONCE per
@@ -323,8 +327,8 @@ C13. Applycal 7c -- science target(s) on {FULL_MS} (Step 7):
            3. Diagnose culprit solutions with ms_calsol_stats +
               ms_calsol_stats_detail (Read 07b-gaincal-recovery.md or
               ../07b-gaincal-recovery.md from bundles/calibrate.md Tree 3;
-              optionally run ms_applycal with applymode='calonly',
-              flagbackup=False on the affected field to inspect
+              optionally run ms_applycal(..., spw={ALL_SPW_WHOLE},
+              applymode='calonly', flagbackup=False) on the affected field to inspect
               CORRECTED_DATA without writing flags).
            4. Flag the bad visibilities by hand via ms_flag_data(...,
               execute=True) (on {CAL_MS} and {FULL_MS} for a calibrator,
@@ -395,7 +399,7 @@ Side rules:
 | `T.gate` | `bandpass.B` `active_flagged_frac < 0.20` (not `null`); `gain.G` and `{FINAL_GAIN_TABLE}` per-field `active_flagged_frac_by_field[<f>] < 0.15` (and table-wide `active_flagged_frac < 0.15` when `{G_UVRANGE_BY_FIELD}` empty); newly lost antennas `<= {MAX_NEW_LOST_ANTS}` on `G0`/`K`/`B` (vs immutable `{PRIOR_DEAD_ANTS}`) and per field `<f>` on `G`/`{FINAL_GAIN_TABLE}` (vs `{PRIOR_DEAD_ANTS_BY_FIELD}[<f>]`); `C5` dead ants flagged MS-wide on `{CAL_MS}` and `{FULL_MS}`; `{FINAL_GAIN_TABLE}` exists |
 | `T.ant_intersection` | For every applied gainfield `<f>` in `{CAL_FIELDS}`: `len(common(<f>)) / {N_ANT} >= 0.50` across `delay.K`, `bandpass.B`, `{FINAL_GAIN_TABLE}` (`surviving = set()` if `active_flagged_frac` / `active_flagged_frac_by_field[<f>]` is `None`, else `set(ant_names) - set(antennas_lost)` for `K`/`B` and `set(ant_names) - set(antennas_lost_by_field[<f>])` for `{FINAL_GAIN_TABLE}`; never priorcals) |
 | `T.flag_jump` | Per-field `flag_fraction` delta (`after - before - {UV_JUMP}`) on `{FULL_MS}`: `< 0.15` (`15` pp) proceed; `>= 0.15` -> run `C13r` (restore pre-applycal flag version first, optional `calonly` inspection, flag by hand, re-solve, re-apply; cap `<= 1`, else restore and hard stop) |
-| `T.done` | `ms_workflow_status({FULL_MS}, workdir)`: `corrected_populated_target == True`; `target_applied_all_fields == True`; `next_recommended_step not in ("delay_bandpass_gain", "applycal_target")` (multi-cal requires `"fluxscale"` in `final_solves_completed`; single-cal has `fluxscale_required == False`) |
+| `T.done` | `ms_workflow_status({FULL_MS}, workdir)`: `next_recommended_step != "delay_bandpass_gain"` (`"fluxscale"` in `final_solves_completed` if `fluxscale_required == True`), AND either full coverage (`corrected_populated_target == True`, `target_applied_all_fields == True`, `next_recommended_step != "applycal_target"`) OR explicit partial `{ALL_SPW_WHOLE}` with `field_flags['corrected_populated_target']['flag'] == 'PARTIAL'` and non-empty `uncalibrated_target_spws` where every entry is a `list[int]` containing zero `{ALL_SPW_WHOLE}` SPWs |
 
 ---
 
@@ -420,10 +424,9 @@ Side rules:
 | `{PRIOR_DEAD_ANTS}` | C2c (immutable) | pre-`calibrate` 100%-flagged antennas (online/`P4b`, excluding `C5`) + `{BP_FIELD}`'s `uvrange`-excluded antennas |
 | `{PRIOR_DEAD_ANTS_BY_FIELD}` | C2c | `{<f>: {PRIOR_DEAD_ANTS} | <f>'s own uvrange-excluded ants}` for each `<f>` in `{CAL_FIELDS}` |
 | `{UV_JUMP}` | C2c | per applied field: flag fraction `applycal` must add for non-flagged antennas excluded by `{BP_FIELD}`'s or the applied gain cal's `uvrange` limit; `0` when none |
-| `{ALL_SPW}` | C2b (`ms_spectral_window_list`) | `suggested.all_spw_string` filtered to non-null `correlations` (and user `spw:` if given) |
-| `{ALL_SPW_WHOLE}` | C2b | `{ALL_SPW}` stripped of any `:chan` suffix (whole-SPW IDs only, for `C5` `ms_flag_data`) |
-| `{CENTER_CHANNELS}` | C2b (`ms_spectral_window_list`) | `suggested.center_channels_string` filtered as `{ALL_SPW}` |
-| `{WIDE_CHANNELS}` | C2b (`ms_spectral_window_list`) | `suggested.wide_channels_string` filtered as `{ALL_SPW}` |
+| `{ALL_SPW_WHOLE}` | C2b (`ms_spectral_window_list`) | active (`has_data != False`) SPWs (`suggested.science_spw_string` if present, else `suggested.all_spw_string`) with non-null `correlations`, intersected with user `spw:` stripped of `:chan` (whole-SPW IDs only; hard stop if empty) |
+| `{CENTER_CHANNELS}` | C2b (`ms_spectral_window_list`) | `suggested.center_channels_string` filtered to `{ALL_SPW_WHOLE}` |
+| `{WIDE_CHANNELS}` | C2b (`ms_spectral_window_list`) | `suggested.wide_channels_string` filtered to `{ALL_SPW_WHOLE}` |
 | `{REFANT}` | C2e (`ms_refant`) | cross-field reference antenna (`T.refant`) |
 | `{N_ANT}`, `{MINBLPERANT}` | `ms_antenna_list({CAL_MS})` | `n_antennas_in_main_table` and `recommended_minblperant` |
 | `{PRIORCALS}` | `ms_verify_priorcals({CAL_MS}, workdir)` | `priorcals_list` |
@@ -486,7 +489,7 @@ Apply C4a--C4d, then C5 dead-antenna check (`G0 & K`).
 ms_bandpass(
     ms_path       = {CAL_MS},
     field         = {BP_FIELD},
-    spw           = {ALL_SPW},
+    spw           = {ALL_SPW_WHOLE},
     uvrange       = {BP_UVRANGE},
     caltable      = '{WORKDIR}/bandpass.B',
     solint        = 'inf',
@@ -574,13 +577,14 @@ Apply C10a (`T.gate`) and C10b (`T.ant_intersection` across `delay.K`, `bandpass
 
 ## Step 7 -- Apply calibration to {FULL_MS} (C11--C13)
 
-Every call writes to `{FULL_MS}` with `ms_flag_summary({FULL_MS}, field=<field>, spw={ALL_SPW})` immediately before and after (`T.flag_jump`; if `delta >= 0.15`, run `C13r` to restore flags before manual flagging and re-solving).
+Every call writes to `{FULL_MS}` with `ms_flag_summary({FULL_MS}, field=<field>, spw={ALL_SPW_WHOLE})` immediately before and after (`T.flag_jump`; if `delta >= 0.15`, run `C13r` to restore flags before manual flagging and re-solving).
 
 ### 7a -- Flux calibrator
 ```
 ms_applycal(
     ms_path    = {FULL_MS},
     field      = {FLUX_FIELD},
+    spw        = {ALL_SPW_WHOLE},
     gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}],
     gainfield  = [''] * len({PRIORCALS}) + ['', '', {FLUX_FIELD}],
     interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'nearest'],
@@ -598,6 +602,7 @@ ms_applycal(
 ms_applycal(
     ms_path    = {FULL_MS},
     field      = <cal>,
+    spw        = {ALL_SPW_WHOLE},
     gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}],
     gainfield  = [''] * len({PRIORCALS}) + ['', '', <cal>],
     interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'nearest'],
@@ -615,6 +620,7 @@ ms_applycal(
 ms_applycal(
     ms_path    = {FULL_MS},
     field      = {TARGET_FIELD},
+    spw        = {ALL_SPW_WHOLE},
     gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}],
     gainfield  = [''] * len({PRIORCALS}) + ['', '', <nearest phase cal, or {FLUX_FIELD} on single-cal MS>],
     interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'linear'],

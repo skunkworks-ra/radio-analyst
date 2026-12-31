@@ -28,7 +28,7 @@ in `outliers.amp_outliers_by_antenna` (`count >= 2`).
    `ms_calsol_stats('{WORKDIR}/bandpass.B', workdir={WORKDIR})`. If either is
    missing or 100% flagged -> restart from `C4` (Step 2 delay).
 3. **Check pre-solve flag fraction:**
-   `ms_flag_summary(ms_path={CAL_MS}, field={FLUX_FIELD}, spw={ALL_SPW})`.
+   `ms_flag_summary(ms_path={CAL_MS}, field={FLUX_FIELD}, spw={ALL_SPW_WHOLE})`.
    - `> 0.50` flagged -> hard stop; escalate to pre-flagging review.
    - `0.30..0.50` -> try Retry A, then Retry B.
 4. **Retry A -- alternate refants:** re-run `ms_gaincal` (Step 4) writing to
@@ -82,16 +82,16 @@ in `outliers.amp_outliers_by_antenna` (`count >= 2`).
 2. **Locate flagged solutions:**
    `ms_calsol_stats('{WORKDIR}/gain.G', workdir={WORKDIR})` (and `delay.K` /
    `bandpass.B` / `{FINAL_GAIN_TABLE}`), then `ms_calsol_stats_detail` on the
-   antennas it names. Optionally run `ms_applycal(..., applymode='calonly',
-   flagbackup=False)` on the affected field to inspect `CORRECTED_DATA` without
-   re-writing flags.
+   antennas it names. Optionally run `ms_applycal(..., spw={ALL_SPW_WHOLE},
+   applymode='calonly', flagbackup=False)` on the affected field to inspect
+   `CORRECTED_DATA` without re-writing flags.
 3. **Check whether the source is resolved:**
    Inspect `ms_field_list({CAL_MS})` `resolved_source` / `warnings`.
    - Its warning gives a `uvrange` (e.g. `'<40klambda'`) and the solves did not
      use it -> re-solve `C3`--`C8` with `{BP_UVRANGE}` (`uvrange`,
      G0, K, B) and `{G_UVRANGE_BY_FIELD}` (`uvrange_by_field`, G) from `C2a`.
 4. **Check per-antenna flag distribution on `{FULL_MS}`:**
-   `ms_flag_summary(ms_path={FULL_MS}, field=<affected field>, spw={ALL_SPW})`.
+   `ms_flag_summary(ms_path={FULL_MS}, field=<affected field>, spw={ALL_SPW_WHOLE})`.
    - Concentrated in 1--2 antennas -> flag the bad visibilities by hand with
      `ms_flag_data(..., execute=True)` (skip antennas already flagged under
      `C5`), switch `{REFANT}` if affected, re-solve affected + downstream tables,

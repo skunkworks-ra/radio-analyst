@@ -40,7 +40,7 @@ class StageAgentSpec:
     stage: str
     description: str
     has_stage_handoff: bool = True
-    rule2_values: str = "a field, refant, scope, threshold"
+    rule2_values: str = "a field, spw, refant, scope, threshold"
     products_line: str = "products: <each caltable, MS or image the stage wrote>"
     extra_handoff_lines: tuple[str, ...] = ()
 

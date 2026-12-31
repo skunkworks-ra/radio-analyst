@@ -18,6 +18,9 @@ Threshold names (`T.x`) are rows of "Thresholds" below.
 P1.  ms_workflow_status(ms_path, workdir).
      Stop if ms_valid == False, next_recommended_step starts with
      "probe_failed_", or missing_precal_steps == [].
+     Set {USER_SPW_WHOLE} = explicit spw: arg stripped of any :chan suffix
+     (whole-SPW IDs/ranges only, or "" if omitted; never cleared on
+     do_split=False).
      If INSPECT HANDOFF lines are absent from args: call
      ms_field_list(ms_path) for {CAL_FIELDS}, {BP_FIELD},
      {BP_CENTRE_GHZ} and ms_elevation_vs_time(ms_path, workdir=workdir)
@@ -41,7 +44,7 @@ P4.  Preflag, split, and dead-antenna check (Step 2):
      P4a. ms_apply_preflag(ms_path, workdir,
           cal_fields={CAL_FIELDS} (or "" if do_split=False),
           online_flag_file={ONLINE_FLAG_FILE},
-          spw={USER_SPW_WHOLE} (or "" if do_split=False),
+          spw={USER_SPW_WHOLE},
           do_split={DO_SPLIT}, execute=False) -> run.
           Set {CAL_MS} = {WORKDIR}/calibrators.ms if do_split=True, else {VIS}.
      P4b. Call ms_field_list({CAL_MS}) (reused in P8a) to read per-cal
@@ -81,10 +84,10 @@ P6.  Polarization feasibility gate:
           pol_scope = off ("user requested Stokes I only"), {ANGLE_CAL} = none.
           Go to P7.
      P6b. ms_correlator_config({CAL_MS}), ms_spectral_window_list({CAL_MS}),
-          and ms_pol_cal_conditions({CAL_MS}).
-          - full_stokes == False OR no in-scope ({USER_SPW_WHOLE} if given,
-            else all science SPWs) 4-correlation SPW in
-            ms_spectral_window_list -> pol_scope = off ("no in-scope
+          and ms_pol_cal_conditions({CAL_MS}, spw={USER_SPW_WHOLE}).
+          - full_stokes == False OR no active (has_data != False) in-scope
+            ({USER_SPW_WHOLE} if given, else all science SPWs) 4-correlation
+            SPW in ms_spectral_window_list -> pol_scope = off ("no in-scope
             full_stokes SPWs"), {ANGLE_CAL} = none. Go to P7.
           - polarization_basis != 'circular' -> pol_scope = off
             ("non-circular feeds; linear-feed polcal not yet supported"),
@@ -120,20 +123,30 @@ P7.  Flux and polarization models (Step 4):
      and NEVER run plain ms_setjy after ms_setjy_polcal on {ANGLE_CAL}
      (it silently wipes the polarized model).
      - pol_scope == off ->
-       ms_setjy({CAL_MS}, workdir, usescratch=True,
+       ms_setjy({CAL_MS}, workdir, spw={USER_SPW_WHOLE}, usescratch=True,
        manual_flux={MANUAL_FLUX} (if given), execute=False).
        flux_fields == [] -> hard stop (report skipped_no_standard /
        skipped_fields). Else -> run.
      - pol_scope == on (implies {ANGLE_CAL} != none) ->
-       ms_setjy({CAL_MS}, workdir, usescratch=True,
-       exclude_fields={ANGLE_CAL}, manual_flux={MANUAL_FLUX} (if given),
-       execute=False) -> run ONLY if flux_fields is non-empty;
-       THEN ms_setjy_polcal({CAL_MS}, field={ANGLE_CAL}, workdir=workdir,
-       spw={USER_SPW_WHOLE}, execute=False) -> run;
-       ms_verify_model({CAL_MS}, field={CAL_FIELDS},
+       Check P6b ms_spectral_window_list({CAL_MS}) active in-scope SPWs: set
+       exclude_fields={ANGLE_CAL} if ALL active in-scope SPWs are 4-corr, else
+       exclude_fields="" (mixed 2-corr + 4-corr: do NOT exclude {ANGLE_CAL} so
+       2-corr SPWs receive Stokes-I MODEL_DATA first).
+       ms_setjy({CAL_MS}, workdir, spw={USER_SPW_WHOLE}, usescratch=True,
+       exclude_fields=<above>, manual_flux={MANUAL_FLUX} (if given),
+       execute=False):
+       * Mixed 2-corr + 4-corr (exclude_fields="") and flux_fields == [] ->
+         hard stop (report skipped_no_standard / skipped_fields; 2-corr SPWs
+         would lack a Stokes-I model).
+       * Else run ONLY if flux_fields is non-empty (skip on flux_fields == []
+         only when exclude_fields={ANGLE_CAL} on all-4-corr SPWs).
+       THEN sequentially ms_setjy_polcal({CAL_MS}, field={ANGLE_CAL},
+       workdir=workdir, spw={USER_SPW_WHOLE}, execute=False) -> run
+       (overwrites ONLY 4-corr SPWs with the polarized model; never in
+       parallel, never plain ms_setjy after ms_setjy_polcal);
+       ms_verify_model({CAL_MS}, field={CAL_FIELDS}, spw={USER_SPW_WHOLE},
        polcal_fields={ANGLE_CAL}) -> cross-hands missing/zero on
-       {ANGLE_CAL} (for do_split=False + {USER_SPW_WHOLE}, check SPWs
-       inside {USER_SPW_WHOLE} only): hard stop.
+       {ANGLE_CAL}: hard stop.
      Report ms_setjy diagnostics:
      - skipped_fields = not a catalogued flux cal (check spelling);
        skipped_no_standard = catalogued flux cal observed outside its model
@@ -177,7 +190,7 @@ P8.  UV limits and refant (Step 5):
              safe UV limit (05-calibrator-science.md) -> hard stop and
              report (needs component model or explicit uvrange); else note
              and proceed.
-     P8b. ms_refant({CAL_MS}, field={BP_FIELD}) -> check T.refant
+     P8b. ms_refant({CAL_MS}, field={BP_FIELD}, spw={USER_SPW_WHOLE}) -> check T.refant
           (exclude flag_score ~ 0 and {UV_EXCLUDED_ANTS}; flag_score null =
           not measured, never dead: rank on geo_score and note the tool
           warning); record top 3.
@@ -194,13 +207,13 @@ P9.  Initial bandpass (Step 6):
      exception to the non-zero rc stop rule); still failing -> hard stop.
 
 P10. Model check and initial residual rflag (Step 7):
-     ms_verify_model({CAL_MS}, field={BP_FIELD}). Check T.model:
+     ms_verify_model({CAL_MS}, field={BP_FIELD}, spw={USER_SPW_WHOLE}). Check T.model:
      - Real model -> ms_apply_initial_rflag({CAL_MS}, workdir,
-       field={BP_FIELD}, timedevscale/freqdevscale per T.rflag,
-       execute=False) -> run.
+       field={BP_FIELD}, spw={USER_SPW_WHOLE}, timedevscale/freqdevscale
+       per T.rflag, execute=False) -> run.
      - 1 Jy default AND {BP_FIELD} in ms_setjy skipped_fields ->
        ms_apply_initial_rflag({CAL_MS}, workdir, field={BP_FIELD},
-       skip_no_model=True).
+       spw={USER_SPW_WHOLE}, skip_no_model=True).
      - 1 Jy default AND {BP_FIELD} NOT in skipped_fields -> hard stop.
 
 P11. Completion gate: ms_workflow_status(ms_path, workdir).
@@ -235,7 +248,7 @@ Side rules:
 | `T.import` | `ms_verify_import`: `ready_for_preflag == True` (`ms_valid`, `flag_file_exists`, `flag_file_n_commands > 0`) |
 | `T.dead_ant` | Per-calibrator `ms_antenna_amp_stats({CAL_MS}, field=<cal>, spw={USER_SPW_WHOLE}, datacolumn='DATA')` (after `ms_field_list({CAL_MS})`): dead when on `<best_cal>` (highest-`array_median_amp` cal with `n_unflagged_samples > 0`, preferring unresolved cals without `resolved_source == True` or `uvrange` warning) `ratio_to_array_median <= 0.05` and `near_zero_fraction >= 0.95`, and no other cal with `n_unflagged_samples > 0` has `ratio_to_array_median >= 0.50` and `near_zero_fraction < 0.50` (never flag `uvrange`-excluded antennas via `P4b`; `1..max(3, int(0.15 * n_antennas))` flag across all fields with `spw={USER_SPW_WHOLE}` on `{VIS}` and `{CAL_MS}`, one call if equal; more -> hard stop) |
 | `T.priorcals` | `tables[]`: `gain_curves.gc` `valid == True` when `telescope == 'VLA'` (all bands; `skipped` allowed on MeerKAT / uGMRT where `priorcals_list == []` is valid; on ALMA, `ms_generate_priorcals` omits `gencal(caltype='tsys')` / WVR tables, so `priorcals_list == []` is valid only if `Tsys`/WVR calibration was already applied or `SYSCAL` is absent -- otherwise escalate); `opacities.opac` `valid == True` when `telescope == 'VLA'` and `{BP_CENTRE_GHZ} >= 18` (optional below 18 GHz); `requantizer.rq` pass when valid (skipped if no `SYSPOWER`); `antpos.ap` optional |
-| `T.pol_scope` | Feasible (`pol_scope = on`) iff ALL hold (unless overridden by `pol_scope: off` / `stokes=I`): `full_stokes == True` and `>= 1` in-scope (`{USER_SPW_WHOLE}` if given) 4-correlation circular SPW in `ms_spectral_window_list`; `polarization_basis == 'circular'`; Category A EVPA angle calibrator in `{CAL_FIELDS}` (`pol_angle_calibrator.available == True`, `category == 'A'`, `pol_angle_deg != null`, not `UNAVAILABLE` in `field_flags`); AND a D-term leakage calibrator in `{CAL_FIELDS}`: `leakage_zero_pol` `>= 1` scan (`Df`), OR any calibrator with `n_scans >= 3` and spin-2 mod-180° `pa_spread_deg = 0.5 * circular_span(2 * PA) >= 30.0` (`[0, 180) deg`, max `90 deg` for 2 scans; `Df+QU`; `30..60` usable with caveat, `>= 60` clean; equatorial mounts return `0.0 deg` / `UNAVAILABLE` -> fail `Df+QU`; surface `PARTIAL`/`INFERRED` mount flags & warnings as caveats). Missing any prerequisite -> `pol_scope = off` (Stokes I only) |
+| `T.pol_scope` | Feasible (`pol_scope = on`) iff ALL hold (unless overridden by `pol_scope: off` / `stokes=I`): `full_stokes == True` and `>= 1` active (`has_data != False`) in-scope (`{USER_SPW_WHOLE}` if given) 4-correlation circular SPW in `ms_spectral_window_list`; `polarization_basis == 'circular'`; Category A EVPA angle calibrator in `{CAL_FIELDS}` (`pol_angle_calibrator.available == True`, `category == 'A'`, `pol_angle_deg != null`, not `UNAVAILABLE` in `field_flags`); AND a D-term leakage calibrator in `{CAL_FIELDS}`: `leakage_zero_pol` `>= 1` scan (`Df`), OR any calibrator with `n_scans >= 3` and spin-2 mod-180° `pa_spread_deg = 0.5 * circular_span(2 * PA) >= 30.0` (`[0, 180) deg`, max `90 deg` for 2 scans; `Df+QU`; `30..60` usable with caveat, `>= 60` clean; equatorial mounts return `0.0 deg` / `UNAVAILABLE` -> fail `Df+QU`; surface `PARTIAL`/`INFERRED` mount flags & warnings as caveats). Missing any prerequisite -> `pol_scope = off` (Stokes I only) |
 | `T.refant` | `n_antennas >= 3` (else escalate); exclude `flag_score` near 0 (`null` = not measured, keep) and `{UV_EXCLUDED_ANTS}`; note `flag_score >> geo_score` (peripheral) or `INFERRED` |
 | `T.model` | `{BP_FIELD}`: `pinned at MODEL=1 Jy default` allowed only if in `ms_setjy.skipped_fields` (`skip_no_model=True`); `{ANGLE_CAL}` (`pol_scope == on`): cross-hands non-zero |
 | `T.rflag` | `{BP_MIN_EL} < 30` -> `timedevscale=7.0, freqdevscale=7.0`; else `5.0, 5.0`; `timecutoff=4.0, freqcutoff=4.0` |
@@ -256,8 +269,7 @@ Side rules:
 | `{BP_FIELD}` | inspect / `ms_field_list` | bandpass calibrator field name |
 | `{BP_MIN_EL}` | inspect / `ms_elevation_vs_time` | `fields_summary[].el_min_deg` for `{BP_FIELD}` |
 | `{BP_CENTRE_GHZ}` | inspect / `ms_field_list` | `fields[].observing_frequency.centre_ghz` for `{BP_FIELD}` |
-| `{USER_SPW}` | arg `spw` (default `""`) | explicit user SPW selection if given |
-| `{USER_SPW_WHOLE}` | P4 | `{USER_SPW}` stripped to whole-SPW IDs/ranges only (no `:chan` suffix) |
+| `{USER_SPW_WHOLE}` | P1 (arg `spw:`, default `""`) | explicit user SPW selection stripped to whole-SPW IDs/ranges only (no `:chan` suffix; never cleared on `do_split=False`) |
 | `mode` | arg `mode:` (default `batch` in orchestrated runs) | `'interactive'` (may prompt at `P8a.3`) or `'batch'` (apply `P8a.2` without prompting) |
 | `{PRIORCALS}` | `ms_verify_priorcals` | `priorcals_list` |
 | `{MANUAL_FLUX}` | arg `manual_flux` (optional) | per-field flux dict for sources CASA cannot model |
@@ -286,7 +298,7 @@ ms_apply_preflag(
     workdir          = {WORKDIR},
     cal_fields       = {CAL_FIELDS},        # "" when do_split=False
     online_flag_file = {ONLINE_FLAG_FILE},
-    spw              = {USER_SPW_WHOLE},    # "" when do_split=False; whole SPW IDs only
+    spw              = {USER_SPW_WHOLE},    # whole SPW IDs only (never cleared on do_split=False)
     quack_interval_s = 5.0,
     do_split         = {DO_SPLIT},
     execute          = False,
@@ -312,8 +324,9 @@ ms_flag_data(
 Applies online, quack, shadow, zero-clip, `tfcrop`, and polarization extension
 in one `flagdata(mode='list')` pass (`preflag_cmds.txt` is the audit record),
 then flags unflagged dead noise-floor antennas that `clipzeros=True` misses.
-With `do_split=True` and non-empty `{USER_SPW_WHOLE}`, `mstransform(reindex=False)`
-preserves original SPW IDs (channel slices `:` are rejected).
+Non-empty `{USER_SPW_WHOLE}` (whole SPW IDs only; `:` rejected) scopes `tfcrop`
+under both `do_split=True` and `do_split=False`, and with `do_split=True` uses
+`mstransform(reindex=False)` to keep original SPW IDs.
 
 ---
 
@@ -334,8 +347,9 @@ Record `priorcals_list` as `{PRIORCALS}`. Do not infer data era or skip
 ms_setjy(
     ms_path        = {CAL_MS},
     workdir        = {WORKDIR},
+    spw            = {USER_SPW_WHOLE},
     usescratch     = True,
-    exclude_fields = {ANGLE_CAL},   # "" when pol_scope == off; {ANGLE_CAL} when pol_scope == on
+    exclude_fields = {ANGLE_CAL},   # "" when pol_scope == off or mixed 2-corr+4-corr SPWs (P7); {ANGLE_CAL} only when pol_scope == on and all active in-scope SPWs are 4-corr
     manual_flux    = {MANUAL_FLUX}, # omit unless given in args
     execute        = False,
 )
@@ -343,7 +357,7 @@ ms_setjy(
 Never pass `standard` (resolved per field from observing frequency). **Ordering is non-commutative:** run `ms_setjy` strictly *before* `ms_setjy_polcal` (never in parallel, and never plain `ms_setjy` after `ms_setjy_polcal` on `{ANGLE_CAL}`, which silently wipes its polarized `MODEL_DATA`). When `pol_scope == on`, also run:
 ```
 ms_setjy_polcal(ms_path={CAL_MS}, field={ANGLE_CAL}, workdir={WORKDIR}, spw={USER_SPW_WHOLE}, execute=False)  # -> run
-ms_verify_model(ms_path={CAL_MS}, field={CAL_FIELDS}, polcal_fields={ANGLE_CAL})
+ms_verify_model(ms_path={CAL_MS}, field={CAL_FIELDS}, spw={USER_SPW_WHOLE}, polcal_fields={ANGLE_CAL})
 ```
 `09-polcal-execution.md` `L3` is then done; do not re-run `ms_setjy_polcal`. Zero-pol leakage calibrators
 (3C84, 3C147 at low frequency) need no model of their own.
@@ -354,7 +368,7 @@ ms_verify_model(ms_path={CAL_MS}, field={CAL_FIELDS}, polcal_fields={ANGLE_CAL})
 
 ```
 # Reuse ms_field_list({CAL_MS}) from P4b (call only if P4b was skipped on resume)
-ms_refant(ms_path={CAL_MS}, field={BP_FIELD})
+ms_refant(ms_path={CAL_MS}, field={BP_FIELD}, spw={USER_SPW_WHOLE})
 ```
 Apply P8a--P8b. Call `ms_observation_info({CAL_MS})` only if P8a.1 triggers.
 Calibrate (skill 07) re-scores `ms_refant` across all calibrator fields later.
@@ -384,11 +398,12 @@ ms_verify_caltables(ms_path={CAL_MS}, init_gain_table='{WORKDIR}/init_gain.g', b
 ## Step 7 -- Model check and initial residual rflag (P10)
 
 ```
-ms_verify_model(ms_path={CAL_MS}, field={BP_FIELD})
+ms_verify_model(ms_path={CAL_MS}, field={BP_FIELD}, spw={USER_SPW_WHOLE})
 ms_apply_initial_rflag(
     ms_path       = {CAL_MS},
     workdir       = {WORKDIR},
     field         = {BP_FIELD},
+    spw           = {USER_SPW_WHOLE},
     timedevscale  = 7.0 if {BP_MIN_EL} < 30 else 5.0,
     freqdevscale  = 7.0 if {BP_MIN_EL} < 30 else 5.0,
     skip_no_model = False,   # True (writes no script; skip run-step.sh) when P10 non-flux branch holds
@@ -422,5 +437,8 @@ Only after P11 confirms `T.done`, Read `07-calibration-execution.md`.
   30 deg inflates residual scatter and causes false positives at `5.0/5.0`.
 - **Why `quack_interval_s=5.0`:** the first integrations of a VLA scan read
   4 to 17 % low.
+- **Why `spw={USER_SPW_WHOLE}` on `do_split=False`:** when `{CAL_MS} == {VIS}`
+  retains out-of-scope SPWs, passing `spw={USER_SPW_WHOLE}` prevents residual
+  flagging of uncalibrated SPWs and skewed band/model checks.
 - **Why calibrate re-scores refant:** an antenna clean on `{BP_FIELD}` can be
   heavily flagged on the phase calibrator; precal only solves on `{BP_FIELD}`.

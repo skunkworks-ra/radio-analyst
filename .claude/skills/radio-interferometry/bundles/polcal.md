@@ -108,19 +108,22 @@ Threshold names (`T.x`) are rows of "Thresholds" below.
 
 ```
 L1.  ms_workflow_status({FULL_MS}, workdir, stokes='IQUV').
-     Stop unless next_recommended_step in ("polcal", "applycal_pol_target")
-     (exception: "postcal_target_rfi" or "first_image" with "retry:" in args
-     to redo polcal).
+     Stop unless next_recommended_step in ("polcal", "applycal_pol_target"),
+     OR (next_recommended_step == "applycal_target" with PARTIAL
+     corrected_populated_target and non-empty all-list[int]
+     uncalibrated_target_spws -- verified disjoint from {POL_SPW_WHOLE} at
+     L2b), OR ("postcal_target_rfi"/"first_image" with "retry:" in args).
      Set {CAL_MS} = {WORKDIR}/calibrators.ms if calibrators_ms_present == True,
      else {FULL_MS}.
      Set {FINAL_GAIN_TABLE} = '{WORKDIR}/gain.fluxscaled' if
      fluxscale_required == True (or gain.fluxscaled exists on disk), else
      '{WORKDIR}/gain.G' (single-calibrator MS).
-     If next_recommended_step == "applycal_pol_target" (resuming before Step 5,
-     not a retry): populate placeholders (L2), verify existing kcross.K
-     (T.kcross) and dterms.D (T.dterms), then jump to L6 (solve Xf if 'Xf' not
-     in polcal_solves_completed, else verify polangle.X and build {POLTABLES})
-     before L7.
+     If resuming before Step 5 (not a retry, and next_recommended_step ==
+     "applycal_pol_target" or {'Kcross', 'Df'} <= set(polcal_solves_completed)):
+     populate placeholders (L2, verifying L2b uncalibrated_target_spws), verify
+     existing kcross.K (T.kcross) and dterms.D (T.dterms), then jump to L6
+     (solve Xf if 'Xf' not in polcal_solves_completed, else verify polangle.X
+     and build {POLTABLES}) before L7.
 
 L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
      memory):
@@ -131,16 +134,18 @@ L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
           nearest_phase_cal (else {FLUX_FIELD} on single-calibrator MS).
           Set {SOLVE_CHECK_FIELDS} = {TARGET_FIELD} if {CAL_MS} == {FULL_MS},
           else {CAL_FIELDS}.
-     L2b. ms_spectral_window_list({CAL_MS}) -> filter to 4-correlation
-          full-Stokes SPWs containing cross-hands (RL/LR or XY/YX) AND to
-          explicit user spw: if given -> set {ALL_SPW}, {N_SPW}, {FEED_BASIS}
-          ('circular' or 'linear'), {USER_SPW_WHOLE} (whole-SPW IDs from
-          spw: arg, stripping any :chan suffix, or '' when omitted), and
-          lookup table spw_id -> (spw_name, total_bw_hz). If {ALL_SPW} is
-          empty -> hard stop (no full-Stokes SPWs). Record {N_SPW_TOTAL} =
+     L2b. ms_spectral_window_list({CAL_MS}) -> filter active
+          (has_data != False) 4-correlation full-Stokes SPWs containing
+          cross-hands (RL/LR or XY/YX) intersected with explicit user spw:
+          (if given, stripped of any :chan suffix) -> set strictly whole-SPW
+          {POL_SPW_WHOLE}, {N_SPW}, {FEED_BASIS} ('circular' or 'linear'),
+          and lookup table spw_id -> (spw_name, total_bw_hz). If
+          {POL_SPW_WHOLE} is empty -> hard stop (no in-scope full-Stokes
+          SPWs). If L1 had PARTIAL uncalibrated_target_spws, hard stop if
+          any {POL_SPW_WHOLE} SPW appears in it. Record {N_SPW_TOTAL} =
           ms_spectral_window_list({FULL_MS}).n_spw only if multiband Kcross
           is used.
-     L2c. ms_pol_cal_conditions({CAL_MS}) -- enforce full feasibility gate:
+     L2c. ms_pol_cal_conditions({CAL_MS}, spw={POL_SPW_WHOLE}) -- enforce full feasibility gate:
           - Feed basis: require {FEED_BASIS} == 'circular'. On linear feeds
             (e.g. MeerKAT), CASA circular-basis Df+QU / Xf do not apply and
             linear-feed Xfparang+QU / PosAng is not yet supported -> HARD STOP
@@ -195,14 +200,14 @@ L2.  Placeholders and conditions (Pre-Call Provenance Gate -- NEVER guess from
             State any swap when chosen name != leakage_calibrator.source and
             reason in the summary.
      L2d. ms_verify_priorcals({CAL_MS}, workdir) -> {PRIORCALS}.
-     L2e. ms_refant({CAL_MS}, field={KCROSS_FIELD}) (and on {LEAKAGE_CAL_FIELD}
-          if distinct) -> keep calibrate's refant (from gain.G in
+     L2e. ms_refant({CAL_MS}, field={KCROSS_FIELD}, spw={POL_SPW_WHOLE})
+          (and on {LEAKAGE_CAL_FIELD} with spw={POL_SPW_WHOLE} if distinct) -> keep calibrate's refant (from gain.G in
           {WORKDIR}/stage_log.jsonl) whenever its flag_score > 0 (or null,
           not measured) on both fields; else pick the highest-ranked healthy antenna across both as
           {REFANT}.
 
 L3.  Verify polarized model (Step 1):
-     ms_verify_model({CAL_MS}, field={CAL_FIELDS},
+     ms_verify_model({CAL_MS}, field={CAL_FIELDS}, spw={POL_SPW_WHOLE},
      polcal_fields={ANGLE_CAL_FIELD}). Check T.model:
      - Ordering / non-commutativity rule: MODEL_DATA is last-writer-wins per
        (field, spw) and usescratch cannot be mixed across an MS -- precal's
@@ -214,14 +219,14 @@ L3.  Verify polarized model (Step 1):
        OR cross_amp == null on {ANGLE_CAL_FIELD}, OR {FLUX_FIELD} is pinned
        at MODEL=1 Jy default -> HARD STOP before calling ms_setjy_polcal
        (full precal/calibration with consistent usescratch=True is required).
-     - {ANGLE_CAL_FIELD} per_field entry has unpolarized_spws == [] inside
-       {ALL_SPW} -> proceed to L4 (do NOT re-run ms_setjy_polcal).
+     - {ANGLE_CAL_FIELD} per_field entry has unpolarized_spws == [] ->
+       proceed to L4 (do NOT re-run ms_setjy_polcal).
      - Cross-hands missing/zero on {ANGLE_CAL_FIELD} while {FLUX_FIELD}
        already has physical MODEL_DATA -> run ms_setjy_polcal({CAL_MS},
-       field={ANGLE_CAL_FIELD}, workdir={WORKDIR}, spw={USER_SPW_WHOLE},
-       execute=False) -> run, verify with ms_verify_model, then HARD STOP
-       (report that full calibration must be redone against the updated
-       polarized MODEL_DATA).
+       field={ANGLE_CAL_FIELD}, workdir={WORKDIR}, spw={POL_SPW_WHOLE},
+       execute=False) -> run, verify with ms_verify_model(...,
+       spw={POL_SPW_WHOLE}), then HARD STOP (report that full calibration
+       must be redone against the updated polarized MODEL_DATA).
      - Distinct angle cal note: if {ANGLE_CAL_FIELD} differs from the bandpass
        calibrator, precal ran initial bandpass and residual rflag strictly on
        the bandpass calibrator (running them on uncalibrated {ANGLE_CAL_FIELD}
@@ -252,11 +257,13 @@ L4.  Cross-hand delay Kcross (Step 2):
             cross-SPW incoherence in caveats (do not autoflag kcross.K).
      Default combine='scan' (per-SPW, no spwmap). Use combine='scan,spw' ONLY
      as a deliberate VLA multiband choice, in which case pass spwmap with
-     [min_spw_id] * {N_SPW_TOTAL} in the kcross.K slot (and [] elsewhere) of
-     L5, L6, and L7.
+     [kcross_spw_id] * {N_SPW_TOTAL} where kcross_spw_id =
+     ms_calsol_stats('{WORKDIR}/kcross.K').spw_ids[0] (NOT min(polcal_spw)
+     and NOT [0] * N) in the kcross.K slot (and [] elsewhere) of L5, L6, L7.
 
 L5.  D-term leakage Df / Df+QU (Step 3):
-     ms_polcal(dterms.D, field={LEAKAGE_CAL_FIELD}, poltype={DF_POLTYPE}) -> run.
+     ms_polcal(dterms.D, field={LEAKAGE_CAL_FIELD}, spw={POL_SPW_WHOLE},
+     poltype={DF_POLTYPE}) -> run.
      Auto-flag outlier solutions:
      ms_flag_caltable('{WORKDIR}/dterms.D', workdir={WORKDIR}, sigma=5.0,
      execute=True).
@@ -285,7 +292,7 @@ L5.  D-term leakage Df / Df+QU (Step 3):
 
 L6.  Position angle Xf (Step 4, always runs):
      If 'Xf' not in polcal_solves_completed (or retry): ms_polcal(polangle.X,
-     field={ANGLE_CAL_FIELD}, poltype='Xf') -> run.
+     field={ANGLE_CAL_FIELD}, spw={POL_SPW_WHOLE}, poltype='Xf') -> run.
      Inspect ms_calsol_stats('{WORKDIR}/polangle.X', workdir={WORKDIR}).
      Check T.xf: amp_median == null OR active_flagged_frac == null OR
      active_flagged_frac >= 0.30 -> hard stop. Report active_flagged_frac and
@@ -300,9 +307,9 @@ L6.  Position angle Xf (Step 4, always runs):
      ['nearest', 'nearest', 'nearest'].
 
 L7.  Apply full-Stokes calibration to {FULL_MS} (Step 5):
-     Every call writes to {FULL_MS} with parang=True, calwt=False,
-     applymode='calflag', and {FINAL_GAIN_TABLE} (gain.fluxscaled when present,
-     else gain.G on single-cal MS).
+     Every call writes to {FULL_MS} with spw={POL_SPW_WHOLE}, parang=True,
+     calwt=False, applymode='calflag', and {FINAL_GAIN_TABLE} (gain.fluxscaled
+     when present, else gain.G on single-cal MS).
      L7a. Calibrators (Step 5a): for each distinct <cal> in {CAL_FIELDS} (one
           call each, gainfield=<cal>, interp='nearest' on gain table;
           flagbackup=True on first call, flagbackup=False on remaining cals) ->
@@ -352,11 +359,11 @@ Side rules:
 | Name | Limit |
 |---|---|
 | `T.pa_coverage` | `Df+QU` (`{FEED_BASIS} == 'circular'` only; any non-`leakage_zero_pol` calibrator solved before `Xf`): spin-2 mod-180° `pa_spread_deg = 0.5 * circular_span(2 * PA)` in `[0, 180) deg` (max `90 deg` for 2 scans; equatorial mounts return `0.0 deg` / `UNAVAILABLE` -> disqualified): `>= 60` well conditioned; `30..60` usable (percent-level caveat); `< 30`, `null`, or `n_scans < 3` infeasible / degenerate (hard stop -> Stokes I only). Surface `PARTIAL`/`INFERRED` mount flags & warnings as caveats. `Df` (`leakage_zero_pol >= 1` scan) and `Xf` (`{FEED_BASIS} == 'circular'` only) do NOT require PA coverage |
-| `T.model` | `MODEL_DATA` present, `{FLUX_FIELD}` not pinned at 1 Jy default, and `{ANGLE_CAL_FIELD}` `cross_amp != null` with `unpolarized_spws == []` inside `{ALL_SPW}` (precal Stokes-I `setjy(usescratch=True)` strictly before `ms_setjy_polcal`, never parallel or reversed) |
+| `T.model` | `MODEL_DATA` present, `{FLUX_FIELD}` not pinned at 1 Jy default, and `{ANGLE_CAL_FIELD}` `cross_amp != null` with `unpolarized_spws == []` (precal Stokes-I `setjy(usescratch=True)` strictly before `ms_setjy_polcal`, never parallel or reversed) |
 | `T.kcross` | Solution validity: `delay_abs_max_ns != null` and `active_flagged_frac != null` and `active_flagged_frac < 0.30` (else hard stop). Cross-SPW (`{N_SPW} >= 2`): per-baseband `mad_m * bw_ghz < 0.10` cycles (warn if `>= 0.10`); single-SPW outlier: `|m_i - med_m| * bw_ghz > 0.25` AND `|m_i - med_m| > 5 * mad_m` -> flag SPW via `ms_flag_caltable(mode='manual', execute=True)` before `L5` |
 | `T.dterms` | Post-`ms_flag_caltable(sigma=5.0, execute=True)`: per-antenna `amp_mean[i] > 0.20` -> flag antenna manually (`execute=True`) and re-check; validity: `amp_median != null`, `active_flagged_frac != null`, `active_flagged_frac < 0.30`, newly lost antennas `<= max(3, int(0.15 * n_antennas))` beyond already-dead antennas from `calibrate` (else hard stop); scalar `data.amp_median`: `< 0.05` clean, `0.05..0.10` caveat, `> 0.10` hard stop; `Df+QU`: sanity-check `(Q', U')` in `{WORKDIR}/polcal_dterms_D.py.log` |
 | `T.xf` | Required (`{FEED_BASIS} == 'circular'`, Category A `{ANGLE_CAL_FIELD}` with `pol_angle_deg != null`, independent of PA coverage); validity: `amp_median != null`, `active_flagged_frac != null`, and `active_flagged_frac < 0.30` (else hard stop); report `active_flagged_frac` and `phase_rms_deg` (never gate `phase_mean_deg` near `0 deg`; sky EVPA residual `< 5 deg` expected, `> 10 deg` check `polangle[0]` / L-band RM / source variability) |
-| `T.done` | `ms_workflow_status({FULL_MS}, workdir, stokes='IQUV')`: `polcal_solves_completed` holds `'Kcross'`, `'Df'`, and `'Xf'`; `pol_applied_target == True`; `next_recommended_step in ('postcal_target_rfi', 'first_image', 'selfcal_or_done')` |
+| `T.done` | `ms_workflow_status({FULL_MS}, workdir, stokes='IQUV')`: `polcal_solves_completed` holds `'Kcross'`, `'Df'`, `'Xf'`, AND either full coverage (`pol_applied_target == True`, `next_recommended_step in ('postcal_target_rfi', 'first_image', 'selfcal_or_done')`) OR partial `{POL_SPW_WHOLE}` with `next_recommended_step` past `'delay_bandpass_gain'` (not `'probe_failed_*'`), `pol_applied_target` `True` or `PARTIAL` (non-empty all-`list[int]` `uncalibrated_pol_target_spws` disjoint from `{POL_SPW_WHOLE}`), and if `next_recommended_step == 'applycal_target'` also `corrected_populated_target` `PARTIAL` with non-empty all-`list[int]` `uncalibrated_target_spws` disjoint from `{POL_SPW_WHOLE}` |
 
 ---
 
@@ -370,8 +377,7 @@ Side rules:
 | `{FLUX_FIELD}`, `{CAL_FIELDS}` | L2a (`ms_field_list({CAL_MS})`) | primary flux cal and comma-separated distinct non-target calibrator names |
 | `{TARGET_FIELD}` | L2a (`ms_field_list({FULL_MS})`) | science target field names (mosaic: `mosaic_groups[].field_names`) |
 | `{SOLVE_CHECK_FIELDS}` | L2a | `{TARGET_FIELD}` if `{CAL_MS} == {FULL_MS}`, else `{CAL_FIELDS}` |
-| `{ALL_SPW}`, `{N_SPW}`, `{FEED_BASIS}` | L2b (`ms_spectral_window_list({CAL_MS})`) | 4-correlation full-Stokes SPWs (filtered by user `spw:` if given), count, and `'circular'` / `'linear'` |
-| `{USER_SPW_WHOLE}` | L2b (`spw:` arg, default `""`) | explicit user SPW selection stripped to whole-SPW IDs only (no `:chan` suffix) |
+| `{POL_SPW_WHOLE}`, `{N_SPW}`, `{FEED_BASIS}` | L2b (`ms_spectral_window_list({CAL_MS})`) | active (`has_data != False`) 4-correlation full-Stokes SPWs intersected with user `spw:` (stripped of `:chan`; whole-SPW IDs only), count, and `'circular'` / `'linear'` |
 | `{ANGLE_CAL_FIELD}` | L2c (`angle_cal:` arg or `ms_pol_cal_conditions`) | required Category A EVPA angle calibrator name (`pol_angle_deg != null`) |
 | `{LEAKAGE_CAL_FIELD}`, `{DF_POLTYPE}` | L2c (`ms_pol_cal_conditions`) | leakage cal field name and `'Df'` or `'Df+QU'` |
 | `{KCROSS_FIELD}` | L2c | `{ANGLE_CAL_FIELD}` (always uses physical polarized `MODEL_DATA`; omit `smodel`) |
@@ -388,6 +394,7 @@ Side rules:
 ms_verify_model(
     ms_path       = {CAL_MS},
     field         = {CAL_FIELDS},
+    spw           = {POL_SPW_WHOLE},
     polcal_fields = {ANGLE_CAL_FIELD},
 )
 # Only if physical MODEL_DATA exists on {FLUX_FIELD} but cross-hands are missing on {ANGLE_CAL_FIELD}
@@ -396,9 +403,9 @@ ms_setjy_polcal(
     ms_path = {CAL_MS},
     field   = {ANGLE_CAL_FIELD},
     workdir = {WORKDIR},
-    spw     = {USER_SPW_WHOLE},
+    spw     = {POL_SPW_WHOLE},
     execute = False,
-)  # -> run, verify with ms_verify_model, then HARD STOP to redo calibration
+)  # -> run, verify with ms_verify_model(..., spw={POL_SPW_WHOLE}), then HARD STOP to redo calibration
 ```
 
 ---
@@ -409,7 +416,7 @@ ms_setjy_polcal(
 ms_gaincal(
     ms_path       = {CAL_MS},
     field         = {KCROSS_FIELD},
-    spw           = {ALL_SPW},
+    spw           = {POL_SPW_WHOLE},
     caltable      = '{WORKDIR}/kcross.K',
     gaintype      = 'KCROSS',
     solint        = 'inf',
@@ -442,6 +449,7 @@ ms_flag_caltable(
 ms_polcal(
     ms_path       = {CAL_MS},
     field         = {LEAKAGE_CAL_FIELD},
+    spw           = {POL_SPW_WHOLE},
     caltable      = '{WORKDIR}/dterms.D',
     poltype       = {DF_POLTYPE},
     solint        = 'inf',
@@ -476,6 +484,7 @@ ms_flag_caltable(
 ms_polcal(
     ms_path       = {CAL_MS},
     field         = {ANGLE_CAL_FIELD},
+    spw           = {POL_SPW_WHOLE},
     caltable      = '{WORKDIR}/polangle.X',
     poltype       = 'Xf',
     solint        = 'inf',
@@ -495,13 +504,14 @@ ms_polcal(
 
 ## Step 5 -- Apply full-Stokes calibration to {FULL_MS} (L7)
 
-If `kcross.K` used multiband `combine='scan,spw'`, pass `spwmap` with `[min_spw_id] * {N_SPW_TOTAL}` in the `kcross.K` slot (and `[]` elsewhere) in Steps 3, 4, and 5.
+If `kcross.K` used multiband `combine='scan,spw'`, pass `spwmap` with `[kcross_spw_id] * {N_SPW_TOTAL}` (`L4`) in the `kcross.K` slot (and `[]` elsewhere) in Steps 3--5.
 
 ### 5a -- EVERY calibrator `<cal>` in `{CAL_FIELDS}` (one call each)
 ```
 ms_applycal(
     ms_path    = {FULL_MS},
     field      = <cal>,
+    spw        = {POL_SPW_WHOLE},
     gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}] + {POLTABLES},
     gainfield  = [''] * len({PRIORCALS}) + ['', '', <cal>] + {POLFIELD},
     interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'nearest'] + {POLINTERP},
@@ -519,6 +529,7 @@ ms_applycal(
 ms_applycal(
     ms_path    = {FULL_MS},
     field      = {TARGET_FIELD},
+    spw        = {POL_SPW_WHOLE},
     gaintable  = {PRIORCALS} + ['{WORKDIR}/delay.K', '{WORKDIR}/bandpass.B', {FINAL_GAIN_TABLE}] + {POLTABLES},
     gainfield  = [''] * len({PRIORCALS}) + ['', '', <nearest phase cal, or {FLUX_FIELD} on single-cal MS>] + {POLFIELD},
     interp     = [''] * len({PRIORCALS}) + ['nearest,nearestflag', 'nearest', 'linear'] + {POLINTERP},
