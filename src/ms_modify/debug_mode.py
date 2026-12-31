@@ -35,8 +35,10 @@ PROTECTED: dict[str, frozenset[str]] = {
     | {"mode", "action", "flagbackup", "savepars", "writeflags", "outfile", "overwrite"}
     | {"autocorr", "display"},
     # pbcor=True is fixed (CLAUDE.md); savemodel writes MODEL_DATA into the MS;
-    # interactive hangs a headless run.
-    "tclean": _PATHS | {"pbcor", "savemodel", "interactive"},
+    # interactive hangs a headless run; spw/field/datacolumn/stokes are checked
+    # by ms_tclean preflight guards (uncalibrated SpW/pol, geometry, column).
+    "tclean": _PATHS
+    | {"pbcor", "savemodel", "interactive", "spw", "field", "datacolumn", "stokes"},
     # One tool call runs gencal once per caltype, each with its own parameter
     # (and spw on the opacity call only).
     "gencal": _PATHS | {"caltype", "parameter", "spw"},
@@ -46,10 +48,16 @@ PROTECTED: dict[str, frozenset[str]] = {
     "setjy": _PATHS
     | {"field", "spw", "scan", "timerange", "selectdata", "intent", "observation"}
     | {"standard", "model", "fluxdensity", "spix", "reffreq", "usescratch"},
-    "applycal": _PATHS | {"flagbackup"},
+    # applycal spw is recorded in stage_log.jsonl and checked by tclean preflight;
+    # overriding it via debug would desync recorded CORRECTED_DATA SpW coverage.
+    "applycal": _PATHS | {"flagbackup", "spw"},
+    # polcal validates whole-SpW syntax, spwmap length, and SpW coverage upfront;
+    # overriding spw via debug would bypass those checks.
+    "polcal": _PATHS | {"spw"},
     # mstransform(reindex=False) preserves original SpW IDs in calibrators.ms so
-    # caltables match the full MS; overriding reindex would silently renumber SpWs.
-    "mstransform": _PATHS | {"reindex"},
+    # caltables match the full MS; overriding reindex or spw would desync SpW IDs
+    # or bypass preflag's whole-SpW validation.
+    "mstransform": _PATHS | {"reindex", "spw"},
 }
 
 
