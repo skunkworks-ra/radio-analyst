@@ -21,10 +21,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ms_inspect.util.casa_context import validate_ms_path
+from ms_inspect.util.casa_context import open_table, validate_ms_path
 from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import normalize_spw_sel, response_envelope
 from ms_inspect.util.logs import write_script
+from ms_inspect.util.selection import parse_spw_ids_unbounded, parse_spw_selection
 from ms_inspect.util.stage_log import record_stage
 from ms_modify import debug_mode
 from ms_modify.exceptions import InitialBandpassFailedError
@@ -43,6 +44,47 @@ def _table_exists(path: str) -> bool:
     """Return True if a caltable directory exists and is non-empty."""
     p = Path(path)
     return p.exists() and p.is_dir() and any(p.iterdir())
+
+
+def _validate_whole_spw(
+    ms_path: str, ms_str: str, all_spw: str
+) -> tuple[list[int] | None, int | None]:
+    """Validate a whole-SpW selection against MS SPECTRAL_WINDOW when readable.
+
+    Rejects channel specs (':') with an actionable whole-SpW suggestion because
+    bandpass solves and Step 3 applycal require whole-SpW selections.
+    """
+    from ms_inspect.exceptions import ComputationError
+
+    n_spw: int | None = None
+    try:
+        with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+            n_spw = int(tb.nrows())
+    except Exception:
+        n_spw = None
+
+    if not all_spw:
+        return None, n_spw
+
+    try:
+        if n_spw is not None:
+            parsed = parse_spw_selection(
+                all_spw,
+                n_spw=n_spw,
+                channels="reject",
+                allow_wildcard=True,
+                strict_bounds=True,
+            )
+            if any(tok.strip() == "*" for tok in all_spw.split(",")):
+                return None, n_spw
+            return parsed, n_spw
+        ids = parse_spw_ids_unbounded(all_spw, channels="reject", allow_wildcard=True)
+        return (None if ids is None else sorted(ids)), None
+    except ValueError as exc:
+        raise ComputationError(
+            f"Invalid all_spw selection for {TOOL_NAME}: {exc}",
+            ms_path=ms_path,
+        ) from None
 
 
 def _build_script(
@@ -202,6 +244,7 @@ def run(
     uvrange = (uvrange or "").strip()
     p = validate_ms_path(ms_path)
     ms_str = str(p)
+    _validate_whole_spw(ms_path, ms_str, all_spw)
     casa_calls: list[str] = []
     warnings: list[str] = []
 

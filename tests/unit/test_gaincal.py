@@ -695,3 +695,60 @@ class TestScriptSafetyAndDocstringCasaFree:
             assert f"Done. Caltable written to: {caltable}" in out
             if len(solves) > 1:
                 assert "WARNING:" in out and caltable in out
+
+
+class TestKcrossCoverageAndSpwmapHygieneCasaFree:
+    @pytest.mark.parametrize(
+        ("gaintype", "expected_cross_hands"),
+        [
+            ("KCROSS", True),
+            ("kcross", True),
+            (" Kcross ", True),
+            ("G", False),
+            ("K", False),
+        ],
+    )
+    def test_require_cross_hands_forwarded_for_kcross_only(
+        self, tmp_path, monkeypatch, gaintype, expected_cross_hands
+    ):
+        from ms_inspect.util import spw_coverage
+
+        ms = _make_stub_ms(tmp_path)
+        wd = _make_workdir(tmp_path)
+        seen: list[bool] = []
+
+        def fake_cov(ms_str, field, spw, target_fields="", require_cross_hands=False):
+            seen.append(require_cross_hands)
+            return []
+
+        monkeypatch.setattr(spw_coverage, "check_spw_coverage", fake_cov)
+        res = run(
+            str(ms),
+            "3C286",
+            "2~9",
+            str(wd / "cal.K"),
+            str(wd),
+            gaintype=gaintype,
+            execute=False,
+        )
+        assert res["status"] == "ok"
+        assert seen == [expected_cross_hands]
+
+    def test_spwmap_mismatch_error_uses_solved_spw_placeholder(self, tmp_path):
+        from ms_inspect.exceptions import ComputationError
+
+        ms = _make_stub_ms(tmp_path)
+        wd = _make_workdir(tmp_path)
+        prior = wd / "prior.K"
+        prior.mkdir()
+        with pytest.raises(ComputationError, match=r"solved_spw.*n_spw_total") as exc:
+            run(
+                str(ms),
+                "3C147",
+                "",
+                str(wd / "g.G"),
+                str(wd),
+                gaintable=[str(prior)],
+                spwmap=[],
+            )
+        assert "[0,0,0,0]" not in str(exc.value)

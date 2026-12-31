@@ -30,14 +30,26 @@ Requires the physical MODEL_DATA column (usescratch=True). A virtual model
 from __future__ import annotations
 
 import math
+from numbers import Integral
 from pathlib import Path
 
 import numpy as np
 
+from ms_inspect.exceptions import ComputationError
 from ms_inspect.util.casa_context import open_table, validate_ms_path
+from ms_inspect.util.formatting import (
+    CompletionFlag,
+    normalize_field_sel,
+    normalize_spw_sel,
+    response_envelope,
+)
 from ms_inspect.util.formatting import field as fmt_field
-from ms_inspect.util.formatting import normalize_field_sel, response_envelope
-from ms_inspect.util.selection import corr_codes_by_ddid
+from ms_inspect.util.selection import (
+    corr_codes_by_ddid,
+    format_spw_ranges,
+    parse_spw_ids_unbounded,
+    parse_spw_selection,
+)
 
 TOOL_NAME = "ms_verify_model"
 
@@ -62,14 +74,38 @@ def _field_id_map(ms_str: str) -> dict[int, str]:
 
 def _ddid_spw_map(ms_str: str) -> dict[int, int]:
     dd_path = Path(ms_str) / "DATA_DESCRIPTION"
-    if not dd_path.exists():
-        return {}
     try:
         with open_table(str(dd_path)) as tb:
-            spws = list(tb.getcol("SPECTRAL_WINDOW_ID"))
-        return {i: int(s) for i, s in enumerate(spws)}
+            nrows = tb.nrows()
+            if isinstance(nrows, Integral) and not isinstance(nrows, bool) and int(nrows) == 0:
+                return {}
+            raw = tb.getcol("SPECTRAL_WINDOW_ID")
     except Exception:
         return {}
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1 or (raw.size > 0 and not np.issubdtype(raw.dtype, np.integer)):
+            return {}
+        return {i: int(s) for i, s in enumerate(raw)}
+    if isinstance(raw, (list, tuple)):
+        out: dict[int, int] = {}
+        for i, item in enumerate(raw):
+            if isinstance(item, bool) or not isinstance(item, Integral):
+                return {}
+            out[i] = int(item)
+        return out
+    return {}
+
+
+def _read_n_spw(ms_str: str) -> int | None:
+    """Read SPECTRAL_WINDOW row count, returning None if unreadable."""
+    try:
+        with open_table(str(Path(ms_str) / "SPECTRAL_WINDOW")) as tb:
+            nrows = tb.nrows()
+    except Exception:
+        return None
+    if isinstance(nrows, Integral) and not isinstance(nrows, bool) and int(nrows) >= 0:
+        return int(nrows)
+    return None
 
 
 def _model_metrics(
@@ -231,6 +267,7 @@ def run(
     crosshand_ratio_thresh: float = 0.001,
     max_rows: int = _DEFAULT_MAX_ROWS,
     default_amp_std_tol: float = _DEFAULT_AMP_STD_TOL,
+    spw: str = "",
 ) -> dict:
     """
     Probe MODEL_DATA for untouched-default, out-of-band, and missing-polarization
@@ -258,6 +295,7 @@ def run(
         default_amp_std_tol:    Parallel-hand amplitude std ≤ this counts as zero
                                 spectral/channel spread for the default check
                                 (default 1e-5).
+        spw:                    Whole-SpW CASA selection ('' = all; ':' rejected).
 
     Returns:
         Standard envelope with a per_field array. Each entry carries par_amp,
@@ -267,10 +305,31 @@ def run(
     """
     field = normalize_field_sel(field)
     polcal_fields = normalize_field_sel(polcal_fields)
+    spw = normalize_spw_sel(spw).strip()
     p = validate_ms_path(ms_path)
     ms_str = str(p)
     casa_calls: list[str] = []
     warnings: list[str] = []
+
+    selected_spws: set[int] | None = None
+    ddid_to_spw: dict[int, int] | None = None
+    if spw:
+        try:
+            unbounded = parse_spw_ids_unbounded(spw, channels="reject")
+            n_spw = _read_n_spw(ms_str)
+            ddid_to_spw = _ddid_spw_map(ms_str)
+            if n_spw is not None:
+                parsed = parse_spw_selection(spw, n_spw, channels="reject", strict_bounds=True)
+                selected_spws = None if unbounded is None else set(parsed)
+            elif ddid_to_spw:
+                parsed = parse_spw_selection(
+                    spw, max(ddid_to_spw.values()) + 1, channels="reject", strict_bounds=True
+                )
+                selected_spws = None if unbounded is None else set(parsed)
+            else:
+                selected_spws = None if unbounded is None else set(unbounded)
+        except ValueError as exc:
+            raise ComputationError(str(exc), ms_path=ms_path) from exc
 
     name_map = _field_id_map(ms_str)
     casa_calls.append("tb.open(FIELD) → NAME")
@@ -282,7 +341,7 @@ def run(
         return response_envelope(
             tool_name=TOOL_NAME,
             ms_path=ms_path,
-            data={"per_field": [], "polcal_fields": sorted(polcal_set)},
+            data={"per_field": [], "polcal_fields": sorted(polcal_set), "spw": spw},
             warnings=warnings,
             casa_calls=casa_calls,
         )
@@ -292,16 +351,38 @@ def run(
     for codes in corr_codes_by_ddid(ms_str):
         par_idx = _indices(codes, _PARALLEL_CODES) or list(range(len(codes)))
         corr_idx.append((par_idx, _indices(codes, _CROSSHAND_CODES)))
-    ddid_to_spw = _ddid_spw_map(ms_str)
+    if ddid_to_spw is None:
+        ddid_to_spw = _ddid_spw_map(ms_str)
     casa_calls.append(
         f"tb.open(POLARIZATION, DATA_DESCRIPTION) -> CORR_TYPE per DDID, (par, cross)={corr_idx}"
     )
 
+    matching_ddids: list[int] | None = None
+    matching_ddid_set: set[int] | None = None
+    dd_taql = ""
+    if selected_spws is not None:
+        if not ddid_to_spw:
+            raise ComputationError(
+                "Cannot filter by spw: DATA_DESCRIPTION subtable is missing or unreadable.",
+                ms_path=ms_path,
+            )
+        matching_ddids = sorted(dd for dd, sid in ddid_to_spw.items() if sid in selected_spws)
+        if not matching_ddids:
+            avail = format_spw_ranges(ddid_to_spw.values()) or "none"
+            raise ComputationError(
+                f"SpW selection {spw!r} matched no DATA_DESCRIPTION rows "
+                f"(available DATA_DESCRIPTION SpWs: {avail}).",
+                ms_path=ms_path,
+            )
+        matching_ddid_set = set(matching_ddids)
+        dd_taql = ",".join(str(d) for d in matching_ddids)
+
     per_field: list[dict] = []
+    measured_names: set[str] = set()
+    no_rows_in_spw: list[str] = []
+    warned_bad_ddids: set[int] = set()
     with open_table(ms_str) as tb:
         if "MODEL_DATA" not in set(tb.colnames()):
-            from ms_inspect.exceptions import ComputationError
-
             raise ComputationError(
                 "MODEL_DATA column not present. Models may have been written "
                 "virtually (usescratch=False), which writes no MODEL_DATA column; "
@@ -309,14 +390,30 @@ def run(
                 ms_path=ms_path,
             )
         for fid in target_ids:
-            sub = tb.query(f"FIELD_ID == {fid}")
-            try:
-                n_rows = int(sub.nrows())
-                dd_ids = sorted({int(x) for x in sub.getcol("DATA_DESC_ID")}) if n_rows else []
-            finally:
-                sub.close()
-            if n_rows == 0:
-                continue
+            if matching_ddids is not None:
+                assert matching_ddid_set is not None
+                sub = tb.query(f"FIELD_ID == {fid} && DATA_DESC_ID IN [{dd_taql}]")
+                try:
+                    n_rows = int(sub.nrows())
+                    dd_ids = (
+                        sorted({int(x) for x in sub.getcol("DATA_DESC_ID")} & matching_ddid_set)
+                        if n_rows
+                        else []
+                    )
+                finally:
+                    sub.close()
+                if n_rows == 0 or not dd_ids:
+                    no_rows_in_spw.append(name_map[fid])
+                    continue
+            else:
+                sub = tb.query(f"FIELD_ID == {fid}")
+                try:
+                    n_rows = int(sub.nrows())
+                    dd_ids = sorted({int(x) for x in sub.getcol("DATA_DESC_ID")}) if n_rows else []
+                finally:
+                    sub.close()
+                if n_rows == 0:
+                    continue
             step = max(1, -(-n_rows // max_rows))
             # One DDID at a time: each has its own correlation layout, and
             # DDIDs with different shapes cannot share one getcol array.
@@ -324,13 +421,24 @@ def run(
             c_parts: list[np.ndarray] = []
             unpolarized_spws: list[int] = []
             n_spws_checked = 0
+            queried_ddids: list[int] = []
             for dd in dd_ids:
+                if dd < 0 or dd >= len(corr_idx):
+                    if dd not in warned_bad_ddids:
+                        warned_bad_ddids.add(dd)
+                        warnings.append(
+                            f"DATA_DESC_ID {dd} has no POLARIZATION correlation entry; skipped."
+                        )
+                    continue
                 sub = tb.query(f"FIELD_ID == {fid} && DATA_DESC_ID == {dd}")
                 try:
+                    if int(sub.nrows()) == 0:
+                        continue
                     data = sub.getcol("MODEL_DATA", rowincr=step)
                     flag = sub.getcol("FLAG", rowincr=step)
                 finally:
                     sub.close()
+                queried_ddids.append(dd)
                 pv, cv = _collect(data, flag, *corr_idx[dd])
                 p_parts.append(pv)
                 if cv is not None:
@@ -346,8 +454,13 @@ def run(
                     dd_ratio = dd_m["cross_amp"] / dd_m["par_amp"]
                     if dd_ratio < crosshand_ratio_thresh:
                         unpolarized_spws.append(ddid_to_spw.get(dd, dd))
+            if not queried_ddids:
+                if selected_spws is not None:
+                    no_rows_in_spw.append(name_map[fid])
+                continue
+            spw_suffix = f" [spw='{spw}']" if spw else ""
             casa_calls.append(
-                f"tb.query(FIELD_ID=={fid} && DATA_DESC_ID in {dd_ids}) -> "
+                f"tb.query(FIELD_ID=={fid} && DATA_DESC_ID in {queried_ddids}){spw_suffix} -> "
                 f"MODEL_DATA, FLAG (rowincr={step})"
             )
 
@@ -357,6 +470,7 @@ def run(
             )
             fname = name_map[fid]
             is_polcal = fname in polcal_set
+            measured_names.add(fname)
 
             if m["n_par"] == 0:
                 per_field.append(
@@ -427,12 +541,22 @@ def run(
                 }
             )
 
+    extra_flags: list[CompletionFlag] | None = None
+    if selected_spws is not None and no_rows_in_spw:
+        unmeasured_spw = list(
+            dict.fromkeys(nm for nm in no_rows_in_spw if nm not in measured_names)
+        )
+        if unmeasured_spw and (wanted or not per_field):
+            warnings.append(f"No rows in spw='{spw}' for field(s): {', '.join(unmeasured_spw)}.")
+            extra_flags = ["UNAVAILABLE"] if not per_field else ["PARTIAL"]
+
     return response_envelope(
         tool_name=TOOL_NAME,
         ms_path=ms_path,
         data={
             "per_field": per_field,
             "polcal_fields": sorted(polcal_set),
+            "spw": spw,
             "thresholds": {
                 "default_amp_tol": default_amp_tol,
                 "default_phase_rms_deg": default_phase_rms_deg,
@@ -444,4 +568,5 @@ def run(
         },
         warnings=warnings,
         casa_calls=casa_calls,
+        extra_flags=extra_flags,
     )

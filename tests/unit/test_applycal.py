@@ -267,3 +267,319 @@ def test_build_script_compiles_with_adversarial_field():
         warnings.simplefilter("error", SyntaxWarning)
         compile(script, "<applycal_test>", "exec")
     assert f'print("Done. CORRECTED_DATA populated for field:", {adv_field!r})' in script
+
+
+def _make_stub_ms_and_ct(tmp_path: Path):
+    ms = tmp_path / "stub.ms"
+    ms.mkdir()
+    (ms / "table.info").write_text("Type = Measurement Set\n")
+    ct = tmp_path / "gain.G"
+    ct.mkdir()
+    (ct / "table.info").write_text("Type = Calibration\n")
+    wd = tmp_path / "work"
+    wd.mkdir()
+    return ms, ct, wd
+
+
+def test_applycal_spw_validation_and_chan_rejection_casa_free(tmp_path, monkeypatch):
+    import contextlib
+
+    import pytest
+
+    from ms_inspect.exceptions import ComputationError
+    from ms_modify import applycal
+
+    ms, ct, wd = _make_stub_ms_and_ct(tmp_path)
+
+    with pytest.raises(ComputationError, match=r"spw='2~9'"):
+        applycal.run(
+            ms_path=str(ms),
+            field="3C147",
+            gaintable=[str(ct)],
+            workdir=str(wd),
+            spw="2~9:5~58",
+        )
+    assert not list(wd.glob("applycal_*.py"))
+
+    @contextlib.contextmanager
+    def fake_open_table(path, **kw):
+        if str(path).endswith("SPECTRAL_WINDOW"):
+
+            class _T:
+                def nrows(self):
+                    return 8
+
+            yield _T()
+        else:
+            raise OSError("unreadable")
+
+    monkeypatch.setattr(applycal, "open_table", fake_open_table)
+    for bad in ("8", "5~9", "99,*"):
+        with pytest.raises(ComputationError, match="out of range"):
+            applycal.run(
+                ms_path=str(ms),
+                field="3C147",
+                gaintable=[str(ct)],
+                workdir=str(wd),
+                spw=bad,
+            )
+
+
+def test_applycal_partial_spw_warnings_and_reindex_false_no_false_alarm(tmp_path, monkeypatch):
+    import contextlib
+
+    from ms_modify import applycal
+
+    ms, ct, wd = _make_stub_ms_and_ct(tmp_path)
+
+    class _FakeMsmd:
+        def __init__(self, spws_by_fid: dict[int, list[int]]):
+            self._spws = spws_by_fid
+
+        def fieldnames(self):
+            return ["3C147", "TARGET"]
+
+        def spwsforfield(self, fid):
+            return self._spws[fid]
+
+    @contextlib.contextmanager
+    def fake_open_table(path, **kw):
+        if str(path).endswith("SPECTRAL_WINDOW"):
+
+            class _T:
+                def nrows(self):
+                    return 16
+
+            yield _T()
+        else:
+            raise OSError("unreadable")
+
+    monkeypatch.setattr(applycal, "open_table", fake_open_table)
+
+    # Case 1: active SPWs 0..15, applying spw='2~9' -> warns naming unselected 0~1,10~15.
+    @contextlib.contextmanager
+    def msmd_all(_path):
+        yield _FakeMsmd({0: list(range(16)), 1: list(range(16))})
+
+    monkeypatch.setattr(applycal, "open_msmd", msmd_all)
+    res_sub = applycal.run(
+        ms_path=str(ms),
+        field="TARGET",
+        gaintable=[str(ct)],
+        workdir=str(wd),
+        spw="2~9",
+    )
+    assert res_sub["data"]["spw"] == "2~9"
+    assert any(
+        "0~1,10~15" in w and "CORRECTED_DATA" in w and "spw='2~9'" in w for w in res_sub["warnings"]
+    )
+
+    # Wildcard '*' / '0,*' -> NO partial-SpW warning.
+    for wc in ("*", "0,*"):
+        res_wc = applycal.run(
+            ms_path=str(ms),
+            field="TARGET",
+            gaintable=[str(ct)],
+            workdir=str(wd),
+            spw=wc,
+        )
+        assert not any("Partial-SpW applycal" in w for w in res_wc["warnings"])
+
+    # Case 2: reindex=False (SPECTRAL_WINDOW 0..15, active SPWs for TARGET are 2..9) -> NO warning.
+    @contextlib.contextmanager
+    def msmd_reindex(_path):
+        yield _FakeMsmd({0: list(range(2, 10)), 1: list(range(2, 10))})
+
+    monkeypatch.setattr(applycal, "open_msmd", msmd_reindex)
+    res_full = applycal.run(
+        ms_path=str(ms),
+        field="TARGET",
+        gaintable=[str(ct)],
+        workdir=str(wd),
+        spw="2~9",
+    )
+    assert not any("Partial-SpW applycal" in w or "selects none" in w for w in res_full["warnings"])
+
+    # Case 3: zero overlap (spw='0~1' when TARGET only has 2..9) -> warns clearly.
+    res_zero = applycal.run(
+        ms_path=str(ms),
+        field="TARGET",
+        gaintable=[str(ct)],
+        workdir=str(wd),
+        spw="0~1",
+    )
+    assert any("selects none" in w and "2~9" in w for w in res_zero["warnings"])
+
+
+def test_applycal_spwmap_preflight_checks_casa_free(tmp_path, monkeypatch):
+    import contextlib
+
+    import numpy as np
+    import pytest
+
+    from ms_inspect.exceptions import ComputationError
+    from ms_modify import applycal
+
+    ms, ct, wd = _make_stub_ms_and_ct(tmp_path)
+
+    with pytest.raises(ComputationError, match=r"solved_spw.*n_spw_total") as exc:
+        applycal.run(
+            ms_path=str(ms),
+            field="3C147",
+            gaintable=[str(ct)],
+            workdir=str(wd),
+            spwmap=[],
+        )
+    assert "[0,0,0,0]" not in str(exc.value)
+
+    with pytest.raises(ComputationError, match="non-negative integers"):
+        applycal.run(
+            ms_path=str(ms),
+            field="3C147",
+            gaintable=[str(ct)],
+            workdir=str(wd),
+            spwmap=[[-1]],
+        )
+
+    @contextlib.contextmanager
+    def fake_open_table(path, **kw):
+        p = str(path)
+        if p.endswith("SPECTRAL_WINDOW"):
+
+            class _SpwT:
+                def nrows(self):
+                    return 10
+
+            yield _SpwT()
+        elif p == str(ct):
+
+            class _CalT:
+                def colnames(self):
+                    return ["SPECTRAL_WINDOW_ID"]
+
+                def nrows(self):
+                    return 1
+
+                def getcol(self, col):
+                    return [2]
+
+            yield _CalT()
+        else:
+            raise OSError("unreadable")
+
+    monkeypatch.setattr(applycal, "open_table", fake_open_table)
+
+    res_bad = applycal.run(
+        ms_path=str(ms),
+        field="3C147",
+        gaintable=[str(ct)],
+        workdir=str(wd),
+        spwmap=[[0, 0, 0, 0]],
+        spw="2~9",
+    )
+    warns = [w for w in res_bad["warnings"] if "spwmap[0]" in w]
+    assert len(warns) == 2
+    assert any("4~9" in w and "[2] * 10" in w for w in warns)
+    assert any("absent from gain.G" in w and "[2] * 10" in w for w in warns)
+
+    res_ok = applycal.run(
+        ms_path=str(ms),
+        field="3C147",
+        gaintable=[str(ct)],
+        workdir=str(wd),
+        spwmap=[[np.int64(2)] * 10],
+        spw="2~9",
+    )
+    assert not any("spwmap[" in w for w in res_ok["warnings"])
+    script = Path(res_ok["data"]["script_path"]["value"]).read_text()
+    assert "np.int64" not in script
+    assert f"spwmap={[([2] * 10)]!r}," in script
+
+
+def test_applycal_execute_true_and_server_wiring_casa_free(tmp_path, monkeypatch):
+    import asyncio
+    import contextlib
+    import json
+    import sys
+    import types
+    import warnings
+
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+    from ms_modify import applycal, server
+
+    ms, ct, wd = _make_stub_ms_and_ct(tmp_path)
+    calls: list[dict] = []
+
+    def fake_applycal(**kw):
+        calls.append(dict(kw))
+
+    @contextlib.contextmanager
+    def fake_open_table(path, **kw):
+        if str(path) == str(ms):
+
+            class _MainT:
+                def colnames(self):
+                    return ["DATA", "CORRECTED_DATA"]
+
+            yield _MainT()
+        else:
+            raise OSError("unreadable")
+
+    monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(applycal=fake_applycal))
+    monkeypatch.setattr(applycal, "open_table", fake_open_table)
+    monkeypatch.setattr(applycal, "pol_types", lambda _gts: [])
+
+    res = applycal.run(
+        ms_path=str(ms),
+        field="3C147",
+        gaintable=[str(ct)],
+        workdir=str(wd),
+        spw=" 2~9 ",
+        execute=True,
+    )
+    assert res["status"] == "ok"
+    assert res["data"]["spw"] == "2~9"
+    assert len(calls) == 1
+    assert calls[0]["spw"] == "2~9"
+    assert any("spw='2~9'" in c for c in res["provenance"]["casa_calls"])
+    entries = [json.loads(ln) for ln in (wd / STAGE_LOG_NAME).read_text().splitlines() if ln]
+    assert entries[-1]["measurement"]["spw"] == "2~9"
+
+    # Adversarial spw in _build_script compiles cleanly with SyntaxWarning as error.
+    adv_spw = '0:5~58"""\\x1\n'
+    script = applycal._build_script(
+        ms_str="/tmp/x.ms",
+        workdir="/tmp/w",
+        field="3C147",
+        gaintable=["/tmp/w/g.G"],
+        gainfield=[""],
+        interp=["linear"],
+        calwt=False,
+        applymode="calflag",
+        parang=True,
+        flagbackup=True,
+        spw=adv_spw,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        compile(script, "<applycal_adv_spw>", "exec")
+
+    # Server schema field order & forwarding.
+    fields = list(server.ApplycalInput.model_fields)
+    assert fields[fields.index("field") + 1] == "spw"
+    assert fields[-2:] == ["debug", "debug_params"]
+
+    captured: dict = {}
+
+    async def fake_run_tool(fn, *args, **kwargs):
+        captured["fn"] = fn
+        captured["kwargs"] = kwargs
+        return '{"status": "ok"}'
+
+    monkeypatch.setattr(server, "_run_tool", fake_run_tool)
+    params = server.ApplycalInput(
+        ms_path=str(ms), field="3C147", spw="2~9", gaintable=[str(ct)], workdir=str(wd)
+    )
+    asyncio.run(server.ms_applycal(params))
+    assert captured["fn"] is applycal.run
+    assert captured["kwargs"]["spw"] == "2~9"

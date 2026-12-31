@@ -20,10 +20,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from ms_inspect.util.casa_context import describe_numeric_fields, validate_ms_path
+from ms_inspect.util.casa_context import describe_numeric_fields, open_table, validate_ms_path
 from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import normalize_field_sel, normalize_spw_sel, response_envelope
 from ms_inspect.util.logs import write_script
+from ms_inspect.util.selection import parse_spw_ids_unbounded, parse_spw_selection
 from ms_inspect.util.stage_log import record_stage
 from ms_modify import debug_mode
 from ms_modify.exceptions import BandpassFailedError
@@ -53,6 +54,46 @@ def _escape_docstring_token(text: str) -> str:
 def _script_path(workdir: Path, caltable: str) -> Path:
     stem = Path(caltable).name.replace(".", "_")
     return workdir / f"bandpass_{stem}.py"
+
+
+def _validate_whole_spw(ms_path: str, ms_str: str, spw: str) -> tuple[list[int] | None, int | None]:
+    """Validate a whole-SpW selection against MS SPECTRAL_WINDOW when readable.
+
+    Rejects channel specs (':') with an actionable whole-SpW suggestion because
+    bandpass solves require whole spectral windows so edge channels are not
+    dropped from the caltable.
+    """
+    from ms_inspect.exceptions import ComputationError
+
+    n_spw: int | None = None
+    try:
+        with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+            n_spw = int(tb.nrows())
+    except Exception:
+        n_spw = None
+
+    if not spw:
+        return None, n_spw
+
+    try:
+        if n_spw is not None:
+            parsed = parse_spw_selection(
+                spw,
+                n_spw=n_spw,
+                channels="reject",
+                allow_wildcard=True,
+                strict_bounds=True,
+            )
+            if any(tok.strip() == "*" for tok in spw.split(",")):
+                return None, n_spw
+            return parsed, n_spw
+        ids = parse_spw_ids_unbounded(spw, channels="reject", allow_wildcard=True)
+        return (None if ids is None else sorted(ids)), None
+    except ValueError as exc:
+        raise ComputationError(
+            f"Invalid spw selection for {TOOL_NAME}: {exc}",
+            ms_path=ms_path,
+        ) from None
 
 
 def _build_script(
@@ -176,6 +217,7 @@ def run(
     uvrange = (uvrange or "").strip()
     p = validate_ms_path(ms_path)
     ms_str = str(p)
+    _validate_whole_spw(ms_path, ms_str, spw)
     casa_calls: list[str] = []
     warnings: list[str] = []
     warnings.extend(describe_numeric_fields(ms_path, field))

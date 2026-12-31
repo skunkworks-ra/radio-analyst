@@ -25,6 +25,7 @@ from ms_inspect.util.conversions import (
 )
 from ms_inspect.util.formatting import field, response_envelope
 from ms_inspect.util.science_spw import NoScienceSpwError, select_science_spws
+from ms_inspect.util.selection import format_spw_ranges
 from ms_inspect.util.telescope import resolve_telescope
 
 TOOL_SPW = "ms_spectral_window_list"
@@ -134,8 +135,16 @@ def run_spectral_window_list(ms_path: str) -> dict:
     dd_to_spw_pol, dd_calls = _read_data_description_table(ms_str)
     casa_calls.extend(pol_calls + dd_calls)
 
-    # Build spw_id → pol_id mapping (take first DD entry per SpW)
+    active_ddids = _read_active_ddids(ms_str, expected_n_dd=len(dd_to_spw_pol))
+    if active_ddids is not None:
+        casa_calls.append(f"tb.open('{ms_str}') -> unique DATA_DESC_ID")
+
+    # Build spw_id → pol_id mapping, preferring active DDIDs when available.
     spw_to_pol: dict[int, int] = {}
+    if active_ddids is not None:
+        for dd_id, (spw_id, pol_id) in dd_to_spw_pol.items():
+            if dd_id in active_ddids and spw_id not in spw_to_pol:
+                spw_to_pol[spw_id] = pol_id
     for _dd_id, (spw_id, pol_id) in dd_to_spw_pol.items():
         if spw_id not in spw_to_pol:
             spw_to_pol[spw_id] = pol_id
@@ -144,6 +153,21 @@ def run_spectral_window_list(ms_path: str) -> dict:
         casa_calls.append("msmd.open()")
         n_spw = msmd.nspw()
         casa_calls.append("msmd.nspw()")
+
+        active_spws: set[int] | None = None
+        if active_ddids is not None:
+            active_spws_found = {
+                spw_id
+                for dd_id, (spw_id, _) in dd_to_spw_pol.items()
+                if dd_id in active_ddids and 0 <= spw_id < n_spw
+            }
+            if active_spws_found:
+                active_spws = active_spws_found
+            else:
+                warnings.append(
+                    "MAIN DATA_DESC_ID values did not match any valid DATA_DESCRIPTION "
+                    "spectral window; falling back to all spectral windows."
+                )
 
         spws_out: list[dict] = []
         intents_per_spw: dict[int, list[str]] = {}
@@ -217,6 +241,7 @@ def run_spectral_window_list(ms_path: str) -> dict:
                 "band_name": field(
                     band_name, flag=band_flag, note=None if profile else "Telescope unknown"
                 ),
+                "has_data": (active_spws is None) or (spw_id in active_spws),
             }
 
             if not width_uniform:
@@ -264,12 +289,35 @@ def run_spectral_window_list(ms_path: str) -> dict:
             )
             science_selection = {"error": str(exc)}
 
-    # Build suggested channel selection strings
+    spw_id_list = [r["spw_id"] for r in spws_out]
+    if active_spws is not None:
+        inactive_spws = sorted(set(spw_id_list) - active_spws)
+        if inactive_spws:
+            warnings.append(
+                f"SpW(s) {format_spw_ranges(inactive_spws)} have no rows in MAIN "
+                "(has_data=False, e.g. from mstransform(reindex=False)) and are "
+                "excluded from suggested SPW/channel strings."
+            )
+
+    effective_active = active_spws if active_spws else set(spw_id_list)
+    if suggest_spws is not None:
+        active_science = suggest_spws & effective_active
+        if active_science:
+            suggest_spws = active_science
+        elif active_spws is not None:
+            warnings.append(
+                f"ALMA science SpW(s) {format_spw_ranges(suggest_spws)} have no active "
+                f"rows in MAIN (active SpWs: {format_spw_ranges(active_spws)}); keeping "
+                "unfiltered science SpW selection in suggested strings."
+            )
+
+    # Build suggested channel selection strings over active (or active ALMA science) SpWs.
+    target_channel_spws = suggest_spws if suggest_spws is not None else effective_active
     center_parts: list[str] = []
     wide_parts: list[str] = []
     for spw_rec in spws_out:
         sid = spw_rec["spw_id"]
-        if suggest_spws is not None and sid not in suggest_spws:
+        if sid not in target_channel_spws:
             continue
         n_chan = (
             spw_rec["n_channels"]["value"]
@@ -289,8 +337,7 @@ def run_spectral_window_list(ms_path: str) -> dict:
             w1 = int(n_chan * 0.95) - 1
             wide_parts.append(f"{sid}:{w0}~{w1}")
 
-    spw_id_list = [r["spw_id"] for r in spws_out]
-    all_spw_string = f"0~{max(spw_id_list)}" if spw_id_list else "0"
+    all_spw_string = format_spw_ranges(effective_active)
 
     suggested: dict = {
         "center_channels_string": ",".join(center_parts),

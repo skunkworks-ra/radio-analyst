@@ -67,6 +67,22 @@ class TestBuildCmdsContent:
         assert "# this is a comment" not in content
         assert "mode='online'" in content
 
+    def test_spw_scopes_only_tfcrop_and_rejects_newlines(self):
+        content = _build_cmds_content("", 0.0, True, spw=" 2~9 ")
+        lines = [ln for ln in content.splitlines() if ln.strip()]
+        tfcrop_lines = [ln for ln in lines if "mode='tfcrop'" in ln]
+        other_lines = [ln for ln in lines if "mode='tfcrop'" not in ln]
+        assert tfcrop_lines == ["mode='tfcrop' timecutoff=3.0 freqcutoff=3.0 spw='2~9'"]
+        assert all("spw=" not in ln for ln in other_lines)
+
+        # Whitespace-only spw is normalized to empty -> omitted.
+        ws_content = _build_cmds_content("", 0.0, True, spw="   ")
+        assert "spw=" not in ws_content
+
+        # Newline injection is refused on direct calls.
+        with pytest.raises(ValueError, match="newlines"):
+            _build_cmds_content("", 0.0, True, spw="0\nmode='manual'")
+
 
 # ---------------------------------------------------------------------------
 # preflag.run — workdir validation and file creation
@@ -171,8 +187,12 @@ class TestPreflagRun:
         )
 
         script = (workdir / "preflag.py").read_text()
-        # SpW IDs must match the full MS: mstransform with reindex=False, not split.
+        cmds = (workdir / "preflag_cmds.txt").read_text()
+        # SpW IDs must match the full MS: mstransform with reindex=False, not split,
+        # and tfcrop is scoped to the selected SpWs.
         assert "spw='1~4'" in script
+        assert "\"spw\": '1~4'" in script
+        assert "mode='tfcrop' timecutoff=3.0 freqcutoff=3.0 spw='1~4'" in cmds
         assert "reindex=False" in script
         assert "split(\n    vis=ms_path" not in script
         compile(script, "preflag.py", "exec")
@@ -199,10 +219,9 @@ class TestPreflagRun:
         from ms_modify.preflag import _whole_spw_ids
 
         assert _whole_spw_ids("0,3,5~7") == [0, 3, 5, 6, 7]
-        with pytest.raises(ValueError):
-            _whole_spw_ids("7~5")
-        with pytest.raises(ValueError):
-            _whole_spw_ids("*")
+        for bad in ("7~5", "*", "0:5~58", "!0", "1.4~1.6GHz"):
+            with pytest.raises(ValueError):
+                _whole_spw_ids(bad)
 
     def test_n_flag_commands_in_response(self, tmp_path):
         ms_fake = tmp_path / "fake.ms"
@@ -282,6 +301,7 @@ class TestPreflagRun:
         assert "split" not in call_names
         assert "_archive_cal_ms" not in call_names
         assert '"do_split": False' in script
+        assert "\"spw\": ''" in script
         record_calls = [
             n
             for n in ast.walk(tree)
@@ -345,6 +365,7 @@ class TestPreflagRun:
         assert entries[0]["stage"] == "preflag"
         assert entries[0]["measurement"]["do_split"] is False
         assert entries[0]["measurement"]["flagged_fraction"] == pytest.approx(0.1)
+        assert entries[0]["measurement"]["spw"] == ""
 
     def test_do_split_true_requires_cal_fields_in_run_and_schema(self, tmp_path):
         from pydantic import ValidationError
@@ -369,7 +390,9 @@ class TestPreflagRun:
         assert ok.cal_fields == ""
         assert ok.do_split is False
 
-    def test_do_split_false_warns_on_ignored_cal_fields_spw_and_rejects_split_debug(self, tmp_path):
+    def test_do_split_false_keeps_spw_for_tfcrop_warns_cal_fields_and_rejects_split_debug(
+        self, tmp_path
+    ):
         from ms_inspect.exceptions import ComputationError
         from ms_modify.preflag import run
 
@@ -388,9 +411,33 @@ class TestPreflagRun:
             execute=False,
         )
         assert res["data"]["cal_fields"] is None
-        assert res["data"]["spw"] is None
+        assert res["data"]["spw"] == "0~3"
         assert any("cal_fields is ignored" in w for w in res["warnings"])
-        assert any("spw selection" in w for w in res["warnings"])
+        assert not any("spw selection" in w for w in res["warnings"])
+        cmds = (workdir / "preflag_cmds.txt").read_text()
+        assert "mode='tfcrop' timecutoff=3.0 freqcutoff=3.0 spw='0~3'" in cmds
+
+        # Channel specs are rejected even when do_split=False.
+        with pytest.raises(ComputationError, match="whole SpW IDs"):
+            run(
+                ms_path=str(ms_fake),
+                workdir=str(workdir),
+                spw="0:5~58",
+                do_split=False,
+                execute=False,
+            )
+
+        # When both do_split=False and do_tfcrop=False, warn that spw has no effect.
+        res_notf = run(
+            ms_path=str(ms_fake),
+            workdir=str(workdir),
+            spw="0~3",
+            do_split=False,
+            do_tfcrop=False,
+            execute=False,
+        )
+        assert res_notf["data"]["spw"] == "0~3"
+        assert any("no effect" in w for w in res_notf["warnings"])
 
         with pytest.raises(ComputationError, match="split"):
             run(
@@ -407,6 +454,40 @@ class TestPreflagRun:
                 do_split=False,
                 debug=True,
                 debug_params={"mstransform": {"keepflags": True}},
+            )
+
+    def test_spw_out_of_range_rejected_when_spectral_window_readable(self, tmp_path, monkeypatch):
+        import contextlib
+
+        from ms_inspect.exceptions import ComputationError
+        from ms_modify import preflag
+
+        ms_fake = tmp_path / "fake.ms"
+        ms_fake.mkdir()
+        (ms_fake / "table.info").write_text("Type = Measurement Set\n")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        @contextlib.contextmanager
+        def fake_open_table(path, **kw):
+            if str(path).endswith("SPECTRAL_WINDOW"):
+
+                class _T:
+                    def nrows(self):
+                        return 4
+
+                yield _T()
+            else:
+                raise OSError("unreadable")
+
+        monkeypatch.setattr(preflag, "open_table", fake_open_table)
+        with pytest.raises(ComputationError, match="out of range"):
+            preflag.run(
+                ms_path=str(ms_fake),
+                workdir=str(workdir),
+                cal_fields="3C147",
+                spw="4",
+                execute=False,
             )
 
     @pytest.mark.parametrize("spw_val", ["", "   "])
@@ -538,6 +619,12 @@ class TestPreflagRun:
         calls1 = res1["provenance"]["casa_calls"]
         assert any("casatasks.mstransform(" in c for c in calls1)
         assert not any("casatasks.split(" in c for c in calls1)
+        import json
+
+        from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+        entries1 = [json.loads(ln) for ln in (wd1 / STAGE_LOG_NAME).read_text().splitlines() if ln]
+        assert entries1[0]["measurement"]["spw"] == "1~4"
 
         # Case 2: spw whitespace-only -> split runs, mstransform must NOT be called or logged
         wd2 = tmp_path / "work_nospw"
@@ -573,6 +660,20 @@ class TestPreflagRun:
         calls2 = res2["provenance"]["casa_calls"]
         assert any("casatasks.split(" in c for c in calls2)
         assert not any("casatasks.mstransform(" in c for c in calls2)
+        entries2 = [json.loads(ln) for ln in (wd2 / STAGE_LOG_NAME).read_text().splitlines() if ln]
+        assert entries2[0]["measurement"]["spw"] == ""
+
+        # do_split=False script also records explicit spw in _record_stage measurement.
+        wd3 = tmp_path / "work_inplace_spw"
+        wd3.mkdir()
+        run(
+            ms_path=str(ms_fake),
+            workdir=str(wd3),
+            spw="2~5",
+            do_split=False,
+            execute=False,
+        )
+        assert "\"spw\": '2~5'" in (wd3 / "preflag.py").read_text()
 
 
 # ---------------------------------------------------------------------------

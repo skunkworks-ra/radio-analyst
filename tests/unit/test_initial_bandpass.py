@@ -376,6 +376,97 @@ class TestExecuteUvrangeParity:
             )
 
 
+class TestWholeSpwValidationCasaFree:
+    def _setup(self, tmp_path: Path, monkeypatch, n_spw: int | None = None) -> tuple[Path, Path]:
+        import contextlib
+
+        ms_dir = tmp_path / "cal.ms"
+        ms_dir.mkdir()
+        workdir = _make_workdir(tmp_path)
+        monkeypatch.setattr(ib_mod, "validate_ms_path", lambda _p: ms_dir)
+        monkeypatch.setattr(
+            "ms_inspect.util.spw_coverage.check_spw_coverage",
+            lambda *_args, **_kwargs: [],
+        )
+        if n_spw is not None:
+
+            @contextlib.contextmanager
+            def _fake_open_table(path, **_kw):
+                if str(path).endswith("SPECTRAL_WINDOW"):
+
+                    class _Tb:
+                        def nrows(self):
+                            return n_spw
+
+                    yield _Tb()
+                else:
+                    raise OSError("unreadable")
+
+            monkeypatch.setattr(ib_mod, "open_table", _fake_open_table)
+        return ms_dir, workdir
+
+    @pytest.mark.parametrize(
+        ("bad_spw", "match"),
+        [
+            ("0:5~58", r"spw='0'"),
+            ("0:5~58,1:10~20", r"spw='0~1'"),
+            ("*:5~58", r"spw=''"),
+            ("3~1", r"Reversed"),
+            ("0:5~58;1:5~58", r"multiple ':'"),
+            ("!0", r"Negation"),
+        ],
+    )
+    def test_rejects_chan_and_malformed_all_spw_without_writing_script(
+        self, tmp_path, monkeypatch, bad_spw, match
+    ):
+        from ms_inspect.exceptions import ComputationError
+
+        ms_dir, workdir = self._setup(tmp_path, monkeypatch)
+        with pytest.raises(ComputationError, match=match):
+            run(
+                str(ms_dir),
+                "3C147",
+                "3C147",
+                "ea05",
+                str(workdir),
+                all_spw=bad_spw,
+                execute=False,
+            )
+        assert not (workdir / "initial_bandpass.py").exists()
+
+    def test_validates_bounds_against_spectral_window_and_allows_valid_whole_spw(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_inspect.exceptions import ComputationError
+
+        ms_dir, workdir = self._setup(tmp_path, monkeypatch, n_spw=2)
+
+        for oob in ("2", "0~2", "99,*"):
+            with pytest.raises(ComputationError, match="out of range"):
+                run(
+                    str(ms_dir),
+                    "3C147",
+                    "3C147",
+                    "ea05",
+                    str(workdir),
+                    all_spw=oob,
+                    execute=False,
+                )
+        assert not (workdir / "initial_bandpass.py").exists()
+
+        for good in ("", "*", "0", "0~1", "0,1"):
+            res = run(
+                str(ms_dir),
+                "3C147",
+                "3C147",
+                "ea05",
+                str(workdir),
+                all_spw=good,
+                execute=False,
+            )
+            assert res["status"] == "ok"
+
+
 # ---------------------------------------------------------------------------
 # Response envelope
 # ---------------------------------------------------------------------------

@@ -640,3 +640,556 @@ def test_field_token_exact_fallback_for_numeric_and_glob_names(tmp_path):
     )
     assert res["completeness_summary"] == "COMPLETE"
     assert [p["field_name"] for p in res["data"]["per_field"]] == ["12345", "SRC[1]"]
+
+
+class TestChanMaskHelper:
+    def test_contiguous_multi_range_and_overlapping_or_merge(self):
+        from ms_inspect.tools.corrected_stats import _collect_channel_averaged_vis
+        from ms_inspect.util.selection import parse_spw_channel_masks
+
+        # 16 channels, 5 rows, 2 parallel corrs: channels 0..4 and 13..15 corrupted.
+        data = np.full((2, 16, 5), 4.0 + 0j, dtype=complex)
+        data[:, :5, :] = 1000.0 + 0j
+        data[:, 13:, :] = 1000.0 + 0j
+        flag = np.zeros_like(data, dtype=bool)
+
+        # Overlapping slices OR-merge to channels 5..12 without double-counting.
+        masks = parse_spw_channel_masks("2:5~10,2:8~12", {2: 16})
+        vis = _collect_channel_averaged_vis(data, flag, [0, 1], None, None, chan_mask=masks[2])
+        assert vis.size == 2 * 5
+        assert np.allclose(np.abs(vis), 4.0)
+
+        # Non-contiguous multi-range mask with flag_row.
+        data[:, 9, :] = 5000.0 + 0j
+        masks_multi = parse_spw_channel_masks("2:5~8;10~12", {2: 16})
+        frow = np.array([False, True, False, False, False], dtype=bool)
+        vis_m = _collect_channel_averaged_vis(
+            data, flag, [0, 1], None, None, flag_row=frow, chan_mask=masks_multi[2]
+        )
+        assert vis_m.size == 2 * 4
+        assert np.allclose(np.abs(vis_m), 4.0)
+
+        # All-False mask returns empty array cleanly.
+        vis_empty = _collect_channel_averaged_vis(
+            data, flag, [0, 1], None, None, chan_mask=np.zeros(16, dtype=bool)
+        )
+        assert vis_empty.size == 0
+
+    def test_chan_mask_validation_rejects_non_bool_bad_shape_and_chan_bounds(self):
+        from ms_inspect.tools.corrected_stats import _collect_channel_averaged_vis
+
+        data = np.ones((2, 8, 3), dtype=complex)
+        flag = np.zeros_like(data, dtype=bool)
+
+        # Non-bool int array must NOT be coerced to bool.
+        with pytest.raises(ValueError, match="bool"):
+            _collect_channel_averaged_vis(
+                data, flag, [0, 1], None, None, chan_mask=np.array([1, 0, 1, 0, 1, 0, 1, 0])
+            )
+        # Wrong length / rank rejected.
+        with pytest.raises(ValueError, match="1D bool"):
+            _collect_channel_averaged_vis(
+                data, flag, [0, 1], None, None, chan_mask=np.ones(4, dtype=bool)
+            )
+        with pytest.raises(ValueError, match="1D bool"):
+            _collect_channel_averaged_vis(
+                data, flag, [0, 1], None, None, chan_mask=np.ones((2, 4), dtype=bool)
+            )
+        # Combining chan_mask with chan_start/chan_end rejected.
+        with pytest.raises(ValueError, match="Cannot pass both"):
+            _collect_channel_averaged_vis(
+                data, flag, [0, 1], 1, None, chan_mask=np.ones(8, dtype=bool)
+            )
+        with pytest.raises(ValueError, match="Cannot pass both"):
+            _collect_channel_averaged_vis(
+                data, flag, [0, 1], None, 6, chan_mask=np.ones(8, dtype=bool)
+            )
+
+
+def _run_spw_mock_ms(
+    tmp_path,
+    *,
+    field_names: list[str],
+    dd_to_spw: list[int],
+    n_chan_by_spw: list[int],
+    par_corrs_by_dd: list[list[tuple[int, str]]],
+    rows_by_fid_dd: dict[tuple[int, int], dict],
+    main_ddids: list[int] | None = None,
+    field: str = "",
+    spw: str = "",
+    chan_start: int | None = None,
+    chan_end: int | None = None,
+    max_rows: int = 500_000,
+):
+    """Run corrected_stats.run() on a multi-SPW/multi-DDID mock MS with TaQL filtering."""
+    import re
+    from unittest.mock import MagicMock, patch
+
+    from ms_inspect.tools import corrected_stats
+
+    ms_dir = tmp_path / "spw_mock.ms"
+    ms_dir.mkdir(exist_ok=True)
+    (ms_dir / "table.info").write_text("Type = Measurement Set\n")
+
+    recorded_steps: list[tuple[int, int, int]] = []
+
+    def _rows_for(fid: int, allowed_dds: set[int] | None) -> tuple[int, np.ndarray]:
+        dd_arrs: list[np.ndarray] = []
+        total = 0
+        for (f, dd), spec in sorted(rows_by_fid_dd.items()):
+            if f != fid:
+                continue
+            if allowed_dds is not None and dd not in allowed_dds:
+                continue
+            nr = int(spec["n_rows"])
+            if nr > 0:
+                total += nr
+                dd_arrs.append(np.full(nr, dd, dtype=np.int32))
+        if not dd_arrs:
+            return 0, np.empty(0, dtype=np.int32)
+        return total, np.concatenate(dd_arrs)
+
+    def _query(expr: str):
+        m_fid = re.search(r"FIELD_ID == (\d+)", expr)
+        assert m_fid is not None, f"Unexpected TaQL: {expr}"
+        fid = int(m_fid.group(1))
+
+        m_dd_eq = re.search(r"DATA_DESC_ID == (\d+)", expr)
+        if m_dd_eq is not None:
+            dd = int(m_dd_eq.group(1))
+            spec = rows_by_fid_dd.get((fid, dd))
+            sub = MagicMock()
+            if not spec or int(spec["n_rows"]) == 0:
+                sub.nrows.return_value = 0
+                return sub
+            nr = int(spec["n_rows"])
+            data = spec["data"]
+            flag = spec.get("flag", np.zeros_like(data, dtype=bool))
+            flag_row = spec.get("flag_row", np.zeros(nr, dtype=bool))
+            sub.nrows.return_value = nr
+
+            def _getcol(col, **kw):
+                step = int(kw.get("rowincr", 1))
+                if col == "CORRECTED_DATA":
+                    recorded_steps.append((fid, dd, step))
+                    return data[:, :, ::step]
+                if col == "FLAG":
+                    return flag[:, :, ::step]
+                if col == "FLAG_ROW":
+                    return flag_row[::step]
+                raise KeyError(col)
+
+            sub.getcol.side_effect = _getcol
+            return sub
+
+        m_dd_in = re.search(r"DATA_DESC_ID IN \[([^\]]*)\]", expr)
+        allowed_dds = (
+            {int(x.strip()) for x in m_dd_in.group(1).split(",") if x.strip()}
+            if m_dd_in is not None
+            else None
+        )
+        n_rows, dd_col = _rows_for(fid, allowed_dds)
+        sub = MagicMock()
+        sub.nrows.return_value = n_rows
+        sub.getcol.side_effect = lambda col, **kw: dd_col
+        return sub
+
+    main_tb = MagicMock()
+    main_tb.__enter__.return_value = main_tb
+    main_tb.colnames.return_value = ["CORRECTED_DATA", "FLAG", "FLAG_ROW"]
+    main_tb.query.side_effect = _query
+    if main_ddids is not None:
+        dd_main_arr = np.array(main_ddids, dtype=np.int32)
+        main_tb.nrows.return_value = len(dd_main_arr)
+        main_tb.getcol.side_effect = lambda col, startrow=0, nrow=-1: (
+            dd_main_arr[startrow : startrow + nrow] if nrow >= 0 else dd_main_arr[startrow:]
+        )
+
+    field_tb = MagicMock()
+    field_tb.__enter__.return_value = field_tb
+    field_tb.nrows.return_value = len(field_names)
+    field_tb.getcol.return_value = list(field_names)
+
+    dd_tb = MagicMock()
+    dd_tb.__enter__.return_value = dd_tb
+    dd_tb.nrows.return_value = len(dd_to_spw)
+    dd_tb.getcol.return_value = list(dd_to_spw)
+
+    spw_tb = MagicMock()
+    spw_tb.__enter__.return_value = spw_tb
+    spw_tb.nrows.return_value = len(n_chan_by_spw)
+    spw_tb.getcol.return_value = list(n_chan_by_spw)
+
+    def _open(path, **kw):
+        s = str(path)
+        if s.endswith("/FIELD"):
+            return field_tb
+        if s.endswith("/DATA_DESCRIPTION"):
+            return dd_tb
+        if s.endswith("/SPECTRAL_WINDOW"):
+            return spw_tb
+        return main_tb
+
+    with (
+        patch.object(corrected_stats, "open_table", side_effect=_open),
+        patch.object(corrected_stats, "parallel_corr_by_ddid", return_value=par_corrs_by_dd),
+    ):
+        res = corrected_stats.run(
+            str(ms_dir),
+            field=field,
+            chan_start=chan_start,
+            chan_end=chan_end,
+            max_rows=max_rows,
+            spw=spw,
+        )
+    return res, recorded_steps
+
+
+class TestCorrectedStatsSpwAndBugFixes:
+    def test_mutual_exclusion_colon_and_chan_bounds(self, tmp_path):
+        from ms_inspect.exceptions import ComputationError
+        from ms_inspect.tools import corrected_stats
+
+        ms_dir = tmp_path / "mutex.ms"
+        ms_dir.mkdir()
+        (ms_dir / "table.info").write_text("Type = Measurement Set\n")
+
+        with pytest.raises(ComputationError, match="Cannot combine per-SpW channel selection"):
+            corrected_stats.run(str(ms_dir), spw="0:5~58", chan_start=5)
+        with pytest.raises(ComputationError, match="Cannot combine per-SpW channel selection"):
+            corrected_stats.run(str(ms_dir), spw="0:5~58", chan_end=59)
+
+    def test_option_b_mixed_channel_counts_and_overlap_no_double_count(self, tmp_path):
+        # SPW 0: 16 ch (edges 0..1, 14..15 corrupted); SPW 1: 64 ch (edges 0..4, 59..63 corrupted)
+        d0 = np.full((2, 16, 4), 5.0 + 0j, dtype=complex)
+        d0[:, :2, :] = 999.0 + 0j
+        d0[:, 14:, :] = 999.0 + 0j
+        d1 = np.full((2, 64, 4), 5.0 + 0j, dtype=complex)
+        d1[:, :5, :] = 999.0 + 0j
+        d1[:, 59:, :] = 999.0 + 0j
+
+        res, _ = _run_spw_mock_ms(
+            tmp_path,
+            field_names=["CAL"],
+            dd_to_spw=[0, 1],
+            n_chan_by_spw=[16, 64],
+            par_corrs_by_dd=[[(0, "RR"), (1, "LL")], [(0, "RR"), (1, "LL")]],
+            rows_by_fid_dd={
+                (0, 0): {"n_rows": 4, "data": d0},
+                (0, 1): {"n_rows": 4, "data": d1},
+            },
+            main_ddids=[0, 1],
+            field="CAL",
+            spw="0:2~10,0:8~13,1:5~58",
+        )
+        assert res["status"] == "ok"
+        assert res["data"]["spw"] == "0:2~10,0:8~13,1:5~58"
+        assert res["data"]["spws_measured"] == [0, 1]
+        assert "per-SpW channel mask" in res["data"]["averaging"]
+        pf = res["data"]["per_field"][0]
+        assert pf["amp_median"]["value"] == 5.0
+        # Overlapping 0:2~10 + 0:8~13 must NOT double-count SPW 0 rows: 2 corrs * 4 rows * 2 DDIDs.
+        assert pf["n_samples"]["value"] == 16
+
+        # Whole-SPW selection combined with chan_start/chan_end is allowed.
+        res_whole, _ = _run_spw_mock_ms(
+            tmp_path,
+            field_names=["CAL"],
+            dd_to_spw=[0, 1],
+            n_chan_by_spw=[16, 64],
+            par_corrs_by_dd=[[(0, "RR"), (1, "LL")], [(0, "RR"), (1, "LL")]],
+            rows_by_fid_dd={
+                (0, 0): {"n_rows": 4, "data": d0},
+                (0, 1): {"n_rows": 4, "data": d1},
+            },
+            main_ddids=[0, 1],
+            field="CAL",
+            spw="1",
+            chan_start=5,
+            chan_end=59,
+        )
+        assert res_whole["data"]["spws_measured"] == [1]
+        assert res_whole["data"]["per_field"][0]["amp_median"]["value"] == 5.0
+        assert res_whole["data"]["per_field"][0]["n_samples"]["value"] == 8
+
+    def test_non_identity_ddid_and_multi_ddid_sharing_one_spw(self, tmp_path):
+        # DDID 0 -> SPW 2 (2-corr), DDID 1 -> SPW 2 (4-corr), DDID 2 -> SPW 5 (999 Jy)
+        d0 = np.full((2, 8, 3), 3.0 + 0j, dtype=complex)
+        d1 = np.full((4, 8, 3), 3.0 + 0j, dtype=complex)
+        d1[1, :, :] = 888.0 + 0j
+        d1[2, :, :] = 888.0 + 0j
+        d2 = np.full((2, 8, 3), 999.0 + 0j, dtype=complex)
+
+        res, _ = _run_spw_mock_ms(
+            tmp_path,
+            field_names=["CAL"],
+            dd_to_spw=[2, 2, 5],
+            n_chan_by_spw=[8, 8, 8, 8, 8, 8],
+            par_corrs_by_dd=[
+                [(0, "RR"), (1, "LL")],
+                [(0, "RR"), (3, "LL")],
+                [(0, "RR"), (1, "LL")],
+            ],
+            rows_by_fid_dd={
+                (0, 0): {"n_rows": 3, "data": d0},
+                (0, 1): {"n_rows": 3, "data": d1},
+                (0, 2): {"n_rows": 3, "data": d2},
+            },
+            main_ddids=[0, 1, 2],
+            field="CAL",
+            spw="2",
+        )
+        assert res["data"]["spws_measured"] == [2]
+        pf = res["data"]["per_field"][0]
+        assert pf["amp_median"]["value"] == 3.0
+        assert pf["n_samples"]["value"] == 12  # 2 corrs * 3 rows * 2 DDIDs on SPW 2
+        # Mixed correlation layouts across measured DDIDs: non-polymorphic schema.
+        assert res["data"]["parallel_corr_indices"] is None
+        assert res["data"]["parallel_corr_indices_by_ddid"] == {0: [0, 1], 1: [0, 3]}
+
+    def test_reindex_false_partial_inactive_all_inactive_and_wildcard_chan(self, tmp_path):
+        from ms_inspect.exceptions import ComputationError
+
+        # SPW 0,1: 1-ch ghost SPWs (inactive); SPW 2,3: 64-ch active SPWs.
+        d2 = np.full((2, 64, 4), 7.0 + 0j, dtype=complex)
+        d2[:, :5, :] = 500.0 + 0j
+        d3 = np.full((2, 64, 4), 7.0 + 0j, dtype=complex)
+        d3[:, 59:, :] = 500.0 + 0j
+        common = dict(
+            field_names=["CAL"],
+            dd_to_spw=[0, 1, 2, 3],
+            n_chan_by_spw=[1, 1, 64, 64],
+            par_corrs_by_dd=[[(0, "RR"), (1, "LL")]] * 4,
+            rows_by_fid_dd={
+                (0, 2): {"n_rows": 4, "data": d2},
+                (0, 3): {"n_rows": 4, "data": d3},
+            },
+            main_ddids=[2, 3],
+            field="CAL",
+        )
+
+        # Partial inactive selection warns and measures active subset.
+        res_part, _ = _run_spw_mock_ms(tmp_path, spw="0~3", **common)
+        assert res_part["data"]["spws_measured"] == [2, 3]
+        assert any("0~1" in w and "2~3" in w for w in res_part["warnings"])
+
+        # All-inactive selection raises actionable ComputationError naming active MS SPWs.
+        with pytest.raises(ComputationError, match="active MS SpWs: 2~3"):
+            _run_spw_mock_ms(tmp_path, spw="0,1", **common)
+
+        # Pure wildcard *:5~58 expands over active 64-ch SPWs 2~3 without crashing on 1-ch ghost 0!
+        res_wc, _ = _run_spw_mock_ms(tmp_path, spw="*:5~58", **common)
+        assert res_wc["data"]["spws_measured"] == [2, 3]
+        assert res_wc["data"]["per_field"][0]["amp_median"]["value"] == 7.0
+        assert res_wc["warnings"] == []
+
+        # Whole-SPW wildcards '*' and '0,*' suppress spurious inactive warnings; '99,*' fails OOB.
+        for wc_sel in ("*", "0,*"):
+            res_all, _ = _run_spw_mock_ms(tmp_path, spw=wc_sel, **common)
+            assert res_all["data"]["spws_measured"] == [2, 3]
+            assert res_all["warnings"] == []
+        with pytest.raises(ComputationError, match="out of range"):
+            _run_spw_mock_ms(tmp_path, spw="99,*", **common)
+
+        # Explicit channel slice touching 1-ch ghost SPW 0 still fails OOB!
+        with pytest.raises(ComputationError, match="out of range for SpW 0"):
+            _run_spw_mock_ms(tmp_path, spw="0~3:5~58", **common)
+        with pytest.raises(ComputationError, match="out of range for SpW 0"):
+            _run_spw_mock_ms(tmp_path, spw="0:5~58,*", **common)
+
+        # Mixed explicit + wildcard channel masks OR-merge on active SPW 2 cleanly.
+        d2_mix = np.full((2, 64, 4), 7.0 + 0j, dtype=complex)
+        d2_mix[:, :5, :] = 999.0 + 0j
+        d2_mix[:, 11:20, :] = 999.0 + 0j
+        d2_mix[:, 31:, :] = 999.0 + 0j
+        d3_mix = np.full((2, 64, 4), 7.0 + 0j, dtype=complex)
+        d3_mix[:, :20, :] = 999.0 + 0j
+        d3_mix[:, 31:, :] = 999.0 + 0j
+        res_mix, _ = _run_spw_mock_ms(
+            tmp_path,
+            field_names=["CAL"],
+            dd_to_spw=[0, 1, 2, 3],
+            n_chan_by_spw=[1, 1, 64, 64],
+            par_corrs_by_dd=[[(0, "RR"), (1, "LL")]] * 4,
+            rows_by_fid_dd={
+                (0, 2): {"n_rows": 4, "data": d2_mix},
+                (0, 3): {"n_rows": 4, "data": d3_mix},
+            },
+            main_ddids=[2, 3],
+            field="CAL",
+            spw="2:5~10,*:20~30",
+        )
+        assert res_mix["data"]["spws_measured"] == [2, 3]
+        assert res_mix["data"]["per_field"][0]["amp_median"]["value"] == 7.0
+        assert res_mix["data"]["per_field"][0]["n_samples"]["value"] == 16
+
+        # SPW exists in SPECTRAL_WINDOW (4 SPWs) but has no DATA_DESCRIPTION row -> error names active SPWs.
+        with pytest.raises(
+            ComputationError, match="matched no DATA_DESCRIPTION rows.*active MS SpWs: 2"
+        ):
+            _run_spw_mock_ms(
+                tmp_path,
+                field_names=["CAL"],
+                dd_to_spw=[2],
+                n_chan_by_spw=[64, 64, 64, 64],
+                par_corrs_by_dd=[[(0, "RR"), (1, "LL")]],
+                rows_by_fid_dd={(0, 0): {"n_rows": 4, "data": d2}},
+                main_ddids=[0],
+                field="CAL",
+                spw="3",
+            )
+
+        # MAIN channel count mismatch against SPECTRAL_WINDOW wraps ValueError into ComputationError.
+        with pytest.raises(ComputationError, match="chan_mask must be a 1D bool array"):
+            _run_spw_mock_ms(
+                tmp_path,
+                field_names=["CAL"],
+                dd_to_spw=[0],
+                n_chan_by_spw=[64],  # claims 64 channels
+                par_corrs_by_dd=[[(0, "RR"), (1, "LL")]],
+                rows_by_fid_dd={(0, 0): {"n_rows": 4, "data": np.ones((2, 16, 4), dtype=complex)}},
+                main_ddids=[0],
+                field="CAL",
+                spw="0:5~10",
+            )
+
+    def test_striding_scoped_to_matching_ddids_and_zero_row_in_spw_never_lies_flagged(
+        self, tmp_path
+    ):
+        # Field 0 has 100 rows in SPW 0 and 4 rows in SPW 1; Field 1 has 20 rows ONLY in SPW 0.
+        d_f0_s0 = np.full((2, 4, 100), 99.0 + 0j, dtype=complex)
+        d_f0_s1 = np.full((2, 4, 4), 6.0 + 0j, dtype=complex)
+        d_f1_s0 = np.full((2, 4, 20), 88.0 + 0j, dtype=complex)
+
+        res, steps = _run_spw_mock_ms(
+            tmp_path,
+            field_names=["BOTH", "SPW0_ONLY"],
+            dd_to_spw=[0, 1],
+            n_chan_by_spw=[4, 4],
+            par_corrs_by_dd=[[(0, "RR"), (1, "LL")], [(0, "RR"), (1, "LL")]],
+            rows_by_fid_dd={
+                (0, 0): {"n_rows": 100, "data": d_f0_s0},
+                (0, 1): {"n_rows": 4, "data": d_f0_s1},
+                (1, 0): {"n_rows": 20, "data": d_f1_s0},
+            },
+            main_ddids=[0, 1],
+            field="BOTH,SPW0_ONLY",
+            spw="1",
+            max_rows=10,
+        )
+        # Striding on BOTH uses 4 rows (step=1), NOT 104 rows (step=11)!
+        assert steps == [(0, 1, 1)]
+        assert [p["field_name"] for p in res["data"]["per_field"]] == ["BOTH"]
+        assert res["data"]["per_field"][0]["amp_median"]["value"] == 6.0
+        # SPW0_ONLY has 0 rows in SPW 1 -> fields_not_measured, NEVER "all data flagged"!
+        fnm = res["data"]["fields_not_measured"]
+        assert fnm["value"] == ["SPW0_ONLY"]
+        assert fnm["flag"] == "PARTIAL"
+        assert fnm["note"] == "no rows in selected spw"
+        assert any("No rows in spw='1' for field(s): SPW0_ONLY" in w for w in res["warnings"])
+
+    def test_cross_hand_only_ddid_skipped_never_falls_back_to_zero(self, tmp_path):
+        from ms_inspect.exceptions import ComputationError
+
+        # DDID 0: cross-hand-only ([], 100 rows at 999 Jy); DDID 1: parallel ([0, 3], 4 rows at 5 Jy).
+        d_cross = np.full((2, 4, 100), 999.0 + 0j, dtype=complex)
+        d_par = np.full((4, 4, 4), 5.0 + 0j, dtype=complex)
+        d_par[1, :, :] = 777.0 + 0j
+        d_par[2, :, :] = 777.0 + 0j
+
+        res, steps = _run_spw_mock_ms(
+            tmp_path,
+            field_names=["MIXED", "CROSS_ONLY"],
+            dd_to_spw=[0, 1],
+            n_chan_by_spw=[4, 4],
+            par_corrs_by_dd=[[], [(0, "RR"), (3, "LL")]],
+            rows_by_fid_dd={
+                (0, 0): {"n_rows": 100, "data": d_cross},
+                (0, 1): {"n_rows": 4, "data": d_par},
+                (1, 0): {"n_rows": 6, "data": d_cross[:, :, :6]},
+            },
+            main_ddids=[0, 1],
+            field="",
+            max_rows=10,
+        )
+        # Mixed field recomputes n_rows over DDID 1 only (4 rows -> step=1) and skips DDID 0.
+        assert steps == [(0, 1, 1)]
+        by_name = {p["field_name"]: p for p in res["data"]["per_field"]}
+        assert by_name["MIXED"]["amp_median"]["value"] == 5.0
+        assert by_name["MIXED"]["n_samples"]["value"] == 8
+        # Cross-hand-only field reports explicit note, never "all data flagged" or "no rows".
+        assert by_name["CROSS_ONLY"]["amp_median"]["flag"] == "UNAVAILABLE"
+        assert by_name["CROSS_ONLY"]["amp_median"]["note"] == "no parallel-hand correlations"
+        assert res["data"]["parallel_corr_indices"] == [0, 3]
+        assert any("no parallel-hand correlation" in w for w in res["warnings"])
+
+        # Explicitly selecting only the cross-hand-only SPW raises ComputationError.
+        with pytest.raises(ComputationError, match="cross-hand-only"):
+            _run_spw_mock_ms(
+                tmp_path,
+                field_names=["MIXED"],
+                dd_to_spw=[0, 1],
+                n_chan_by_spw=[4, 4],
+                par_corrs_by_dd=[[], [(0, "RR"), (3, "LL")]],
+                rows_by_fid_dd={(0, 0): {"n_rows": 4, "data": d_cross[:, :, :4]}},
+                main_ddids=[0],
+                field="MIXED",
+                spw="0",
+            )
+
+    def test_invalid_spw_fails_before_empty_field_early_return_and_server_forwards_spw(
+        self, tmp_path
+    ):
+        import asyncio
+        import inspect
+        from unittest.mock import patch
+
+        from ms_inspect import server as inspect_srv
+        from ms_inspect.exceptions import ComputationError
+        from ms_inspect.tools import corrected_stats
+
+        # Invalid spw must still fail even when field matches nothing.
+        with pytest.raises(ComputationError, match="out of range"):
+            _run_spw_mock_ms(
+                tmp_path,
+                field_names=["CAL"],
+                dd_to_spw=[0],
+                n_chan_by_spw=[8],
+                par_corrs_by_dd=[[(0, "RR"), (1, "LL")]],
+                rows_by_fid_dd={},
+                field="TYPO",
+                spw="99",
+            )
+
+        # Valid spw with unknown field emits spw and spws_measured=[].
+        res_u, _ = _run_spw_mock_ms(
+            tmp_path,
+            field_names=["CAL"],
+            dd_to_spw=[0],
+            n_chan_by_spw=[8],
+            par_corrs_by_dd=[[(0, "RR"), (1, "LL")]],
+            rows_by_fid_dd={},
+            field="TYPO",
+            spw="0:1~6",
+        )
+        assert res_u["data"]["spw"] == "0:1~6"
+        assert res_u["data"]["spws_measured"] == []
+
+        # Server forwarding check.
+        captured: list[tuple[object, tuple, dict]] = []
+
+        async def fake_run_tool(tool_fn, *args, **kwargs):
+            captured.append((tool_fn, args, kwargs))
+            return {"status": "ok"}
+
+        with patch.object(inspect_srv, "_run_tool", side_effect=fake_run_tool):
+            asyncio.run(
+                inspect_srv.ms_corrected_stats(
+                    inspect_srv.CorrectedStatsInput(ms_path="/data/test.ms", spw="2:5~58")
+                )
+            )
+        sig = inspect.signature(corrected_stats.run)
+        fn, args, kwargs = captured[0]
+        assert fn is corrected_stats.run
+        bound = sig.bind(*args, **kwargs)
+        assert bound.arguments["spw"] == "2:5~58"
