@@ -252,3 +252,172 @@ class TestSpectralWindowNameStripping:
         assert res["data"]["suggested"]["restricted_to_science_spws"] == [1]
         assert res["data"]["spectral_windows"][1]["spw_name"] == "ALMA_RB_06#BB_1#SW-01#FULL_RES"
         assert res["data"]["science_spw_selection"]["cross_check"]["wvr_name_agrees"] is True
+
+
+class TestSpectralWindowListActiveDdids:
+    """Active DATA_DESC_ID tagging (has_data) and suggested SPW/channel strings."""
+
+    def test_mstransform_reindex_false_excludes_ghost_spws_from_suggested(self, tmp_path):
+        ms_dir = _make_ms_dir(tmp_path, "reindex_false_18spw.ms")
+        msmd = MagicMock()
+        msmd.__enter__.return_value = msmd
+        msmd.nspw.return_value = 18
+        msmd.chanfreqs.side_effect = lambda sid: np.linspace(
+            1.0e9 + sid * 1e8, 1.1e9 + sid * 1e8, 64
+        )
+        msmd.chanwidths.side_effect = lambda sid: np.full(64, 1.5625e6)
+        msmd.intentsforspw.return_value = ["OBSERVE_TARGET#ON_SOURCE"]
+
+        dd_map = {sid: (sid, 0) for sid in range(18)}
+        main_tb = _mock_main_table(
+            14,
+            lambda col, startrow=0, nrow=14: np.arange(2, 16, dtype=np.int32),
+        )
+
+        with (
+            patch.object(spectral, "resolve_telescope", return_value=profile_from_name("VLA")),
+            patch.object(spectral, "_read_spw_names", return_value={}),
+            patch.object(
+                spectral, "_read_polarization_table", return_value=({0: [5, 6, 7, 8]}, [])
+            ),
+            patch.object(spectral, "_read_data_description_table", return_value=(dd_map, [])),
+            patch.object(spectral, "open_table", return_value=main_tb),
+            patch.object(spectral, "open_msmd", return_value=msmd),
+        ):
+            res = spectral.run_spectral_window_list(str(ms_dir))
+
+        spws = res["data"]["spectral_windows"]
+        for rec in spws:
+            expected_active = 2 <= rec["spw_id"] <= 15
+            assert rec["has_data"] is expected_active
+
+        suggested = res["data"]["suggested"]
+        assert suggested["all_spw_string"] == "2~15"
+        center_sids = [
+            int(tok.split(":")[0]) for tok in suggested["center_channels_string"].split(",")
+        ]
+        wide_sids = [int(tok.split(":")[0]) for tok in suggested["wide_channels_string"].split(",")]
+        assert center_sids == list(range(2, 16))
+        assert wide_sids == list(range(2, 16))
+        assert any("0~1,16~17" in w and "has_data=False" in w for w in res["warnings"])
+        assert any("unique DATA_DESC_ID" in c for c in res["provenance"]["casa_calls"])
+
+    def test_non_contiguous_active_spws_and_out_of_range_dd_spw_filtered(self, tmp_path):
+        ms_dir = _make_ms_dir(tmp_path, "non_contig.ms")
+        msmd = MagicMock()
+        msmd.__enter__.return_value = msmd
+        msmd.nspw.return_value = 10
+        msmd.chanfreqs.side_effect = lambda sid: np.linspace(1.4e9, 1.5e9, 64)
+        msmd.chanwidths.side_effect = lambda sid: np.full(64, 1.5625e6)
+        msmd.intentsforspw.return_value = []
+
+        # DDID 10 points to out-of-range SPW 99 and must not pollute all_spw_string.
+        dd_map = {sid: (sid, 0) for sid in range(10)}
+        dd_map[10] = (99, 0)
+        active_dds = np.array([2, 3, 4, 7, 8, 9, 10], dtype=np.int32)
+        main_tb = _mock_main_table(len(active_dds), lambda col, **kw: active_dds)
+
+        with (
+            patch.object(spectral, "resolve_telescope", return_value=profile_from_name("VLA")),
+            patch.object(spectral, "_read_spw_names", return_value={}),
+            patch.object(spectral, "_read_polarization_table", return_value=({0: [5, 8]}, [])),
+            patch.object(spectral, "_read_data_description_table", return_value=(dd_map, [])),
+            patch.object(spectral, "open_table", return_value=main_tb),
+            patch.object(spectral, "open_msmd", return_value=msmd),
+        ):
+            res = spectral.run_spectral_window_list(str(ms_dir))
+
+        assert res["data"]["suggested"]["all_spw_string"] == "2~4,7~9"
+        assert [r["spw_id"] for r in res["data"]["spectral_windows"] if r["has_data"]] == [
+            2,
+            3,
+            4,
+            7,
+            8,
+            9,
+        ]
+
+    def test_stub_none_and_out_of_range_main_ddids_fallback_to_all_has_data_true(self, tmp_path):
+        ms_dir = _make_ms_dir(tmp_path, "stub_fallback.ms")
+        msmd = MagicMock()
+        msmd.__enter__.return_value = msmd
+        msmd.nspw.return_value = 3
+        msmd.chanfreqs.side_effect = lambda sid: np.linspace(1.4e9, 1.5e9, 32)
+        msmd.chanwidths.side_effect = lambda sid: np.full(32, 3.125e6)
+        msmd.intentsforspw.return_value = []
+        dd_map = {0: (0, 0), 1: (1, 0), 2: (2, 0)}
+
+        # Case 1: _read_active_ddids returns None (stub MS without readable MAIN).
+        with (
+            patch.object(spectral, "resolve_telescope", return_value=profile_from_name("VLA")),
+            patch.object(spectral, "_read_spw_names", return_value={}),
+            patch.object(spectral, "_read_polarization_table", return_value=({0: [5, 8]}, [])),
+            patch.object(spectral, "_read_data_description_table", return_value=(dd_map, [])),
+            patch.object(spectral, "_read_active_ddids", return_value=None),
+            patch.object(spectral, "open_msmd", return_value=msmd),
+        ):
+            res_none = spectral.run_spectral_window_list(str(ms_dir))
+        assert all(r["has_data"] is True for r in res_none["data"]["spectral_windows"])
+        assert res_none["data"]["suggested"]["all_spw_string"] == "0~2"
+
+        # Case 2: MAIN has only out-of-range DDID 99 -> warns and falls back to all SPWs.
+        with (
+            patch.object(spectral, "resolve_telescope", return_value=profile_from_name("VLA")),
+            patch.object(spectral, "_read_spw_names", return_value={}),
+            patch.object(spectral, "_read_polarization_table", return_value=({0: [5, 8]}, [])),
+            patch.object(spectral, "_read_data_description_table", return_value=(dd_map, [])),
+            patch.object(spectral, "_read_active_ddids", return_value={99}),
+            patch.object(spectral, "open_msmd", return_value=msmd),
+        ):
+            res_oor = spectral.run_spectral_window_list(str(ms_dir))
+        assert all(r["has_data"] is True for r in res_oor["data"]["spectral_windows"])
+        assert res_oor["data"]["suggested"]["all_spw_string"] == "0~2"
+        assert any("did not match any valid DATA_DESCRIPTION" in w for w in res_oor["warnings"])
+
+    def test_alma_reindex_false_intersects_all_four_suggested_science_fields(self, tmp_path):
+        ms_dir = _make_ms_dir(tmp_path, "alma_reindex.ms")
+        msmd = MagicMock()
+        msmd.__enter__.return_value = msmd
+        msmd.nspw.return_value = 3
+        msmd.chanfreqs.side_effect = lambda sid: (
+            np.linspace(183e9, 184e9, 4) if sid == 0 else np.linspace(230e9, 232e9, 64)
+        )
+        msmd.chanwidths.side_effect = lambda sid: (
+            np.full(4, 2.5e8) if sid == 0 else np.full(64, 3.125e7)
+        )
+        msmd.intentsforspw.side_effect = lambda sid: (
+            [] if sid == 0 else ["OBSERVE_TARGET#ON_SOURCE"]
+        )
+
+        # SPWs 1 and 2 are both ALMA science SPWs, but only SPW 2 has rows in MAIN.
+        with (
+            patch.object(spectral, "resolve_telescope", return_value=profile_from_name("ALMA")),
+            patch.object(
+                spectral,
+                "_read_spw_names",
+                return_value={
+                    0: "WVR#NOMINAL",
+                    1: "ALMA_RB_06#BB_1#SW-01#FULL_RES",
+                    2: "ALMA_RB_06#BB_2#SW-01#FULL_RES",
+                },
+            ),
+            patch.object(spectral, "_read_polarization_table", return_value=({0: [9, 12]}, [])),
+            patch.object(
+                spectral,
+                "_read_data_description_table",
+                return_value=({0: (0, 0), 1: (1, 0), 2: (2, 0)}, []),
+            ),
+            patch.object(spectral, "_read_active_ddids", return_value={2}),
+            patch.object(spectral, "open_msmd", return_value=msmd),
+        ):
+            res = spectral.run_spectral_window_list(str(ms_dir))
+
+        suggested = res["data"]["suggested"]
+        assert suggested["all_spw_string"] == "2"
+        assert suggested["restricted_to_science_spws"] == [2]
+        assert suggested["science_spw_string"] == "2"
+        assert suggested["center_channels_string"].startswith("2:")
+        assert "," not in suggested["center_channels_string"]
+        assert suggested["wide_channels_string"].startswith("2:")
+        assert "," not in suggested["wide_channels_string"]
+        assert [r["has_data"] for r in res["data"]["spectral_windows"]] == [False, False, True]

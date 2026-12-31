@@ -211,3 +211,558 @@ def test_render_keep_steps_drops_the_rest(tmp_path):
     assert out["data"]["dropped_steps"]["value"] == [2]
     assert "# step 2: dropped (not in keep_steps)" in text
     assert "s1.py" in text and "s3.py" in text and "s2.py" not in text
+
+
+def test_stage_log_render_preserves_disjoint_spw_applycal_and_setjy(tmp_path):
+    """End-to-end render of stage_log.jsonl preserves multi-band SPW steps in replay."""
+    from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+    ms = tmp_path / "obs.ms"
+    ms.mkdir()
+    b1 = tmp_path / "band1.G"
+    b1.mkdir()
+    b2 = tmp_path / "band2.G"
+    b2.mkdir()
+    entries = [
+        {
+            "stage": "setjy_polcal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "field": "3C286", "spw": "0~7"},
+            "measurement": {"field": "3C286", "spw": "0~7"},
+        },
+        {
+            "stage": "setjy_polcal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "field": "3C286", "spw": "8~15"},
+            "measurement": {"field": "3C286", "spw": "8~15"},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "field": "T", "spw": "0~7", "gaintable": [str(b1)]},
+            "measurement": {"field": "T", "spw": "0~7", "applymode": "calflag"},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "params": {"ms_path": str(ms), "field": "T", "spw": "8~15", "gaintable": [str(b2)]},
+            "measurement": {"field": "T", "spw": "8~15", "applymode": "calflag"},
+        },
+    ]
+    (tmp_path / STAGE_LOG_NAME).write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    out = run("render", str(tmp_path))
+    recipe = out["data"]["recipe"]["value"]
+    assert [(r["tool"], r["params"]["spw"]) for r in recipe] == [
+        ("ms_setjy_polcal", "0~7"),
+        ("ms_setjy_polcal", "8~15"),
+        ("ms_applycal", "0~7"),
+        ("ms_applycal", "8~15"),
+    ]
+    replay_text = (tmp_path / "reduction_replay.py").read_text()
+    assert "spw='0~7'" in replay_text and "spw='8~15'" in replay_text
+
+
+class TestSpwAwareReplayDedup:
+    """CASA-free coverage of SPW-aware stage_log deduplication and replay."""
+
+    @staticmethod
+    def _write_stage_log(wd, entries: list[dict]) -> None:
+        from ms_inspect.util.stage_log import STAGE_LOG_NAME
+
+        lines = []
+        for idx, raw in enumerate(entries):
+            rec = {"at": f"2026-12-31T00:00:{idx:02d}Z", "exists": True, **raw}
+            lines.append(json.dumps(rec))
+        (wd / STAGE_LOG_NAME).write_text("\n".join(lines) + "\n")
+
+    def test_covering_vs_non_covering_spw_dedup_for_setjy_setjy_polcal_and_applycal(self, tmp_path):
+        from ms_create import reduction_log
+
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        g1 = tmp_path / "g1.G"
+        g1.mkdir()
+        g2 = tmp_path / "g2.G"
+        g2.mkdir()
+
+        # 1. Covering: 0~7 followed by 0~15 supersedes 0~7 across setjy, setjy_polcal, applycal.
+        wd_cov = tmp_path / "wd_covering"
+        wd_cov.mkdir()
+        self._write_stage_log(
+            wd_cov,
+            [
+                {
+                    "stage": "setjy",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "spw": "0~7", "usescratch": False},
+                    "measurement": {"spw": "0~7"},
+                },
+                {
+                    "stage": "setjy",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "spw": "0~15", "usescratch": True},
+                    "measurement": {"spw": "0~15"},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "spw": "0~7",
+                        "polindex_deg": 2,
+                    },
+                    "measurement": {"field": "3C286", "spw": "0~7"},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "spw": "0~15",
+                        "polindex_deg": 3,
+                    },
+                    "measurement": {"field": "3C286", "spw": "0~15"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": "0~7",
+                        "gaintable": [str(g1)],
+                    },
+                    "measurement": {"field": "T", "spw": "0~7", "applymode": "calflag"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": "0~15",
+                        "gaintable": [str(g2)],
+                    },
+                    "measurement": {"field": "T", "spw": "0~15", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_cov = reduction_log.load_effective_records(wd_cov)
+        assert [(r["tool"], r["params"]["spw"]) for r in recs_cov] == [
+            ("ms_setjy", "0~15"),
+            ("ms_setjy_polcal", "0~15"),
+            ("ms_applycal", "0~15"),
+        ]
+
+        # 2. Non-covering: 0~15 followed by 0~7 MUST keep BOTH across all 3 stages.
+        wd_noncov = tmp_path / "wd_noncovering"
+        wd_noncov.mkdir()
+        self._write_stage_log(
+            wd_noncov,
+            [
+                {
+                    "stage": "setjy",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "spw": "0~15", "usescratch": True},
+                    "measurement": {"spw": "0~15"},
+                },
+                {
+                    "stage": "setjy",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "spw": "0~7", "usescratch": True},
+                    "measurement": {"spw": "0~7"},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "spw": "0~15",
+                        "polindex_deg": 2,
+                    },
+                    "measurement": {"field": "3C286", "spw": "0~15"},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "spw": "0~7",
+                        "polindex_deg": 3,
+                    },
+                    "measurement": {"field": "3C286", "spw": "0~7"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": "0~15",
+                        "gaintable": [str(g1)],
+                    },
+                    "measurement": {"field": "T", "spw": "0~15", "applymode": "calflag"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": "0~7",
+                        "gaintable": [str(g2)],
+                    },
+                    "measurement": {"field": "T", "spw": "0~7", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_noncov = reduction_log.load_effective_records(wd_noncov)
+        assert [(r["tool"], r["params"]["spw"]) for r in recs_noncov] == [
+            ("ms_setjy", "0~15"),
+            ("ms_setjy", "0~7"),
+            ("ms_setjy_polcal", "0~15"),
+            ("ms_setjy_polcal", "0~7"),
+            ("ms_applycal", "0~15"),
+            ("ms_applycal", "0~7"),
+        ]
+
+    def test_calonly_spw_retention_disjoint_drop_and_calonly_hi_bounds(self, tmp_path):
+        from ms_create import reduction_log
+
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        b1 = tmp_path / "b1.G"
+        b1.mkdir()
+        b2 = tmp_path / "b2.G"
+        b2.mkdir()
+        full_g = tmp_path / "full.G"
+        full_g.mkdir()
+
+        def _ap(spw: str, gt, mode: str) -> dict:
+            return {
+                "stage": "applycal",
+                "product": str(ms),
+                "params": {
+                    "ms_path": str(ms),
+                    "field": "T",
+                    "spw": spw,
+                    "gaintable": [str(gt)],
+                    "applymode": mode,
+                },
+                "measurement": {"field": "T", "spw": spw, "applymode": mode},
+            }
+
+        # 1. calonly(0~7) -> disjoint calflag(8~15) -> overlapping rflag(2~5) -> covering calflag(0~15):
+        #    calonly_hi ignores disjoint calflag(8~15) and sees overlapping rflag(2~5) before 0~15 -> RETAINED.
+        wd_keep = tmp_path / "calonly_keep"
+        wd_keep.mkdir()
+        self._write_stage_log(
+            wd_keep,
+            [
+                _ap("0~7", b1, "calonly"),
+                _ap("8~15", b2, "calflag"),
+                {
+                    "stage": "rflag",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": "2~5",
+                        "datacolumn": "corrected",
+                    },
+                    "measurement": {"field": "T", "spw": "2~5"},
+                },
+                _ap("0~15", full_g, "calflag"),
+            ],
+        )
+        recs_keep = reduction_log.load_effective_records(wd_keep)
+        assert [
+            (r["tool"], r["params"]["spw"], r["params"].get("applymode")) for r in recs_keep
+        ] == [
+            ("ms_applycal", "0~7", "calonly"),
+            ("ms_applycal", "8~15", "calflag"),
+            ("ms_apply_rflag", "2~5", None),
+            ("ms_applycal", "0~15", "calflag"),
+        ]
+
+        # 2. calonly(0~7) -> disjoint rflag(8~15) -> covering calflag(0~15): DROPPED.
+        wd_disj = tmp_path / "calonly_disjoint_consumer"
+        wd_disj.mkdir()
+        self._write_stage_log(
+            wd_disj,
+            [
+                _ap("0~7", b1, "calonly"),
+                {
+                    "stage": "rflag",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": "8~15",
+                        "datacolumn": "corrected",
+                    },
+                    "measurement": {"field": "T", "spw": "8~15"},
+                },
+                _ap("0~15", full_g, "calflag"),
+            ],
+        )
+        recs_disj = reduction_log.load_effective_records(wd_disj)
+        assert [(r["tool"], r["params"]["spw"]) for r in recs_disj] == [
+            ("ms_apply_rflag", "8~15"),
+            ("ms_applycal", "0~15"),
+        ]
+
+        # 3. calonly(0~7) -> covering calflag(0~15) -> overlapping rflag(0~7):
+        #    calonly_hi stops at covering calflag(0~15), so no consumer before overwrite -> DROPPED.
+        wd_after = tmp_path / "calonly_consumer_after_cover"
+        wd_after.mkdir()
+        self._write_stage_log(
+            wd_after,
+            [
+                _ap("0~7", b1, "calonly"),
+                _ap("0~15", full_g, "calflag"),
+                {
+                    "stage": "rflag",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": "0~7",
+                        "datacolumn": "corrected",
+                    },
+                    "measurement": {"field": "T", "spw": "0~7"},
+                },
+            ],
+        )
+        recs_after = reduction_log.load_effective_records(wd_after)
+        assert [(r["tool"], r["params"]["spw"]) for r in recs_after] == [
+            ("ms_applycal", "0~15"),
+            ("ms_apply_rflag", "0~7"),
+        ]
+
+    def test_forward_pass_duplicate_collapse_across_disjoint_spws_without_eviction(self, tmp_path):
+        from ms_create import reduction_log
+
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        b1 = tmp_path / "b1.G"
+        b1.mkdir()
+        b2 = tmp_path / "b2.G"
+        b2.mkdir()
+        wd = tmp_path / "wd_fwd"
+        wd.mkdir()
+        img = wd / "src.image"
+        img.mkdir()
+
+        def _ap(spw: str, gt) -> dict:
+            return {
+                "stage": "applycal",
+                "product": str(ms),
+                "params": {
+                    "ms_path": str(ms),
+                    "field": "T",
+                    "spw": spw,
+                    "gaintable": [str(gt)],
+                },
+                "measurement": {"field": "T", "spw": spw, "applymode": "calflag"},
+            }
+
+        self._write_stage_log(
+            wd,
+            [
+                _ap("0~7", b1),
+                _ap("8~15", b2),
+                {
+                    "stage": "tclean",
+                    "product": str(img),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "imagename": str(wd / "src"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                # Equivalent SPW list for 0~7 collapses WITHOUT evicting 8~15.
+                _ap("0,1,2,3,4,5,6,7", b1),
+                # Equivalent SPW list for 8~15 ALSO collapses, proving 8~15 stayed active.
+                _ap("8,9,10,11,12,13,14,15", b2),
+            ],
+        )
+        recs = reduction_log.load_effective_records(wd)
+        assert [(r["tool"], r["params"].get("spw")) for r in recs] == [
+            ("ms_applycal", "0~7"),
+            ("ms_applycal", "8~15"),
+            ("ms_tclean", None),
+        ]
+
+    def test_group_spw_sel_edge_cases_and_malformed_spw_fail_safe(self, tmp_path):
+        from ms_create import reduction_log
+
+        # 1. postcal_flag keep_spw / drop_spw combinations.
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "postcal_flag", "params": {"keep_spw": "2~5", "drop_spw": "6,7"}}]
+            )
+            == "2~7"
+        )
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "postcal_flag", "params": {"keep_spw": "2~5", "drop_spw": ""}}]
+            )
+            == "2~5"
+        )
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "postcal_flag", "params": {"keep_spw": "*", "drop_spw": "6"}}]
+            )
+            == ""
+        )
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "postcal_flag", "params": {"keep_spw": "", "drop_spw": "6"}}]
+            )
+            == ""
+        )
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "postcal_flag", "params": {"keep_spw": 42, "drop_spw": "6"}}]
+            )
+            is None
+        )
+
+        # 2. initial_bandpass all_spw.
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "initial_bandpass", "params": {"all_spw": "2,3,4"}}]
+            )
+            == "2~4"
+        )
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "initial_bandpass", "params": {"all_spw": "*"}}]
+            )
+            == ""
+        )
+        assert (
+            reduction_log._group_spw_sel([{"stage": "initial_bandpass", "params": {"all_spw": 42}}])
+            is None
+        )
+
+        # 3. Blank measurement["spw"] falls back to params["spw"]; legacy entries without spw -> "".
+        assert (
+            reduction_log._group_spw_sel(
+                [
+                    {
+                        "stage": "applycal",
+                        "measurement": {"spw": "   "},
+                        "params": {"spw": "2,3,4"},
+                    }
+                ]
+            )
+            == "2~4"
+        )
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "applycal", "measurement": {"field": "T"}, "params": {"field": "T"}}]
+            )
+            == ""
+        )
+
+        # 4. Malformed non-string spw=42 returns None (fail-safe sentinel).
+        assert (
+            reduction_log._group_spw_sel(
+                [{"stage": "applycal", "measurement": {"spw": 42}, "params": {"spw": 42}}]
+            )
+            is None
+        )
+
+        # 5. End-to-end load_effective_records: malformed spw=42 never drops or forward-collapses.
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        g1 = tmp_path / "g1.G"
+        g1.mkdir()
+        wd = tmp_path / "wd_malformed"
+        wd.mkdir()
+        img = wd / "src.image"
+        img.mkdir()
+
+        self._write_stage_log(
+            wd,
+            [
+                {
+                    "stage": "setjy",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "spw": "0~7", "usescratch": True},
+                    "measurement": {"spw": "0~7"},
+                },
+                {
+                    "stage": "setjy",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "spw": 42, "usescratch": True},
+                    "measurement": {"spw": 42},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "field": "3C286", "spw": "0~7"},
+                    "measurement": {"field": "3C286", "spw": "0~7"},
+                },
+                {
+                    "stage": "setjy_polcal",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "field": "3C286", "spw": 42},
+                    "measurement": {"field": "3C286", "spw": 42},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": 42,
+                        "gaintable": [str(g1)],
+                    },
+                    "measurement": {"field": "T", "spw": 42, "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "imagename": str(wd / "src"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                # Identical malformed spw=42 applycal after tclean MUST NOT forward-collapse!
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "T",
+                        "spw": 42,
+                        "gaintable": [str(g1)],
+                    },
+                    "measurement": {"field": "T", "spw": 42, "applymode": "calflag"},
+                },
+            ],
+        )
+        recs = reduction_log.load_effective_records(wd)
+        assert [r["tool"] for r in recs] == [
+            "ms_setjy",
+            "ms_setjy",
+            "ms_setjy_polcal",
+            "ms_setjy_polcal",
+            "ms_applycal",
+            "ms_tclean",
+            "ms_applycal",
+        ]

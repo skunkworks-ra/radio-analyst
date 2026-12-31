@@ -36,8 +36,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ms_inspect.util.formatting import field as fmt_field
-from ms_inspect.util.formatting import response_envelope
+from ms_inspect.util.formatting import normalize_spw_sel, response_envelope
 from ms_inspect.util.logs import write_script
+from ms_inspect.util.selection import (
+    format_spw_ranges,
+    parse_spw_ids_unbounded,
+    spw_sel_covers,
+    spw_sels_may_overlap,
+)
 from ms_inspect.util.stage_log import read_stage_log
 
 TOOL_NAME = "ms_reduction_log"
@@ -351,13 +357,103 @@ def _group_field_sel(grp: list[dict]) -> str | None:
     return None
 
 
+def _canonicalize_spw_sel(raw: str) -> str:
+    """Canonicalize a CASA SpW string: ''/'*' -> '', whole-SpW lists -> compact ranges."""
+    norm = normalize_spw_sel(raw).strip()
+    if not norm or norm == "*":
+        return ""
+    try:
+        ids = parse_spw_ids_unbounded(norm, channels="reject", allow_wildcard=True)
+    except ValueError:
+        return norm
+    if ids is None:
+        return ""
+    return format_spw_ranges(ids)
+
+
+def _read_first_spw_key(dicts: tuple[dict, ...], key: str) -> tuple[bool, str | None]:
+    """Scan dicts for ``key``; return (found, value_or_None_on_malformed).
+
+    Non-string non-None values return ``(True, None)`` (malformed sentinel).
+    Whitespace-only strings fall through to later dicts.
+    """
+    for d in dicts:
+        if key not in d or d[key] is None:
+            continue
+        raw = d[key]
+        if not isinstance(raw, str):
+            return True, None
+        norm = normalize_spw_sel(raw).strip()
+        if norm:
+            return True, norm
+    return False, ""
+
+
+def _group_spw_sel(grp: list[dict]) -> str | None:
+    """Extract canonical SpW selection for a stage-log group, or None if malformed.
+
+    Reads ``measurement['spw']`` before ``params['spw']`` / ``inner['spw']``
+    (falling back past whitespace-only measurement values), handles
+    ``postcal_flag``'s ``keep_spw``/``drop_spw`` and ``initial_bandpass``'s
+    ``all_spw``, and treats missing entries as ``''`` (all SpWs).
+    """
+    stg = str(grp[0].get("stage", ""))
+    params = grp[-1].get("params") if isinstance(grp[-1].get("params"), dict) else {}
+    inner = params.get("params") if isinstance(params.get("params"), dict) else {}
+    meas = grp[-1].get("measurement") if isinstance(grp[-1].get("measurement"), dict) else {}
+    dicts = (meas, params, inner)
+
+    found, val = _read_first_spw_key(dicts, "spw")
+    if found:
+        return None if val is None else _canonicalize_spw_sel(val)
+
+    if stg == "postcal_flag":
+        keep_found, keep_val = _read_first_spw_key(dicts, "keep_spw")
+        if keep_found and keep_val is None:
+            return None
+        drop_found, drop_val = _read_first_spw_key(dicts, "drop_spw")
+        if drop_found and drop_val is None:
+            return None
+        if not keep_found or keep_val == "*":
+            return ""
+        parts = [p for p in (keep_val, drop_val) if p]
+        return _canonicalize_spw_sel(",".join(parts)) if parts else ""
+
+    if stg == "initial_bandpass":
+        ib_found, ib_val = _read_first_spw_key(dicts, "all_spw")
+        if ib_found:
+            return None if ib_val is None else _canonicalize_spw_sel(ib_val)
+
+    return ""
+
+
+def _spw_may_overlap_safe(a: str | None, b: str | None) -> bool:
+    """Fail-safe SpW overlap check treating malformed ``None`` as overlapping everything."""
+    if a is None or b is None:
+        return True
+    return spw_sels_may_overlap(a, b)
+
+
+def _spw_covers_safe(covering: str | None, covered: str | None) -> bool:
+    """Fail-safe SpW cover check treating malformed ``None`` as never covering/dropping."""
+    if covering is None or covered is None:
+        return False
+    return spw_sel_covers(covering, covered)
+
+
 def _has_consumer_between(
-    entries: list[tuple[int, str | None]],
+    entries: list[tuple[int, str | None, str | None]],
     lo: int,
     hi: int,
     field_sel: str | None = None,
+    spw_sel: str | None = "",
 ) -> bool:
-    return any(lo < x < hi and _field_sels_may_overlap(f_sel, field_sel) for x, f_sel in entries)
+    return any(
+        lo < x < hi
+        and _field_sels_may_overlap(f_sel, field_sel)
+        and _spw_may_overlap_safe(s_sel, spw_sel)
+        for x, f_sel, s_sel in entries
+    )
 
 
 def _normalize_csv_tokens(raw: str) -> str:
@@ -413,12 +509,16 @@ def _applycal_canonical_sig(grp: list[dict], prods_c: tuple[str, ...], wd: Path)
         spwmap: tuple = () if all(len(r) == 0 for r in rows) else tuple(rows)
     else:
         spwmap = ()
+    norm_spw = _group_spw_sel(grp)
+    if norm_spw is None:
+        return None
     calwt = bool(params.get("calwt", False))
     applymode = str(meas.get("applymode") or params.get("applymode") or "calflag").strip().lower()
     parang = bool(meas["parang"] if "parang" in meas else params.get("parang", True))
     ignored = {
         "ms_path",
         "field",
+        "spw",
         "gaintable",
         "gainfield",
         "interp",
@@ -437,6 +537,7 @@ def _applycal_canonical_sig(grp: list[dict], prods_c: tuple[str, ...], wd: Path)
     return (
         ms_c,
         _normalize_csv_tokens(str(raw_field)),
+        norm_spw,
         gts_c,
         gf,
         interp,
@@ -891,8 +992,8 @@ def load_effective_records(wd: Path) -> list[dict]:
     #    kept_applied_ms_for_ct records ONLY kept applycal / initial_bandpass steps so a
     #    dropped applycal never keeps dead upstream solves or flags alive.
     kept_groups_rev: list[tuple[int, list[dict]]] = []
-    kept_applied_ms_for_ct: dict[str, list[tuple[int, str, str | None]]] = {}
-    kept_applycals_by_ms: dict[str, list[tuple[int, str | None]]] = {}
+    kept_applied_ms_for_ct: dict[str, list[tuple[int, str, str | None, str | None]]] = {}
+    kept_applycals_by_ms: dict[str, list[tuple[int, str | None, str | None]]] = {}
     kept_priorcals_ms: set[str] = set()
     kept_products_by_stage: dict[str, set[str]] = {}
     next_kept_solve_for_prod: dict[str, int] = {}
@@ -901,11 +1002,13 @@ def load_effective_records(wd: Path) -> list[dict]:
     kept_tclean_at: dict[str, int] = {}
     kept_tclean_products: set[str] = set()
     kept_auto_flag_caltables: set[str] = set()
-    kept_setjy_at: dict[tuple[str, str, str], int] = {}
-    kept_applycal_at: dict[tuple[str, str], tuple[int, set[str], tuple[str, ...]]] = {}
+    kept_setjy_at: dict[tuple[str, str, str], list[tuple[int, str | None]]] = {}
+    kept_applycal_by_ms: dict[
+        str, list[tuple[int, str, str | None, set[str], tuple[str, ...], str]]
+    ] = {}
     rolled_back_apply_by_ms: dict[str, int] = {}
-    kept_corrected_consumers_by_ms: dict[str, list[tuple[int, str | None]]] = {}
-    kept_corrected_readers_by_ms: dict[str, list[tuple[int, str | None]]] = {}
+    kept_corrected_consumers_by_ms: dict[str, list[tuple[int, str | None, str | None]]] = {}
+    kept_corrected_readers_by_ms: dict[str, list[tuple[int, str | None, str | None]]] = {}
     kept_model_consumers_by_ms: dict[str, list[int]] = {}
     kept_model_write_by_ms: dict[str, int] = {}
     kept_ms_activity_by_ms: dict[str, list[int]] = {}
@@ -916,9 +1019,13 @@ def load_effective_records(wd: Path) -> list[dict]:
         if _has_idx_between(kept_caltable_consumers_by_ct.get(ct_c, []), step_idx, resolve_idx):
             return True
         min_apply_idx = step_idx if allow_self_apply else step_idx + 1
-        for a_idx, ms_c, a_field in kept_applied_ms_for_ct.get(ct_c, ()):
+        for a_idx, ms_c, a_field, a_spw in kept_applied_ms_for_ct.get(ct_c, ()):
             if min_apply_idx <= a_idx < resolve_idx and _has_consumer_between(
-                kept_corrected_consumers_by_ms.get(ms_c, []), a_idx, resolve_idx, a_field
+                kept_corrected_consumers_by_ms.get(ms_c, []),
+                a_idx,
+                resolve_idx,
+                a_field,
+                a_spw,
             ):
                 return True
         return False
@@ -927,7 +1034,7 @@ def load_effective_records(wd: Path) -> list[dict]:
         return _has_idx_between(
             kept_caltable_consumers_by_ct.get(ct_c, []), step_idx, resolve_hi
         ) or any(
-            step_idx < a_idx < resolve_hi for a_idx, _, _ in kept_applied_ms_for_ct.get(ct_c, ())
+            step_idx < a_idx < resolve_hi for a_idx, _, _, _ in kept_applied_ms_for_ct.get(ct_c, ())
         )
 
     def _ct_has_dropped_consumer(ct_c: str, step_idx: int, resolve_hi: int) -> bool:
@@ -1075,6 +1182,7 @@ def load_effective_records(wd: Path) -> list[dict]:
                             if "applycal_field" in params and params["applycal_field"] is not None
                             else None
                         )
+                        ib_spw = _group_spw_sel(grp)
                         if ms_c_self and ms_c_self in prods_c:
                             consumed = any(
                                 _has_consumer_between(
@@ -1082,6 +1190,7 @@ def load_effective_records(wd: Path) -> list[dict]:
                                     idx,
                                     next_kept_solve_for_prod.get(p_c, idx),
                                     ib_field,
+                                    ib_spw,
                                 )
                                 for p_c in prods_c
                                 if p_c != ms_c_self
@@ -1144,8 +1253,8 @@ def load_effective_records(wd: Path) -> list[dict]:
                         continue
                     kept_auto_flag_caltables.add(ct_c)
 
-        # (f) setjy / setjy_polcal: deduplicate repeated model writes when no MODEL_DATA
-        #     consumer ran on that MS in between.
+        # (f) setjy / setjy_polcal: deduplicate repeated model writes only when a later
+        #     kept write covers the same SpWs and no MODEL_DATA consumer ran in between.
         elif stg in _MODEL_STAGES:
             ms_c = prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd)
             mkey: tuple[str, str, str] | None = None
@@ -1162,21 +1271,24 @@ def load_effective_records(wd: Path) -> list[dict]:
                     ex_str = str(raw_ex)
                 mkey = ("setjy", ms_c, normalize_field_sel(ex_str))
             if ms_c and mkey is not None:
-                later_m = kept_setjy_at.get(mkey, -1)
-                if later_m > idx and not _has_idx_between(
-                    kept_model_consumers_by_ms.get(ms_c, []), idx, later_m
+                setjy_spw = _group_spw_sel(grp)
+                if any(
+                    later_m > idx
+                    and _spw_covers_safe(later_spw, setjy_spw)
+                    and not _has_idx_between(kept_model_consumers_by_ms.get(ms_c, []), idx, later_m)
+                    for later_m, later_spw in kept_setjy_at.get(mkey, ())
                 ):
                     continue
-                kept_setjy_at[mkey] = idx
+                kept_setjy_at.setdefault(mkey, []).append((idx, setjy_spw))
             if ms_c:
                 kept_model_write_by_ms[ms_c] = idx
 
         # (g) applycal: drop when (i) calonly has no kept overlapping CORRECTED_DATA reader
-        #     before the next overwriting applycal, (ii) rolled back by a later applycal
-        #     flagmanager restore with no intervening kept reader, (iii) any input caltable
-        #     was re-solved later with no kept CORRECTED_DATA consumer in between, or (iv) a
-        #     later kept applycal overwrote the same (ms, field) with no intervening kept MS
-        #     activity or newly solved caltables.
+        #     before the next overwriting applycal covering both field and SpWs, (ii) rolled
+        #     back by a later applycal flagmanager restore with no intervening kept reader,
+        #     (iii) any input caltable was re-solved later with no kept overlapping
+        #     CORRECTED_DATA consumer in between, or (iv) a later kept applycal covered both
+        #     field and SpWs with no intervening kept MS activity or newly solved caltables.
         elif stg == "applycal":
             ms_c = prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd)
             ap_mode = (
@@ -1184,9 +1296,12 @@ def load_effective_records(wd: Path) -> list[dict]:
             )
             raw_field = params.get("field") if "field" in params else meas.get("field")
             norm_field = normalize_field_sel(str(raw_field)) if raw_field is not None else None
+            norm_spw = _group_spw_sel(grp)
             has_later_overlapping_kept_apply = bool(ms_c) and any(
-                a_idx > idx and _field_sels_may_overlap(lf, norm_field)
-                for a_idx, lf in kept_applycals_by_ms.get(ms_c, ())
+                a_idx > idx
+                and _field_sels_may_overlap(lf, norm_field)
+                and _spw_may_overlap_safe(lspw, norm_spw)
+                for a_idx, lf, lspw in kept_applycals_by_ms.get(ms_c, ())
             )
 
             if ap_mode == "calonly":
@@ -1194,8 +1309,10 @@ def load_effective_records(wd: Path) -> list[dict]:
                     min(
                         (
                             a_idx
-                            for a_idx, lf in kept_applycals_by_ms.get(ms_c, ())
-                            if a_idx > idx and _field_sel_covers(lf, norm_field)
+                            for a_idx, lf, lspw in kept_applycals_by_ms.get(ms_c, ())
+                            if a_idx > idx
+                            and _field_sel_covers(lf, norm_field)
+                            and _spw_covers_safe(lspw, norm_spw)
                         ),
                         default=len(groups),
                     )
@@ -1203,12 +1320,20 @@ def load_effective_records(wd: Path) -> list[dict]:
                     else len(groups)
                 )
                 if not ms_c or not _has_consumer_between(
-                    kept_corrected_readers_by_ms.get(ms_c, []), idx, calonly_hi, norm_field
+                    kept_corrected_readers_by_ms.get(ms_c, []),
+                    idx,
+                    calonly_hi,
+                    norm_field,
+                    norm_spw,
                 ):
                     continue
             rb_idx = rolled_back_apply_by_ms.get(ms_c, -1) if ms_c else -1
             if rb_idx > idx and not _has_consumer_between(
-                kept_corrected_readers_by_ms.get(ms_c, []), idx, rb_idx, norm_field
+                kept_corrected_readers_by_ms.get(ms_c, []),
+                idx,
+                rb_idx,
+                norm_field,
+                norm_spw,
             ):
                 _record_dropped_apply_inputs(idx, ap_mode, has_later_overlapping_kept_apply)
                 continue
@@ -1229,7 +1354,11 @@ def load_effective_records(wd: Path) -> list[dict]:
                         cur_gts_c.add(gt_c)
                     next_s = next_kept_solve_for_prod.get(gt_c, -1)
                     if next_s > idx and not _has_consumer_between(
-                        kept_corrected_consumers_by_ms.get(ms_c, []), idx, next_s, norm_field
+                        kept_corrected_consumers_by_ms.get(ms_c, []),
+                        idx,
+                        next_s,
+                        norm_field,
+                        norm_spw,
                     ):
                         stale_table = True
                         break
@@ -1239,29 +1368,39 @@ def load_effective_records(wd: Path) -> list[dict]:
 
             cur_pol_types = tuple(str(x) for x in (meas.get("pol_types") or ()))
             if ms_c and norm_field is not None:
-                akey = (ms_c, norm_field)
-                later_info = kept_applycal_at.get(akey)
-                if later_info is not None:
-                    later_a, later_gts_c, later_pol_types = later_info
-                    if later_a > idx:
-                        has_intervening = (
-                            _has_idx_between(kept_ms_activity_by_ms.get(ms_c, []), idx, later_a)
-                            or any(
-                                idx < next_kept_solve_for_prod.get(l_gt, -1) < later_a
-                                for l_gt in later_gts_c
-                            )
-                            or (
-                                not cur_gts_c
-                                and not later_gts_c
-                                and cur_pol_types != later_pol_types
-                            )
+                superseded = False
+                for (
+                    later_a,
+                    later_field,
+                    later_spw,
+                    later_gts_c,
+                    later_pol_types,
+                    later_mode,
+                ) in kept_applycal_by_ms.get(ms_c, ()):
+                    if not (
+                        later_a > idx
+                        and _field_sel_covers(later_field, norm_field)
+                        and _spw_covers_safe(later_spw, norm_spw)
+                        and (later_mode != "calonly" or ap_mode == "calonly")
+                    ):
+                        continue
+                    has_intervening = (
+                        _has_idx_between(kept_ms_activity_by_ms.get(ms_c, []), idx, later_a)
+                        or any(
+                            idx < next_kept_solve_for_prod.get(l_gt, -1) < later_a
+                            for l_gt in later_gts_c
                         )
-                        if not has_intervening:
-                            _record_dropped_apply_inputs(
-                                idx, ap_mode, has_later_overlapping_kept_apply
-                            )
-                            continue
-                kept_applycal_at[akey] = (idx, cur_gts_c, cur_pol_types)
+                        or (not cur_gts_c and not later_gts_c and cur_pol_types != later_pol_types)
+                    )
+                    if not has_intervening:
+                        superseded = True
+                        break
+                if superseded:
+                    _record_dropped_apply_inputs(idx, ap_mode, has_later_overlapping_kept_apply)
+                    continue
+                kept_applycal_by_ms.setdefault(ms_c, []).append(
+                    (idx, norm_field, norm_spw, cur_gts_c, cur_pol_types, ap_mode)
+                )
 
         # Group is kept: update state for earlier indices.
         kept_groups_rev.append((idx, grp))
@@ -1269,9 +1408,11 @@ def load_effective_records(wd: Path) -> list[dict]:
         if stg == "applycal":
             ms_c_ap = prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd)
             if ms_c_ap:
-                kept_applycals_by_ms.setdefault(ms_c_ap, []).append((idx, norm_field))
+                kept_applycals_by_ms.setdefault(ms_c_ap, []).append((idx, norm_field, norm_spw))
                 for gt_c in cur_gts_c:
-                    kept_applied_ms_for_ct.setdefault(gt_c, []).append((idx, ms_c_ap, norm_field))
+                    kept_applied_ms_for_ct.setdefault(gt_c, []).append(
+                        (idx, ms_c_ap, norm_field, norm_spw)
+                    )
         elif stg == "initial_bandpass" and len(prods_c) >= 2:
             ms_c_ib = _canon_path(str(params.get("ms_path", "")), wd) or (
                 prods_c[-1] if _is_ms_path(prods_c[-1]) else ""
@@ -1281,11 +1422,12 @@ def load_effective_records(wd: Path) -> list[dict]:
                 if "applycal_field" in params and params["applycal_field"] is not None
                 else None
             )
+            ib_spw_k = _group_spw_sel(grp)
             if ms_c_ib:
                 for ct_c in prods_c:
                     if ct_c != ms_c_ib:
                         kept_applied_ms_for_ct.setdefault(ct_c, []).append(
-                            (idx, ms_c_ib, ib_field_k)
+                            (idx, ms_c_ib, ib_field_k, ib_spw_k)
                         )
 
         if stg not in ("flag_caltable", "applycal"):
@@ -1304,14 +1446,15 @@ def load_effective_records(wd: Path) -> list[dict]:
         )
         is_mod_cons = _is_model_consumer(stg, params, meas)
         grp_field = _group_field_sel(grp)
+        grp_spw = _group_spw_sel(grp)
         skip_ms_act = _is_skipped_initial_rflag(stg, params, meas)
         for m_c in ms_targets:
             if stg != "applycal" and not skip_ms_act:
                 kept_ms_activity_by_ms.setdefault(m_c, []).append(idx)
             if is_corr_cons:
-                kept_corrected_consumers_by_ms.setdefault(m_c, []).append((idx, grp_field))
+                kept_corrected_consumers_by_ms.setdefault(m_c, []).append((idx, grp_field, grp_spw))
             if is_corr_reader:
-                kept_corrected_readers_by_ms.setdefault(m_c, []).append((idx, grp_field))
+                kept_corrected_readers_by_ms.setdefault(m_c, []).append((idx, grp_field, grp_spw))
             if is_mod_cons:
                 kept_model_consumers_by_ms.setdefault(m_c, []).append(idx)
 
@@ -1319,7 +1462,7 @@ def load_effective_records(wd: Path) -> list[dict]:
     # earlier kept applycal (for example after a pruned selfcal rollback separated only by
     # tclean(savemodel='modelcolumn')).
     kept_groups: list[list[dict]] = []
-    active_applycal_by_ms: dict[str, list[tuple[str | None, tuple, set[str]]]] = {}
+    active_applycal_by_ms: dict[str, list[tuple[str | None, str | None, tuple, set[str]]]] = {}
     for idx, grp in reversed(kept_groups_rev):
         stg = str(grp[0].get("stage", ""))
         params = grp[-1].get("params") if isinstance(grp[-1].get("params"), dict) else {}
@@ -1328,16 +1471,17 @@ def load_effective_records(wd: Path) -> list[dict]:
 
         if stg == "applycal":
             sig = _applycal_canonical_sig(grp, prods_c, wd)
-            ms_c_f = (
-                sig[0]
-                if sig is not None
-                else (prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd))
-            )
-            norm_f = sig[1] if sig is not None else _group_field_sel(grp)
+            if sig is not None:
+                ms_c_f, norm_f, norm_spw_f, sig_gts = sig[0], sig[1], sig[2], sig[3]
+            else:
+                ms_c_f = prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd)
+                norm_f = _group_field_sel(grp)
+                norm_spw_f = _group_spw_sel(grp)
+                sig_gts = ()
             if (
                 sig is not None
                 and ms_c_f
-                and any(esig == sig for _, esig, _ in active_applycal_by_ms.get(ms_c_f, ()))
+                and any(esig == sig for _, _, esig, _ in active_applycal_by_ms.get(ms_c_f, ()))
             ):
                 continue
             kept_groups.append(grp)
@@ -1345,10 +1489,13 @@ def load_effective_records(wd: Path) -> list[dict]:
                 surviving = [
                     item
                     for item in active_applycal_by_ms.get(ms_c_f, ())
-                    if not _field_sels_may_overlap(item[0], norm_f)
+                    if not (
+                        _field_sels_may_overlap(item[0], norm_f)
+                        and _spw_may_overlap_safe(item[1], norm_spw_f)
+                    )
                 ]
                 if sig is not None:
-                    surviving.append((norm_f, sig, set(sig[2])))
+                    surviving.append((norm_f, norm_spw_f, sig, set(sig_gts)))
                 if surviving:
                     active_applycal_by_ms[ms_c_f] = surviving
                 else:
@@ -1384,7 +1531,7 @@ def load_effective_records(wd: Path) -> list[dict]:
                 remaining = [
                     item
                     for item in active_applycal_by_ms[ms_k]
-                    if item[2].isdisjoint(modified_paths)
+                    if item[3].isdisjoint(modified_paths)
                 ]
                 if remaining:
                     active_applycal_by_ms[ms_k] = remaining

@@ -434,3 +434,227 @@ def test_server_usescratch_default_matches_tool():
 
     tool_default = inspect.signature(setjy.run).parameters["usescratch"].default
     assert SetjyInput.model_fields["usescratch"].default is tool_default is True
+
+
+class TestSetjySpwSupport:
+    def _make_ms_and_wd(self, tmp_path: Path):
+        ms = tmp_path / "test.ms"
+        ms.mkdir(exist_ok=True)
+        (ms / "table.info").write_text("Type = Measurement Set\n")
+        wd = tmp_path / "work"
+        wd.mkdir(exist_ok=True)
+        return ms, wd
+
+    def test_channel_spec_and_oob_rejected(self, tmp_path, monkeypatch):
+        import contextlib
+
+        from ms_inspect.exceptions import ComputationError
+        from ms_modify import setjy
+
+        ms, wd = self._make_ms_and_wd(tmp_path)
+        with pytest.raises(ComputationError, match=r"spw='0~1'"):
+            setjy.run(str(ms), str(wd), spw="0~1:5~58", execute=False)
+        assert not (wd / "setjy.py").exists()
+
+        @contextlib.contextmanager
+        def fake_open_table(path, **kw):
+            if str(path).endswith("SPECTRAL_WINDOW"):
+
+                class _T:
+                    def nrows(self):
+                        return 4
+
+                yield _T()
+            else:
+                raise OSError("unreadable")
+
+        monkeypatch.setattr(setjy, "open_table", fake_open_table)
+        for bad in ("4", "2~5", "99,*"):
+            with pytest.raises(ComputationError, match="out of range"):
+                setjy.run(str(ms), str(wd), spw=bad, execute=False)
+
+    def test_spw_scopes_frequency_gate_and_prevents_false_skip(self, tmp_path, monkeypatch):
+        """3C286 observed in SpW 0 (1-2 GHz) and SpW 1 (224-237 GHz):
+        spw='' straddles >50 GHz and skips; spw='0' resolves Perley-Butler 2017."""
+        import contextlib
+
+        import numpy as np
+
+        from ms_modify import setjy
+
+        ms, wd = self._make_ms_and_wd(tmp_path)
+
+        class _FakeMsmd:
+            def spwsforfield(self, fid):
+                return [0, 1]
+
+            def chanfreqs(self, spw):
+                return np.array([1.0e9, 2.0e9]) if spw == 0 else np.array([224.0e9, 237.0e9])
+
+        @contextlib.contextmanager
+        def fake_open_msmd(_p):
+            yield _FakeMsmd()
+
+        monkeypatch.setattr(setjy, "open_msmd", fake_open_msmd)
+        monkeypatch.setattr(setjy, "_get_field_names", lambda _s: ["3C286"])
+
+        res_all = setjy.run(str(ms), str(wd), spw="", execute=False)
+        assert res_all["data"]["n_flux_fields"] == 0
+        assert [r["field"] for r in res_all["data"]["skipped_no_standard"]["value"]] == ["3C286"]
+
+        res_spw0 = setjy.run(str(ms), str(wd), spw="0", execute=False)
+        assert res_spw0["data"]["spw"] == "0"
+        assert res_spw0["data"]["flux_fields"]["value"] == ["3C286"]
+        assert res_spw0["data"]["n_range_checked"] == 1
+        script = (wd / "setjy.py").read_text()
+        assert "    spw='0'," in script
+        assert "Perley-Butler 2017" in script
+
+    def test_field_outside_selected_spw_skipped_before_advisories_and_override(
+        self, tmp_path, monkeypatch
+    ):
+        """3C48 observed only in SpW 0 (outside spw='1'): skipped before variable
+        advisory warnings AND before standard=... whole-run override."""
+        import contextlib
+
+        import numpy as np
+
+        from ms_modify import setjy
+
+        ms, wd = self._make_ms_and_wd(tmp_path)
+
+        class _FakeMsmd:
+            def spwsforfield(self, fid):
+                return [0] if fid == 0 else [1]
+
+            def chanfreqs(self, spw):
+                return np.array([1.4e9, 1.6e9])
+
+        @contextlib.contextmanager
+        def fake_open_msmd(_p):
+            yield _FakeMsmd()
+
+        monkeypatch.setattr(setjy, "open_msmd", fake_open_msmd)
+        monkeypatch.setattr(setjy, "_get_field_names", lambda _s: ["3C48", "3C286"])
+
+        res = setjy.run(
+            str(ms),
+            str(wd),
+            standard="Perley-Butler 2017",
+            spw="1",
+            execute=False,
+        )
+        assert res["data"]["flux_fields"]["value"] == ["3C286"]
+        assert "3C48" in res["data"]["skipped_fields"]["value"]
+        assert not any("variable or partially polarized" in w for w in res["warnings"])
+        assert any("3C48: observed only in SpW(s) 0, outside spw='1'" in w for w in res["warnings"])
+        script = (wd / "setjy.py").read_text()
+        assert "field='3C48'" not in script
+        assert "field='3C286'" in script
+
+    def test_wildcard_uses_two_arg_get_field_frequencies_and_omits_spw_when_empty(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import setjy
+
+        ms, wd = self._make_ms_and_wd(tmp_path)
+        calls: list[tuple] = []
+
+        def two_arg_mock(ms_str, n_fields):
+            calls.append((ms_str, n_fields))
+            return _freqs((1.0, 2.0))
+
+        monkeypatch.setattr(setjy, "_get_field_names", lambda _s: ["3C286"])
+        monkeypatch.setattr(setjy, "_get_field_frequencies", two_arg_mock)
+
+        res = setjy.run(str(ms), str(wd), spw="", execute=False)
+        assert len(calls) == 1
+        assert res["data"]["spw"] == ""
+        assert "spw=" not in (wd / "setjy.py").read_text()
+
+        # Wildcard '*' also uses the 2-arg path.
+        calls.clear()
+        res_star = setjy.run(str(ms), str(wd), spw="*", execute=False)
+        assert len(calls) == 1
+        assert res_star["data"]["spw"] == "*"
+
+    def test_manual_flux_and_execute_true_spw_parity(self, tmp_path, monkeypatch):
+        import contextlib
+        import json
+        import sys
+        import types
+
+        from ms_inspect.util.stage_log import STAGE_LOG_NAME
+        from ms_modify import setjy
+
+        ms, wd = self._make_ms_and_wd(tmp_path)
+        calls: list[dict] = []
+
+        def fake_setjy(**kw):
+            calls.append(dict(kw))
+
+        @contextlib.contextmanager
+        def fake_open_table(path, **kw):
+            if str(path) == str(ms):
+
+                class _T:
+                    def colnames(self):
+                        return ["DATA", "MODEL_DATA"]
+
+                yield _T()
+            else:
+                raise OSError("unreadable")
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(setjy=fake_setjy))
+        monkeypatch.setattr(setjy, "open_table", fake_open_table)
+        monkeypatch.setattr(setjy, "_get_field_names", lambda _s: ["3C286", "PKS0408-65"])
+        monkeypatch.setattr(
+            setjy,
+            "_get_field_frequencies",
+            lambda _s, _n, selected_spws=None: _freqs((1.0, 2.0), (1.0, 2.0)),
+        )
+
+        res = setjy.run(
+            str(ms),
+            str(wd),
+            manual_flux={"PKS0408-65": {"fluxdensity": [17.1, 0, 0, 0]}},
+            spw="2~5",
+            execute=True,
+        )
+        assert res["status"] == "ok"
+        assert res["data"]["spw"] == "2~5"
+        assert [(c["field"], c.get("spw"), c["standard"]) for c in calls] == [
+            ("3C286", "2~5", "Perley-Butler 2017"),
+            ("PKS0408-65", "2~5", "manual"),
+        ]
+        assert sum("spw='2~5'" in c for c in res["provenance"]["casa_calls"]) >= 2
+        script = (wd / "setjy.py").read_text()
+        assert script.count("    spw='2~5',") == 2
+        entries = [json.loads(ln) for ln in (wd / STAGE_LOG_NAME).read_text().splitlines() if ln]
+        assert entries[-1]["measurement"]["spw"] == "2~5"
+
+    def test_server_schema_order_and_spw_forwarding(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from ms_modify import server, setjy
+
+        fields = list(server.SetjyInput.model_fields)
+        assert fields[fields.index("workdir") + 1] == "spw"
+        assert fields[-2:] == ["debug", "debug_params"]
+
+        captured: dict = {}
+
+        async def fake_run_tool(fn, *args, **kwargs):
+            captured["fn"] = fn
+            captured["kwargs"] = kwargs
+            return '{"status": "ok"}'
+
+        monkeypatch.setattr(server, "_run_tool", fake_run_tool)
+        params = server.SetjyInput(
+            ms_path=str(tmp_path / "x.ms"),
+            workdir=str(tmp_path),
+            spw="2~9",
+        )
+        asyncio.run(server.ms_setjy(params))
+        assert captured["fn"] is setjy.run
+        assert captured["kwargs"]["spw"] == "2~9"

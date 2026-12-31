@@ -590,3 +590,83 @@ class TestRefantGuardsAndCombinations:
         assert data["refant_list"]["value"] == []
         assert data["ranked"] == []
         assert data["max_distance_m"] is None
+
+
+class TestRefantSpwSupport:
+    def test_spw_forwarded_to_flagdata_and_recorded(self, tmp_path, monkeypatch):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from ms_inspect.tools import refant
+
+        ms_str = _make_fake_ms(tmp_path)
+        ant_names = ["ea01", "ea02"]
+        positions = np.array([[0.0, 100.0], [0.0, 0.0], [0.0, 0.0]])
+        captured_kwargs: list[dict] = []
+
+        def fake_flagdata(**kwargs):
+            captured_kwargs.append(kwargs)
+            return {
+                "antenna": {
+                    "ea01": {"flagged": 900, "total": 1000},
+                    "ea02": {"flagged": 0, "total": 1000},
+                }
+            }
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(flagdata=fake_flagdata))
+        with patch.object(
+            refant,
+            "open_table",
+            side_effect=lambda *a, **kw: _mock_antenna_table(ant_names, positions, [False, False]),
+        ):
+            res_default = refant.run(ms_str)
+            res_spw = refant.run(ms_str, field="3C286", spw=" 2~9:5~58 ")
+
+        assert "spw" not in captured_kwargs[0]
+        assert res_default["data"]["spw"] == ""
+
+        assert captured_kwargs[1]["field"] == "3C286"
+        assert captured_kwargs[1]["spw"] == "2~9:5~58"
+        assert res_spw["data"]["spw"] == "2~9:5~58"
+        assert any("spw='2~9:5~58'" in c for c in res_spw["provenance"]["casa_calls"])
+
+    def test_empty_summary_warning_names_spw_and_server_forwards_spw(self, tmp_path, monkeypatch):
+        import asyncio
+        import inspect
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from ms_inspect import server as inspect_srv
+        from ms_inspect.tools import refant
+
+        ms_str = _make_fake_ms(tmp_path)
+        ant_names = ["ea01", "ea02"]
+        positions = np.array([[0.0, 100.0], [0.0, 0.0], [0.0, 0.0]])
+        tb = _mock_antenna_table(ant_names, positions, [False, False])
+
+        monkeypatch.setitem(
+            sys.modules, "casatasks", types.SimpleNamespace(flagdata=lambda **kw: {})
+        )
+        with patch.object(refant, "open_table", return_value=tb):
+            res = refant.run(ms_str, spw="2~9")
+        assert any("spw='2~9'" in w for w in res["warnings"])
+
+        captured: list[tuple[object, tuple, dict]] = []
+
+        async def fake_run_tool(tool_fn, *args, **kwargs):
+            captured.append((tool_fn, args, kwargs))
+            return {"status": "ok"}
+
+        with patch.object(inspect_srv, "_run_tool", side_effect=fake_run_tool):
+            asyncio.run(
+                inspect_srv.ms_refant(
+                    inspect_srv.RefAntInput(ms_path="/data/test.ms", field="3C286", spw="2~9")
+                )
+            )
+        sig = inspect.signature(refant.run)
+        fn, args, kwargs = captured[0]
+        assert fn is refant.run
+        bound = sig.bind(*args, **kwargs)
+        assert bound.arguments["spw"] == "2~9"

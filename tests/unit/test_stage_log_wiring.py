@@ -385,6 +385,7 @@ def test_applycal_measures_the_column_it_exists_to_populate(ms_and_workdir, tmp_
     assert _measurements(script) == [
         {
             "field": "0",
+            "spw": "",
             "corrected_data": "_corrected",
             "parang": True,
             "applymode": "calflag",
@@ -392,6 +393,33 @@ def test_applycal_measures_the_column_it_exists_to_populate(ms_and_workdir, tmp_
         }
     ]
     assert _module_level_index(script, "applycal") < _module_level_index(script, "_record_stage")
+
+
+def test_applycal_records_explicit_spw(ms_and_workdir):
+    from ms_modify.applycal import run
+
+    ms, wd = ms_and_workdir
+    script = _script_from(
+        run(
+            ms_path=str(ms),
+            field="0",
+            gaintable=[_caltable(wd)],
+            gainfield=[""],
+            interp=["linear"],
+            workdir=str(wd),
+            spw="0",
+        )
+    )
+    assert _measurements(script) == [
+        {
+            "field": "0",
+            "spw": "0",
+            "corrected_data": "_corrected",
+            "parang": True,
+            "applymode": "calflag",
+            "pol_types": "_pol",
+        }
+    ]
 
 
 def test_applycal_script_stops_when_corrected_data_is_absent(ms_and_workdir, tmp_path):
@@ -426,7 +454,11 @@ def test_setjy_measures_model_data(tmp_path):
     plans = [_FieldPlan(name="3C147", mode="standard", standard="Perley-Butler 2017")]
     script = _build_script("/data/x.ms", plans, str(tmp_path), True, [])
     keys = [set(m) for m in _measurements(script)]
-    assert keys == [{"model_data", "usescratch"}]
+    assert keys == [{"model_data", "usescratch", "spw"}]
+    assert _measurements(script)[0]["spw"] == ""
+
+    script_spw = _build_script("/data/x.ms", plans, str(tmp_path), True, [], spw="2~5")
+    assert _measurements(script_spw)[0]["spw"] == "2~5"
 
 
 def test_rflag_measures_the_flagged_fraction(ms_and_workdir):
@@ -508,6 +540,7 @@ def test_applycal_emitted_code_runs_records_and_raises(tmp_path):
     assert entry["exists"] is True
     assert entry["measurement"] == {
         "field": "0",
+        "spw": "",
         "corrected_data": False,
         "parang": True,
         "applymode": "calonly",
@@ -557,7 +590,27 @@ def test_polcal_records_its_caltable(ms_and_workdir):
         )
     )
     assert _recorded(script) == [("polcal", caltable)]
-    assert _measurements(script) == [{"poltype": "Df"}]
+    assert _measurements(script) == [{"poltype": "Df", "spw": ""}]
+
+
+def test_polcal_records_explicit_spw(ms_and_workdir):
+    from ms_modify.polcal import run
+
+    ms, wd = ms_and_workdir
+    caltable = str(wd / "pol_spw.D")
+    script = _script_from(
+        run(
+            ms_path=str(ms),
+            field="0",
+            caltable=caltable,
+            workdir=str(wd),
+            poltype="Df",
+            refant="ea01",
+            spw="0",
+        )
+    )
+    assert _recorded(script) == [("polcal", caltable)]
+    assert _measurements(script) == [{"poltype": "Df", "spw": "0"}]
 
 
 def test_gaincal_records_its_gaintype(ms_and_workdir):
@@ -597,7 +650,18 @@ def test_initial_rflag_measures_the_flagged_fraction(ms_and_workdir, monkeypatch
     _patch_model_data_present(monkeypatch)
     ms, wd = ms_and_workdir
     script = _script_from(run(ms_path=str(ms), workdir=str(wd), field="0"))
-    assert _measurements(script) == [{"flagged_fraction": "_flagged"}]
+    assert _measurements(script) == [{"field": "0", "spw": "", "flagged_fraction": "_flagged"}]
+
+
+def test_initial_rflag_records_explicit_spw(ms_and_workdir, monkeypatch):
+    from ms_modify.initial_rflag import run
+
+    _patch_model_data_present(monkeypatch)
+    ms, wd = ms_and_workdir
+    script = _script_from(run(ms_path=str(ms), workdir=str(wd), field="0", spw="0:5~58"))
+    assert _measurements(script) == [
+        {"field": "0", "spw": "0:5~58", "flagged_fraction": "_flagged"}
+    ]
 
 
 def test_postcal_flag_measures_the_flagged_fraction(ms_and_workdir):
@@ -728,3 +792,57 @@ def test_pol_types_reads_the_viscal_type_not_the_filename(tmp_path):
         str(tmp_path / "absent.D"),
     ]
     assert pol_types(tables) == ["Kcross", "Df", "Xf"]
+
+
+def test_spw_stage_log_measurements_casa_free(tmp_path):
+    """Verify exact _record_stage 'spw' measurement schema directly from _build_script
+    without requiring casatools."""
+    from ms_modify.applycal import _build_script as build_applycal
+    from ms_modify.initial_rflag import _build_script as build_initial_rflag
+    from ms_modify.polcal import _build_script as build_polcal
+    from ms_modify.setjy import _build_script as build_setjy
+    from ms_modify.setjy import _FieldPlan
+    from ms_modify.setjy_polcal import _build_script as build_setjy_polcal
+
+    wd = str(tmp_path)
+
+    assert _measurements(
+        build_polcal(
+            "/x.ms", "/w/p.D", wd, "0", "Df", "inf", "scan", "ea01", [], [], True, spw="2~9"
+        )
+    ) == [{"poltype": "Df", "spw": "2~9"}]
+
+    assert _measurements(
+        build_applycal(
+            "/x.ms", wd, "0", ["/w/g.G"], [""], ["linear"], False, "calflag", True, True, spw="2~9"
+        )
+    ) == [
+        {
+            "field": "0",
+            "spw": "2~9",
+            "corrected_data": "_corrected",
+            "parang": True,
+            "applymode": "calflag",
+            "pol_types": "_pol",
+        }
+    ]
+
+    assert _measurements(
+        build_initial_rflag("/x.ms", "0", 5.0, 5.0, 4.0, 4.0, wd, spw="0:5~58")
+    ) == [{"field": "0", "spw": "0:5~58", "flagged_fraction": "_flagged"}]
+
+    plans = [_FieldPlan(name="3C147", mode="standard", standard="Perley-Butler 2017")]
+    assert _measurements(build_setjy("/x.ms", plans, wd, True, [], spw="2~9")) == [
+        {"model_data": "_model", "usescratch": True, "spw": "2~9"}
+    ]
+
+    assert _measurements(
+        build_setjy_polcal("/x.ms", "3C286", "3C286", 1.5, [0.1], [0.5], 32.0, wd, spw="1~2")
+    ) == [
+        {
+            "field": "3C286",
+            "spw": "1~2",
+            "flux_jy": "round(flux_at_ref, 4)",
+            "reffreq_ghz": "reffreq_ghz",
+        }
+    ]

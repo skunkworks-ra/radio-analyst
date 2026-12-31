@@ -311,9 +311,28 @@ class TestNormalizeSpwSel:
     def test_channel_range_with_comma_spw(self):
         assert normalize_spw_sel("0:5~58,1") == "0:5~58,1"
 
-    # --- passthrough cases ---
+    # --- passthrough & whitespace / mixed-token cases ---
     def test_passthrough_empty(self):
         assert normalize_spw_sel("") == ""
+
+    def test_whitespace_only_and_padding(self):
+        assert normalize_spw_sel("   ") == ""
+        assert normalize_spw_sel("\t\n") == ""
+        assert normalize_spw_sel(" 0 , 1 ") == "0,1"
+        assert normalize_spw_sel(" [0, 1] ") == "0,1"
+        assert normalize_spw_sel("[' 0 ', ' 1 ']") == "0,1"
+        assert normalize_spw_sel("[]") == ""
+
+    def test_mixed_colon_and_bare_semicolon_across_comma_tokens(self):
+        assert normalize_spw_sel("0:5~10;20~30, 1;2") == "0:5~10;20~30,1,2"
+        assert normalize_spw_sel("0;1, 2:5~10;20~30") == "0,1,2:5~10;20~30"
+
+    def test_malformed_mixed_and_empty_tokens_preserved_for_parsers(self):
+        assert normalize_spw_sel("0:5~58;1:5~58") == "0:5~58;1:5~58"
+        assert normalize_spw_sel("0;1:5~58") == "0;1:5~58"
+        assert normalize_spw_sel("0,,1") == "0,,1"
+        assert normalize_spw_sel("0,1,") == "0,1,"
+        assert normalize_spw_sel(" ; ") == ","
 
     def test_passthrough_comma_separated(self):
         assert normalize_spw_sel("0,1,2") == "0,1,2"

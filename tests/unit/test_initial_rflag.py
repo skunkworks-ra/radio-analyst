@@ -235,3 +235,179 @@ def test_skip_no_model_records_the_skip_and_flags_nothing(tmp_path):
     assert [e["stage"] for e in lines] == ["initial_rflag"]
     assert lines[0]["measurement"]["mode"] == "skipped_no_model"
     assert lines[0]["measurement"]["field"] == "J0319+4130"
+    assert lines[0]["measurement"]["spw"] == ""
+    assert res["data"]["spw"] == ""
+
+
+class TestInitialRflagSpwAndParity:
+    @pytest.fixture(autouse=True)
+    def _model_data_present(self, monkeypatch):
+        from ms_modify import initial_rflag
+
+        monkeypatch.setattr(
+            initial_rflag,
+            "open_table",
+            lambda path, **kw: _fake_table(["DATA", "CORRECTED_DATA", "MODEL_DATA"]),
+        )
+
+    def _make_ms(self, tmp_path) -> Path:
+        ms = tmp_path / "test.ms"
+        ms.mkdir()
+        (ms / "table.info").write_text("Type = Measurement Set\n")
+        return ms
+
+    def test_spw_script_naming_avoids_clobber_and_preserves_default(self, tmp_path):
+        from ms_modify.initial_rflag import run
+
+        ms = self._make_ms(tmp_path)
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        r_default = run(str(ms), str(wd), "3C147", spw="", execute=False)
+        p_default = Path(r_default["data"]["script_path"]["value"])
+        assert p_default.name == "initial_rflag.py"
+        assert "Run with: python initial_rflag.py" in p_default.read_text()
+
+        r_range = run(str(ms), str(wd), "['3C147']", spw=" 0~3 ", execute=False)
+        p_range = Path(r_range["data"]["script_path"]["value"])
+        assert p_range.name.startswith("initial_rflag_spw")
+        assert p_range != p_default
+        assert f"Run with: python {p_range.name}" in p_range.read_text()
+        assert r_range["data"]["field"]["value"] == "3C147"
+        assert r_range["data"]["spw"] == "0~3"
+
+        r_chan = run(str(ms), str(wd), "3C147", spw="0:5~58,1:5~58", execute=False)
+        p_chan = Path(r_chan["data"]["script_path"]["value"])
+        assert p_chan != p_range and p_chan != p_default
+        text = p_chan.read_text()
+        assert "spw = '0:5~58,1:5~58'" in text
+        assert 'flagdata(vis=ms_path, mode="summary", field=field, spw=spw)' in text
+        assert any(p_chan.name in w for w in r_chan["warnings"])
+
+    def test_skip_no_model_normalizes_field_and_spw(self, tmp_path):
+        import json
+
+        from ms_inspect.util.stage_log import STAGE_LOG_NAME
+        from ms_modify.initial_rflag import run
+
+        ms = self._make_ms(tmp_path)
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        res = run(
+            str(ms),
+            str(wd),
+            "['J0319+4130']",
+            skip_no_model=True,
+            spw=" 2~9:5~58 ",
+        )
+        assert res["data"]["field"]["value"] == "J0319+4130"
+        assert res["data"]["spw"] == "2~9:5~58"
+        entries = [json.loads(ln) for ln in (wd / STAGE_LOG_NAME).read_text().splitlines() if ln]
+        assert entries[0]["measurement"] == {
+            "mode": "skipped_no_model",
+            "field": "J0319+4130",
+            "spw": "2~9:5~58",
+            "flagged_fraction": None,
+        }
+
+    @pytest.mark.parametrize("summary_ret", [{"flagged": 12, "total": 100}, {"total": 0}, {}, None])
+    def test_execute_true_and_script_summary_scoping_and_none_safety(
+        self, tmp_path, monkeypatch, summary_ret
+    ):
+        import json
+        import os
+        import sys
+        import types
+
+        from ms_inspect.util.stage_log import STAGE_LOG_NAME
+        from ms_modify.initial_rflag import run
+
+        ms = self._make_ms(tmp_path)
+        wd = tmp_path / "work"
+        wd.mkdir()
+        calls: list[dict] = []
+
+        def fake_flagdata(**kw):
+            calls.append(dict(kw))
+            if kw.get("mode") == "summary":
+                return summary_ret
+            return None
+
+        monkeypatch.setitem(
+            sys.modules,
+            "casatasks",
+            types.SimpleNamespace(flagdata=fake_flagdata, flagmanager=lambda **kw: None),
+        )
+        res = run(str(ms), str(wd), "3C147", spw="0:5~58", execute=True)
+        assert res["status"] == "ok"
+        assert res["data"]["spw"] == "0:5~58"
+        assert [(c["mode"], c["field"], c["spw"]) for c in calls] == [
+            ("rflag", "3C147", "0:5~58"),
+            ("tfcrop", "3C147", "0:5~58"),
+            ("summary", "3C147", "0:5~58"),
+        ]
+        entries = [json.loads(ln) for ln in (wd / STAGE_LOG_NAME).read_text().splitlines() if ln]
+        expected_frac = 0.12 if summary_ret == {"flagged": 12, "total": 100} else None
+        assert entries[-1]["measurement"] == {
+            "field": "3C147",
+            "spw": "0:5~58",
+            "flagged_fraction": expected_frac,
+        }
+
+        # Execute the generated script too and verify identical measurement.
+        calls.clear()
+        monkeypatch.setattr(os, "environ", dict(os.environ))
+        script = Path(res["data"]["script_path"]["value"]).read_text()
+        exec(compile(script, "<initial_rflag>", "exec"), {"__name__": "__main__"})
+        assert [(c["mode"], c["field"], c["spw"]) for c in calls] == [
+            ("rflag", "3C147", "0:5~58"),
+            ("tfcrop", "3C147", "0:5~58"),
+            ("summary", "3C147", "0:5~58"),
+        ]
+        entries2 = [json.loads(ln) for ln in (wd / STAGE_LOG_NAME).read_text().splitlines() if ln]
+        assert entries2[-1]["measurement"] == entries[-1]["measurement"]
+
+    def test_adversarial_field_and_spw_compile_without_syntax_warning(self):
+        import warnings
+
+        script = _build_script(
+            "/data/x.ms",
+            'f\'a"b\\x1"""\n',
+            5.0,
+            5.0,
+            4.0,
+            4.0,
+            workdir="/tmp/w",
+            spw='0:5~58"""\\x1\n',
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SyntaxWarning)
+            compile(script, "<initial_rflag_adv>", "exec")
+
+    def test_server_schema_order_and_spw_forwarding(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from ms_modify import initial_rflag, server
+
+        fields = list(server.ApplyInitialRflagInput.model_fields)
+        assert fields[fields.index("field") + 1] == "spw"
+        assert fields[-2:] == ["debug", "debug_params"]
+
+        captured: dict = {}
+
+        async def fake_run_tool(fn, *args, **kwargs):
+            captured["fn"] = fn
+            captured["kwargs"] = kwargs
+            return '{"status": "ok"}'
+
+        monkeypatch.setattr(server, "_run_tool", fake_run_tool)
+        params = server.ApplyInitialRflagInput(
+            ms_path=str(tmp_path / "x.ms"),
+            workdir=str(tmp_path),
+            field="3C147",
+            spw="0:5~58",
+        )
+        asyncio.run(server.ms_apply_initial_rflag(params))
+        assert captured["fn"] is initial_rflag.run
+        assert captured["kwargs"]["spw"] == "0:5~58"

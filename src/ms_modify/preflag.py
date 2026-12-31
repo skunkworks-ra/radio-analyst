@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ms_inspect.util.casa_context import validate_ms_path
+from ms_inspect.util.casa_context import open_table, validate_ms_path
 from ms_inspect.util.formatting import (
     field as fmt_field,
 )
@@ -32,6 +32,7 @@ from ms_inspect.util.formatting import (
     response_envelope,
 )
 from ms_inspect.util.logs import write_script
+from ms_inspect.util.selection import parse_spw_selection
 from ms_inspect.util.stage_log import record_stage
 from ms_modify import debug_mode
 
@@ -45,6 +46,7 @@ def _build_cmds_content(
     shadow_tolerance_m: float,
     do_tfcrop: bool,
     quack_interval_s: float = 5.0,
+    spw: str = "",
 ) -> str:
     """
     Build the text content for preflag_cmds.txt.
@@ -52,6 +54,10 @@ def _build_cmds_content(
     Each line is a flagdata command in key=value format (flagdata list-mode
     syntax). Online flag file lines are prepended verbatim if provided.
     """
+    spw_norm = normalize_spw_sel(spw or "").strip()
+    if "\n" in spw_norm or "\r" in spw_norm:
+        raise ValueError(f"spw must not contain newlines: {spw!r}")
+
     lines: list[str] = []
 
     if online_flag_file:
@@ -71,7 +77,10 @@ def _build_cmds_content(
     lines.append(f"mode='shadow' tolerance={shadow_tolerance_m}")
     lines.append("mode='clip' clipzeros=True")
     if do_tfcrop:
-        lines.append("mode='tfcrop' timecutoff=3.0 freqcutoff=3.0")
+        tfcrop_cmd = "mode='tfcrop' timecutoff=3.0 freqcutoff=3.0"
+        if spw_norm:
+            tfcrop_cmd += f" spw={spw_norm!r}"
+        lines.append(tfcrop_cmd)
     lines.append("mode='extend' extendpols=True")
 
     return "\n".join(lines) + "\n"
@@ -132,19 +141,7 @@ def _whole_spw_ids(spw: str) -> list[int]:
     with mstransform(reindex=False), which keeps the original SpW IDs. A channel
     range would still change the channel count inside a SpW, so it is refused.
     """
-    ids: set[int] = set()
-    for raw in spw.split(","):
-        tok = raw.strip()
-        if tok.isdigit():
-            ids.add(int(tok))
-        elif "~" in tok and all(x.strip().isdigit() for x in tok.split("~", 1)):
-            lo, hi = (int(x) for x in tok.split("~", 1))
-            if hi < lo:
-                raise ValueError(f"spw range {tok!r} runs backwards")
-            ids.update(range(lo, hi + 1))
-        else:
-            raise ValueError(f"spw token {tok!r} is not a SpW ID or ID range")
-    return sorted(ids)
+    return parse_spw_selection(spw, n_spw=None, channels="reject", allow_wildcard=False)
 
 
 _pf_ns: dict = {}
@@ -229,7 +226,7 @@ _summary = flagdata(vis=ms_path, mode="summary")
 _flagged = (
     float(_summary["flagged"]) / float(_summary["total"]) if _summary.get("total") else None
 )
-_record_stage(workdir, "preflag", ms_path, {{"flagged_fraction": _flagged}})
+_record_stage(workdir, "preflag", ms_path, {{"flagged_fraction": _flagged, "spw": {spw!r}}})
 _record_stage(workdir, "preflag", cal_ms)
 print(f"Calibrator split complete: {{cal_ms}}")
 """
@@ -264,7 +261,7 @@ _summary = flagdata(vis=ms_path, mode="summary")
 _flagged = (
     float(_summary["flagged"]) / float(_summary["total"]) if _summary.get("total") else None
 )
-_record_stage(workdir, "preflag", ms_path, {{"flagged_fraction": _flagged, "do_split": False}})
+_record_stage(workdir, "preflag", ms_path, {{"flagged_fraction": _flagged, "do_split": False, "spw": {spw!r}}})
 print("In-place preflagging done (do_split=False).")
 """
 
@@ -296,9 +293,11 @@ def run(
         do_tfcrop:         Apply conservative tfcrop pass (default True).
         quack_interval_s:  Seconds flagged at the start of each scan (default
                            5.0; 0 disables).
-        spw:               Optional whole-SpW selection ('2~9', '0,3'). Copied with
-                           mstransform(reindex=False) so calibrators.ms keeps the
-                           full MS SpW IDs.
+        spw:               Optional whole-SpW selection ('2~9', '0,3'). Scopes
+                           the tfcrop pass in preflag_cmds.txt (including when
+                           do_split=False) and, when do_split=True, copies
+                           calibrators.ms with mstransform(reindex=False) so
+                           original MS SpW IDs are preserved.
         do_split:          If True (default), split cal_fields to calibrators.ms.
                            If False, flag ms_path in place without splitting.
         execute:           If False (default), write scripts and return.
@@ -326,21 +325,37 @@ def run(
         warnings.append(
             "cal_fields is ignored when do_split=False; flagdata(mode='list') flags ms_path in place."
         )
-    if not do_split and spw:
-        warnings.append(
-            "spw selection is only used for calibrator split and is ignored when do_split=False."
-        )
-    if do_split and spw:
+    if spw:
+        n_spw: int | None = None
         try:
-            _whole_spw_ids(spw)
+            with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+                n_spw = int(tb.nrows())
+        except Exception:
+            n_spw = None
+        try:
+            if n_spw is not None:
+                parse_spw_selection(
+                    spw,
+                    n_spw=n_spw,
+                    channels="reject",
+                    allow_wildcard=False,
+                    strict_bounds=True,
+                )
+            else:
+                _whole_spw_ids(spw)
         except ValueError as exc:
             from ms_inspect.exceptions import ComputationError
 
             raise ComputationError(
-                f"{exc}. ms_apply_preflag takes whole SpW IDs only: the copy keeps the"
-                " original SpW IDs (mstransform reindex=False) so caltables match the full MS.",
+                f"{exc}. ms_apply_preflag takes whole SpW IDs only: tfcrop and"
+                " mstransform(reindex=False) require whole SpWs so caltables match the full MS.",
                 ms_path=ms_path,
             ) from None
+    if not do_split and not do_tfcrop and spw:
+        warnings.append(
+            "spw selection is used for tfcrop and calibrator split, so it has no effect "
+            "when both do_split=False and do_tfcrop=False."
+        )
 
     workdir_path = Path(workdir)
     if not workdir_path.exists():
@@ -371,7 +386,7 @@ def run(
 
     # Always write the flag command list
     cmds_content = _build_cmds_content(
-        online_flag_file, shadow_tolerance_m, do_tfcrop, quack_interval_s
+        online_flag_file, shadow_tolerance_m, do_tfcrop, quack_interval_s, spw=spw
     )
     Path(cmds_path).write_text(cmds_content)
     casa_calls.append(f"write_cmds → {cmds_path}")
@@ -400,7 +415,7 @@ def run(
         "n_flag_commands": fmt_field(n_cmd_lines),
         "do_split": do_split,
         "cal_fields": cal_fields if do_split else None,
-        "spw": (spw or None) if do_split else None,
+        "spw": spw or None,
         "do_tfcrop": do_tfcrop,
         "quack_interval_s": quack_interval_s,
         "shadow_tolerance_m": shadow_tolerance_m,
@@ -519,7 +534,7 @@ def run(
     summary = flagdata(vis=ms_str, mode="summary")
     total = float(summary.get("total") or 0.0)
     flagged_fraction = float(summary["flagged"]) / total if total else None
-    preflag_meas: dict = {"flagged_fraction": flagged_fraction}
+    preflag_meas: dict = {"flagged_fraction": flagged_fraction, "spw": spw}
     if not do_split:
         preflag_meas["do_split"] = False
     record_stage(

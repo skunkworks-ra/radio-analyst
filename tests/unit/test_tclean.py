@@ -666,7 +666,7 @@ class TestMtmfsNtermsAndPathguard:
         res_unverified = run(
             real_ms_calibrated,
             str(workdir / "unverified_img"),
-            field="0",
+            field="1",
             workdir=str(workdir),
             execute=False,
         )
@@ -684,7 +684,7 @@ class TestMtmfsNtermsAndPathguard:
         res_verified = run(
             real_ms_calibrated,
             str(workdir / "verified_img"),
-            field="0",
+            field="1",
             workdir=str(workdir),
             execute=False,
         )
@@ -2331,3 +2331,817 @@ class TestTcleanPreflightStageLogGuards:
         warnings, errors = self._call_preflight(ms, wd)
         assert errors == []
         assert not any("Pre-imaging target spectrum check" in w for w in warnings)
+
+
+class TestTcleanPartialSpwAndPolPreflightGuards:
+    """CASA-free tests for partial-SPW / full-pol hard errors and aggregated spw_amp_severity."""
+
+    @staticmethod
+    def _call_preflight(ms_path: Path, workdir: Path, **overrides):
+        return TestTcleanPreflightStageLogGuards._call_preflight(ms_path, workdir, **overrides)
+
+    @staticmethod
+    def _write_log(workdir: Path, entries: list[dict]) -> None:
+        TestTcleanPreflightStageLogGuards._write_log(workdir, entries)
+
+    def test_parse_spw_ids_delegates_to_selection(self):
+        from ms_modify.tclean import _parse_spw_ids
+
+        assert _parse_spw_ids("", 4) == [0, 1, 2, 3]
+        assert _parse_spw_ids("*", 4) == [0, 1, 2, 3]
+        assert _parse_spw_ids("0,*", 4) == [0, 1, 2, 3]
+        assert _parse_spw_ids("0:5~58,2~3:10~20", 4) == [0, 2, 3]
+        with pytest.raises(ValueError, match="Reversed"):
+            _parse_spw_ids("3~1", 4)
+        with pytest.raises(ValueError, match="out of range"):
+            _parse_spw_ids("5", 4)
+
+    def test_partial_spw_applycal_hard_error_observed_vs_reindex_and_union(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "obs.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        monkeypatch.setattr(
+            tclean, "probe_target_fields", lambda _ms: (["CAL", "T1"], {1}, None, None)
+        )
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "spw": "2~9", "corrected_data": True},
+                },
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1", "spw": "2~9"},
+                },
+            ],
+        )
+
+        # 1. Observed non-fully-flagged SPWs = 0~15 -> spw='0~9' and spw='' HARD ERROR!
+        monkeypatch.setattr(
+            tclean, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(16))}
+        )
+        _w_sub, e_sub = self._call_preflight(ms, wd, field="T1", spw="0~9", n_spw=16)
+        assert len(e_sub) == 1
+        assert "0~1" in e_sub[0] and "spw='2~9'" in e_sub[0]
+
+        _w_all, e_all = self._call_preflight(ms, wd, field="T1", spw="", n_spw=16)
+        assert len(e_all) == 1
+        assert "0~1,10~15" in e_all[0] and "spw='2~9'" in e_all[0]
+
+        # Requesting only the calibrated subset passes with zero errors and zero false warnings.
+        w_ok, e_ok = self._call_preflight(ms, wd, field="T1", spw="2~9", n_spw=16)
+        assert e_ok == []
+        assert not any("Pre-imaging target spectrum check missing" in w for w in w_ok)
+
+        # 2. reindex=False MS (SPECTRAL_WINDOW has 16 rows, observed unflagged for T1 = 2~9):
+        #    both spw='' and spw='0~9' PASS with zero errors AND zero false SPW provenance warnings!
+        monkeypatch.setattr(
+            tclean, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(2, 10))}
+        )
+        w_reidx_all, e_reidx_all = self._call_preflight(ms, wd, field="T1", spw="", n_spw=16)
+        w_reidx_sub, e_reidx_sub = self._call_preflight(ms, wd, field="T1", spw="0~9", n_spw=16)
+        assert e_reidx_all == []
+        assert e_reidx_sub == []
+        assert not any("SPW provenance mismatch" in w for w in w_reidx_all)
+        assert not any("SPW provenance mismatch" in w for w in w_reidx_sub)
+
+        # 3. Union: applycal('0~7') + applycal('8~15') covers observed 0~15 cleanly.
+        monkeypatch.setattr(
+            tclean, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(16))}
+        )
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "spw": "0~7", "corrected_data": True},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "spw": "8~15", "corrected_data": True},
+                },
+            ],
+        )
+        _, e_union = self._call_preflight(ms, wd, field="T1", spw="", n_spw=16)
+        assert e_union == []
+
+        # 4. Disjoint calonly revocation on 8~15 blocks 0~15 (suggesting '0~7') while 0~7 passes.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "spw": "0~15", "corrected_data": True},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {
+                        "field": "T1",
+                        "spw": "8~15",
+                        "corrected_data": True,
+                        "applymode": "calonly",
+                    },
+                },
+            ],
+        )
+        _, e_rev_ok = self._call_preflight(ms, wd, field="T1", spw="0~7", n_spw=16)
+        _, e_rev_bad = self._call_preflight(ms, wd, field="T1", spw="0~15", n_spw=16)
+        assert e_rev_ok == []
+        assert len(e_rev_bad) == 1 and "8~15" in e_rev_bad[0] and "spw='0~7'" in e_rev_bad[0]
+
+        # Full calonly revocation after prior calflag hard-errors and NEVER suggests spw=''.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "spw": "0~15", "corrected_data": True},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {
+                        "field": "T1",
+                        "spw": "0~15",
+                        "corrected_data": True,
+                        "applymode": "calonly",
+                    },
+                },
+            ],
+        )
+        _, e_full_rev = self._call_preflight(ms, wd, field="T1", spw="0~15", n_spw=16)
+        assert len(e_full_rev) == 1
+        assert "spw=''" not in e_full_rev[0]
+        assert "ms_applycal" in e_full_rev[0]
+
+    def test_mock_ms_without_main_or_casa_still_catches_partial_spw_and_synthetic_fields(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "mock.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        # Simulate complete CASA absence (probe_target_fields fails, probe_field_observed_spws -> None).
+        monkeypatch.setattr(
+            tclean,
+            "probe_target_fields",
+            lambda _ms: (None, None, "CASANotAvailableError: missing", None),
+        )
+        monkeypatch.setattr(tclean, "probe_field_observed_spws", lambda _ms, _fids: None)
+
+        # Literal field name on mock MS with n_spw=None AND n_spw=16.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "spw": "2~9", "corrected_data": True},
+                }
+            ],
+        )
+        for n_spw_val in (None, 16):
+            _, e_wider = self._call_preflight(ms, wd, field="T1", spw="0~9", n_spw=n_spw_val)
+            _, e_all = self._call_preflight(ms, wd, field="T1", spw="", n_spw=n_spw_val)
+            _, e_ok = self._call_preflight(ms, wd, field="T1", spw="2~9", n_spw=n_spw_val)
+            assert len(e_wider) == 1 and "0~1" in e_wider[0] and "spw='2~9'" in e_wider[0]
+            assert len(e_all) == 1 and "spw='2~9'" in e_all[0]
+            assert e_ok == []
+
+        # Numeric field IDs do not conflate: applycal(field="1") blocks "1", never blocks "0".
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "1", "spw": "2~9", "corrected_data": True},
+                }
+            ],
+        )
+        _, e_same_id = self._call_preflight(ms, wd, field="1", spw="0~9", n_spw=None)
+        _, e_diff_id = self._call_preflight(ms, wd, field="0", spw="0~9", n_spw=None)
+        assert len(e_same_id) == 1 and "0~1" in e_same_id[0]
+        assert e_diff_id == []
+
+        # Empty field="" on both applycal and tclean is never bypassed.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "", "spw": "2~9", "corrected_data": True},
+                }
+            ],
+        )
+        _, e_empty = self._call_preflight(ms, wd, field="", spw="", n_spw=None)
+        assert len(e_empty) == 1 and "spw='2~9'" in e_empty[0]
+
+        # Legacy entry without "spw" never false-blocks even without CASA.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "corrected_data": True},
+                }
+            ],
+        )
+        _, e_legacy = self._call_preflight(ms, wd, field="T1", spw="", n_spw=None)
+        assert e_legacy == []
+
+    def test_full_pol_stokes_hard_error_guard(self, tmp_path, monkeypatch):
+        from ms_modify import tclean
+
+        ms = tmp_path / "pol.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        monkeypatch.setattr(
+            tclean, "probe_target_fields", lambda _ms: (["CAL", "T1"], {1}, None, None)
+        )
+        monkeypatch.setattr(
+            tclean, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(16))}
+        )
+
+        # Stokes-I applycal on 0~15 + polcal applycal on 2~9 only.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {
+                        "field": "T1",
+                        "spw": "0~15",
+                        "corrected_data": True,
+                        "pol_types": [],
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {
+                        "field": "T1",
+                        "spw": "2~9",
+                        "corrected_data": True,
+                        "pol_types": ["Kcross", "Df", "Xf"],
+                    },
+                },
+            ],
+        )
+
+        # Stokes I on all SPWs passes; IQUV on 2~9 passes.
+        _, e_i = self._call_preflight(ms, wd, field="T1", stokes="I", spw="", n_spw=16)
+        _, e_iquv_ok = self._call_preflight(ms, wd, field="T1", stokes="IQUV", spw="2~9", n_spw=16)
+        assert e_i == []
+        assert e_iquv_ok == []
+
+        # IQUV, QU, V on uncovered SPWs all HARD ERROR naming un-pol-calibrated SPWs & spw='2~9'.
+        for stokes_val in ("IQUV", "QU", "V"):
+            _, e_pol = self._call_preflight(ms, wd, field="T1", stokes=stokes_val, spw="", n_spw=16)
+            assert len(e_pol) == 1, stokes_val
+            assert "0~1,10~15" in e_pol[0] and "spw='2~9'" in e_pol[0]
+
+        # Stokes-I-only applycal + stokes='IQUV' hard-errors and NEVER suggests spw=''.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {
+                        "field": "T1",
+                        "spw": "0~15",
+                        "corrected_data": True,
+                        "pol_types": [],
+                    },
+                }
+            ],
+        )
+        _, e_nopol = self._call_preflight(ms, wd, field="T1", stokes="IQUV", spw="0~15", n_spw=16)
+        assert len(e_nopol) == 1
+        assert "spw=''" not in e_nopol[0]
+        assert "Kcross + Df + Xf" in e_nopol[0]
+
+    def test_aggregated_spw_amp_severity_and_selective_field_revocation(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "agg.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        monkeypatch.setattr(
+            tclean, "probe_target_fields", lambda _ms: (["CAL", "T1", "T2"], {1, 2}, None, None)
+        )
+        monkeypatch.setattr(
+            tclean,
+            "probe_field_observed_spws",
+            lambda _ms, _fids: {1: set(range(16)), 2: set(range(16))},
+        )
+
+        # 1. Disjoint spw_amp_severity(0~7) + spw_amp_severity(8~15) covers tclean(0~15)!
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1,T2", "spw": "0~15", "corrected_data": True},
+                },
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1", "spw": "0~7"},
+                },
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1", "spw": "8~15"},
+                },
+            ],
+        )
+        w_agg, e_agg = self._call_preflight(ms, wd, field="T1", spw="0~15", n_spw=16)
+        assert e_agg == []
+        assert not any("SPW provenance mismatch" in w for w in w_agg)
+
+        # 2. All-fields spw_amp_severity(field="", spw="0~15") followed by applycal(T1, spw="8~15")
+        #    revokes ONLY (T1, 8~15), leaving T2 fully verified and T1 0~7 verified!
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1,T2", "spw": "0~15", "corrected_data": True},
+                },
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "CORRECTED_DATA", "field": "", "spw": "0~15"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "spw": "8~15", "corrected_data": True},
+                },
+            ],
+        )
+        w_t2, e_t2 = self._call_preflight(ms, wd, field="T2", spw="0~15", n_spw=16)
+        assert e_t2 == []
+        assert not any("SPW provenance mismatch" in w for w in w_t2)
+
+        w_t1_all, _ = self._call_preflight(ms, wd, field="T1", spw="0~15", n_spw=16)
+        assert any("SPW provenance mismatch" in w and "8" in w for w in w_t1_all)
+
+        w_t1_low, _ = self._call_preflight(ms, wd, field="T1", spw="0~7", n_spw=16)
+        assert not any("SPW provenance mismatch" in w for w in w_t1_low)
+
+        # 3. Disjoint DATA-column spw_amp_severity checks aggregate without calling probe_target_fields.
+        def _no_probe(_ms):
+            raise AssertionError("probe_target_fields must not be called for datacolumn='data'")
+
+        monkeypatch.setattr(tclean, "probe_target_fields", _no_probe)
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "DATA", "field": "T1", "spw": "0~7"},
+                },
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "DATA", "field": "T1", "spw": "8~15"},
+                },
+            ],
+        )
+        w_data_ok, e_data_ok = self._call_preflight(
+            ms, wd, field="T1", spw="0~15", n_spw=16, datacolumn="data"
+        )
+        assert e_data_ok == []
+        assert not any("SPW provenance mismatch" in w for w in w_data_ok)
+
+        # Wildcard-all selections ('*:5~58', '0,*') warn when n_spw is None and checks are finite.
+        for wild_spw in ("*:5~58", "0,*"):
+            w_wild, e_wild = self._call_preflight(
+                ms, wd, field="T1", spw=wild_spw, n_spw=None, datacolumn="data"
+            )
+            assert e_wild == []
+            assert any("SPW provenance mismatch" in w for w in w_wild), wild_spw
+
+    def test_calibrator_only_and_t1_only_applycal_block_uncalibrated_target_on_real_ms(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "real_fields.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        monkeypatch.setattr(
+            tclean, "probe_target_fields", lambda _ms: (["CAL", "T1", "T2"], {1, 2}, None, None)
+        )
+        monkeypatch.setattr(
+            tclean,
+            "probe_field_observed_spws",
+            lambda _ms, _fids: {fid: set(range(16)) for fid in _fids},
+        )
+
+        # 1. Calibrator-only applycal -> imaging T1 with datacolumn='corrected' MUST HARD ERROR.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "CAL", "spw": "0~15", "corrected_data": True},
+                }
+            ],
+        )
+        _, e_cal_only = self._call_preflight(ms, wd, field="T1", spw="", n_spw=16)
+        assert len(e_cal_only) == 1
+        assert "T1" in e_cal_only[0] and "covered: none" in e_cal_only[0]
+        assert "Pass spw=''" not in e_cal_only[0]
+        assert "Run ms_applycal" in e_cal_only[0]
+
+        # Stokes IQUV on uncalibrated T1 emits both uncalibrated and un-pol-calibrated hard errors.
+        _, e_cal_only_pol = self._call_preflight(
+            ms, wd, field="T1", stokes="IQUV", spw="", n_spw=16
+        )
+        assert len(e_cal_only_pol) == 2
+
+        # 2. T1-only applycal -> imaging T2 or T1,T2 MUST HARD ERROR naming T2; T1 alone passes.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"field": "T1", "spw": "0~15", "corrected_data": True},
+                }
+            ],
+        )
+        _, e_t1 = self._call_preflight(ms, wd, field="T1", spw="", n_spw=16)
+        _, e_t2 = self._call_preflight(ms, wd, field="T2", spw="", n_spw=16)
+        _, e_both = self._call_preflight(ms, wd, field="T1,T2", spw="", n_spw=16)
+        assert e_t1 == []
+        assert len(e_t2) == 1 and "T2" in e_t2[0] and "covered: none" in e_t2[0]
+        assert len(e_both) == 1 and "T2" in e_both[0] and "covered: none" in e_both[0]
+
+        # 3. Empty MS field list (req_fids == set()) must NOT emit a malformed empty error.
+        monkeypatch.setattr(tclean, "probe_target_fields", lambda _ms: ([], set(), None, None))
+        _, e_empty_fields = self._call_preflight(ms, wd, field="", spw="", n_spw=16)
+        assert e_empty_fields == []
+
+    def test_explicit_spw_warns_on_zero_row_uncalibrated_spws_with_pol_dedup(
+        self, tmp_path, monkeypatch
+    ):
+        from ms_modify import tclean
+
+        ms = tmp_path / "setup_spws.ms"
+        ms.mkdir()
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        monkeypatch.setattr(
+            tclean, "probe_target_fields", lambda _ms: (["CAL", "T1"], {1}, None, None)
+        )
+        # SPWs 0,1 are 0-row setup SPWs on T1; T1 only has live rows in 2~9.
+        monkeypatch.setattr(
+            tclean, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(2, 10))}
+        )
+
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {
+                        "field": "T1",
+                        "spw": "2~9",
+                        "corrected_data": True,
+                        "pol_types": ["Kcross", "Df", "Xf"],
+                    },
+                },
+                {
+                    "stage": "spw_amp_severity",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T1", "spw": "2~9"},
+                },
+            ],
+        )
+
+        # spw="" and spw="2~9" produce zero errors and zero 0-row warnings.
+        w_all, e_all = self._call_preflight(ms, wd, field="T1", spw="", n_spw=16)
+        w_exact, e_exact = self._call_preflight(ms, wd, field="T1", spw="2~9", n_spw=16)
+        assert e_all == [] and w_all == []
+        assert e_exact == [] and w_exact == []
+
+        # Explicit spw="0~9" warns cleanly about 0-row uncalibrated SPWs 0~1 without erroring.
+        w_setup, e_setup = self._call_preflight(ms, wd, field="T1", spw="0~9", n_spw=16)
+        assert e_setup == []
+        unobs_warns = [w for w in w_setup if "0-row/unobserved" in w]
+        assert len(unobs_warns) == 1
+        assert "'0~1'" in unobs_warns[0] and "spw='2~9'" in unobs_warns[0]
+        assert not any("SPW provenance mismatch" in w for w in w_setup)
+
+        # Stokes IQUV when 0~1 are uncovered by BOTH calflag and pol emits ONE deduped warning.
+        w_iquv, e_iquv = self._call_preflight(
+            ms, wd, field="T1", stokes="IQUV", spw="0~9", n_spw=16
+        )
+        assert e_iquv == []
+        assert len([w for w in w_iquv if "0-row/unobserved" in w]) == 1
+
+        # Stokes IQUV when calflag covered 0~9 but pol covered only 2~9 emits the pol-only warning.
+        self._write_log(
+            wd,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {
+                        "field": "T1",
+                        "spw": "0~9",
+                        "corrected_data": True,
+                        "pol_types": [],
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "exists": True,
+                    "measurement": {
+                        "field": "T1",
+                        "spw": "2~9",
+                        "corrected_data": True,
+                        "pol_types": ["Kcross", "Df", "Xf"],
+                    },
+                },
+            ],
+        )
+        w_pol_only, e_pol_only = self._call_preflight(
+            ms, wd, field="T1", stokes="IQUV", spw="0~9", n_spw=16
+        )
+        assert e_pol_only == []
+        pol_unobs_warns = [w for w in w_pol_only if "full-polarization applycal coverage" in w]
+        assert len(pol_unobs_warns) == 1 and "'0~1'" in pol_unobs_warns[0]
+
+    def test_malformed_and_out_of_range_spw_errors_standalone_and_preserves_live_pid(
+        self, tmp_path, monkeypatch
+    ):
+        import contextlib
+
+        from ms_inspect.exceptions import ComputationError
+        from ms_modify import tclean
+
+        ms = tmp_path / "standalone.ms"
+        ms.mkdir()
+        (ms / "table.info").write_text("Type = Measurement Set\n")
+        wd = tmp_path / "work"
+        wd.mkdir()
+
+        # Standalone (no stage_log.jsonl): rejects reversed, out-of-range, and malformed syntax.
+        for bad_spw, n_spw_val, match in [
+            ("3~1", 16, "Reversed"),
+            ("99", 16, "out of range"),
+            ("99,*", 16, "out of range"),
+            ("0:5~58;1:5~58", 16, "multiple ':'"),
+            (":5~58", 16, "Missing SpW"),
+            ("!0", 16, "Negation"),
+            ("3~1", None, "Reversed"),
+            (":5~58", None, "Missing SpW"),
+        ]:
+            _, errs = self._call_preflight(ms, wd, spw=bad_spw, n_spw=n_spw_val)
+            assert any("Invalid spw selection" in e and match in e for e in errs), bad_spw
+
+        # Live-PID guard still runs even when spw is invalid.
+        (wd / "tclean_active.py.pid").write_text(f"{os.getpid()}\n")
+        _, errs_both = self._call_preflight(ms, wd, spw="3~1", n_spw=16)
+        assert any("Invalid spw selection" in e for e in errs_both)
+        assert any("Live tclean job detected" in e for e in errs_both)
+        (wd / "tclean_active.py.pid").unlink()
+
+        # End-to-end tclean.run() raises ComputationError on malformed/OOB spw without writing script.
+        @contextlib.contextmanager
+        def _fake_open_table(path, **_kw):
+            p = str(path)
+            if p.endswith("SPECTRAL_WINDOW"):
+
+                class _SpwTb:
+                    def nrows(self):
+                        return 4
+
+                    def getcell(self, _col, _sid):
+                        return [1.4e9, 1.5e9]
+
+                yield _SpwTb()
+            elif p == str(ms):
+
+                class _MainTb:
+                    def colnames(self):
+                        return ["DATA", "CORRECTED_DATA"]
+
+                yield _MainTb()
+            else:
+                raise OSError("not mocked")
+
+        monkeypatch.setattr(tclean, "open_table", _fake_open_table)
+        for bad_spw in ("3~1", "99"):
+            with pytest.raises(ComputationError, match="Invalid spw selection"):
+                tclean.run(
+                    str(ms),
+                    str(wd / "bad_spw_img"),
+                    field="0",
+                    spw=bad_spw,
+                    workdir=str(wd),
+                    execute=False,
+                )
+        assert not list(wd.glob("tclean_bad_spw_img*.py"))
+
+    def test_geometry_frequency_bounds_scoped_to_matched_field_observed_spws_casa_free(
+        self, tmp_path, monkeypatch
+    ):
+        import contextlib
+        import math
+
+        import numpy as np
+
+        from ms_modify import tclean
+
+        ms = tmp_path / "multiband.ms"
+        ms.mkdir()
+
+        # SPW 0 = 8.4-8.6 GHz (X-band setup, 0 rows on target)
+        # SPW 1 = 0.30-0.32 GHz (P-band setup, 0 rows on target)
+        # SPW 2 = 1.0-1.5 GHz, SPW 3 = 1.5-2.0 GHz (L-band science, observed on T1 & T2)
+        spw_freqs = [
+            np.array([8.4e9, 8.6e9]),
+            np.array([0.30e9, 0.32e9]),
+            np.array([1.0e9, 1.5e9]),
+            np.array([1.5e9, 2.0e9]),
+        ]
+        field_names = ["CAL", "T1", "T2"]
+        field_dirs = [
+            np.array([[math.radians(10.0)], [math.radians(20.0)]]),
+            np.array([[math.radians(150.0)], [math.radians(30.0)]]),
+            np.array([[math.radians(150.0)], [math.radians(30.5)]]),
+        ]
+        ant_pos = np.array([[0.0, 1000.0], [0.0, 0.0], [0.0, 0.0]])
+        ant_diam = np.array([25.0, 25.0])
+
+        @contextlib.contextmanager
+        def _fake_open_table(path, **_kw):
+            p = str(path)
+            if p.endswith("/FIELD"):
+
+                class _FieldTb:
+                    def nrows(self):
+                        return len(field_names)
+
+                    def getcol(self, _col):
+                        return field_names
+
+                    def getcell(self, _col, fid):
+                        return field_dirs[fid]
+
+                yield _FieldTb()
+            elif p.endswith("/SPECTRAL_WINDOW"):
+
+                class _SpwTb:
+                    def nrows(self):
+                        return len(spw_freqs)
+
+                    def getcell(self, _col, sid):
+                        return spw_freqs[sid]
+
+                yield _SpwTb()
+            elif p.endswith("/ANTENNA"):
+
+                class _AntTb:
+                    def nrows(self):
+                        return 2
+
+                    def colnames(self):
+                        return ["POSITION", "DISH_DIAMETER"]
+
+                    def getcol(self, col):
+                        return ant_pos if col == "POSITION" else ant_diam
+
+                yield _AntTb()
+            else:
+                raise OSError("unexpected table")
+
+        monkeypatch.setattr(tclean, "open_table", _fake_open_table)
+        monkeypatch.setattr(
+            tclean,
+            "probe_field_spws",
+            lambda _ms, fids: {fid: {2, 3} for fid in fids if fid in (1, 2)},
+        )
+
+        # 1. Nyquist check on T1 (spw="") uses L-band max_freq=2.0 GHz (beam ~ 30.9"),
+        #    NOT 8.6 GHz setup SPW 0 (beam ~ 7.2"): cell="10arcsec" (~3.1 px/beam) passes!
+        w_ok, e_ok, *_ = tclean._collect_ms_geometry_warnings(
+            ms_str=str(ms),
+            field="T1",
+            spw="",
+            gridder="standard",
+            phasecenter="",
+            cell="10arcsec",
+            imsize=[512, 512],
+        )
+        assert e_ok == []
+        assert not any("Nyquist" in w for w in w_ok)
+
+        # Coarse cell errors citing max_freq=2.000 GHz (not 8.600 GHz).
+        _, e_nyq, *_ = tclean._collect_ms_geometry_warnings(
+            ms_str=str(ms),
+            field="T1",
+            spw="",
+            gridder="standard",
+            phasecenter="",
+            cell="20arcsec",
+            imsize=[512, 512],
+        )
+        assert any("max_freq=2.000 GHz" in e and "8.600 GHz" not in e for e in e_nyq)
+
+        # 2. Mosaic FOV check on T1,T2 (spw="") uses L-band min_freq=1.0 GHz, NOT 0.30 GHz SPW 1!
+        _, e_fov, *_ = tclean._collect_ms_geometry_warnings(
+            ms_str=str(ms),
+            field="T1,T2",
+            spw="",
+            gridder="mosaic",
+            phasecenter="J2000 10h00m00.00s +30d15m00.0s",
+            cell="10arcsec",
+            imsize=[256, 256],
+        )
+        assert any("min_freq=1.000 GHz" in e and "0.300 GHz" not in e for e in e_fov)
+
+        # 3. Synthetic FIELD rows with 0 observed SPWs degrade cleanly to all MS SPW bounds.
+        monkeypatch.setattr(
+            tclean, "probe_field_spws", lambda _ms, fids: {fid: set() for fid in fids}
+        )
+        _, e_fallback, *_ = tclean._collect_ms_geometry_warnings(
+            ms_str=str(ms),
+            field="T1",
+            spw="",
+            gridder="standard",
+            phasecenter="",
+            cell="10arcsec",
+            imsize=[512, 512],
+        )
+        assert any("max_freq=8.600 GHz" in e for e in e_fallback)

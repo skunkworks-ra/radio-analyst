@@ -408,12 +408,14 @@ def _normalize_casa_sel(value: str) -> str:
         return value
     import ast
 
-    try:
-        parsed = ast.literal_eval(value)
-        if isinstance(parsed, (list, tuple)):
-            return ",".join(str(x) for x in parsed)
-    except (ValueError, SyntaxError):
-        pass
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] in "[(" and stripped[-1] in "])":
+        try:
+            parsed = ast.literal_eval(stripped)
+            if isinstance(parsed, (list, tuple)):
+                return ",".join(str(x).strip() for x in parsed)
+        except (ValueError, SyntaxError):
+            pass
     return value
 
 
@@ -438,30 +440,43 @@ def normalize_spw_sel(value: str) -> str:
     """
     Normalize a CASA SPW selection string.
 
-    Two normalizations are applied in order:
+    Normalizations applied in order:
 
-    1. Python list/tuple repr → comma-separated string.
+    1. Python list/tuple repr → comma-separated string (stripping outer and
+       per-element whitespace).
        "[0, 1]" or "['0:5~58', '1']" → "0,1" or "0:5~58,1"
 
-    2. Bare semicolon-separated SPW list → comma-separated.
-       "0;1;2" → "0,1,2"
-       Only applied when no ":" precedes a ";" — colon indicates a channel-range
-       spec ("0:5~10;20~30") where the semicolon must be preserved.
+    2. Strip leading/trailing whitespace and whitespace around comma-separated
+       tokens ("   " → "", " 0 , 1 " → "0,1").
 
-    Channel-range and channel-selection syntax is passed through unchanged:
-        "0:5~58"        → "0:5~58"
-        "0:5~10;20~30"  → "0:5~10;20~30"
-        ""              → ""
+    3. Bare semicolon-separated SPW tokens → comma-separated.
+       "0;1;2" → "0,1,2"
+       Applied per comma-delimited token only when the token contains ";" and
+       no ":" — colon indicates a channel-range spec ("0:5~10;20~30") where
+       semicolons must be preserved. Malformed mixed tokens such as
+       "0:5~58;1:5~58" or "0;1:5~58" are left intact so downstream parsers
+       reject them explicitly rather than guessing.
 
     Examples:
-        "[0]"          → "0"
-        "[0, 1]"       → "0,1"
-        "0;1;2"        → "0,1,2"
-        "0:5~10;20~30" → "0:5~10;20~30"  (channel ranges preserved)
-        "0:5~58,1"     → "0:5~58,1"
+        "   "               → ""
+        " 0 , 1 "           → "0,1"
+        "[0]"               → "0"
+        "[0, 1]"            → "0,1"
+        "0;1;2"             → "0,1,2"
+        "0:5~10;20~30"      → "0:5~10;20~30"
+        "0:5~10;20~30, 1;2" → "0:5~10;20~30,1,2"
+        "0:5~58,1"          → "0:5~58,1"
     """
-    value = _normalize_casa_sel(value)
-    # Normalize bare semicolons that are SPW separators (no preceding colon)
-    if ";" in value and ":" not in value:
-        value = ",".join(part.strip() for part in value.split(";"))
-    return value
+    if not value:
+        return ""
+    value = _normalize_casa_sel(value).strip()
+    if not value:
+        return ""
+    out_parts: list[str] = []
+    for raw_part in value.split(","):
+        tok = raw_part.strip()
+        if ";" in tok and ":" not in tok:
+            out_parts.extend(sub.strip() for sub in tok.split(";"))
+        else:
+            out_parts.append(tok)
+    return ",".join(out_parts)

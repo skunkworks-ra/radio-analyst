@@ -147,6 +147,10 @@ class ShadowingInput(BaseModel):
 class PolCalConditionsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     ms_path: str = Field(..., description="MS path.", min_length=1)
+    spw: str = Field(
+        default="",
+        description="Whole-SpW CASA selection ('' = all; ':' rejected).",
+    )
 
 
 class RefAntInput(BaseModel):
@@ -154,10 +158,11 @@ class RefAntInput(BaseModel):
     ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         default="",
-        description=(
-            "CASA field selection string for the flagging heuristic "
-            "(e.g. '3C147'). Empty string = all fields."
-        ),
+        description="CASA field selection for flagging heuristic ('' = all).",
+    )
+    spw: str = Field(
+        default="",
+        description="CASA SpW selection for flagging heuristic ('' = all).",
     )
     use_geometry: bool = Field(
         default=True,
@@ -294,7 +299,7 @@ class VerifyPriorcalsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     ms_path: str = Field(
         ...,
-        description="Path to the MS (provenance and OBSERVATION.TELESCOPE_NAME resolution).",
+        description="MS path (provenance and telescope resolution).",
         min_length=1,
     )
     workdir: str = Field(
@@ -304,10 +309,7 @@ class VerifyPriorcalsInput(BaseModel):
     )
     table_names: list[str] = Field(
         default_factory=list,
-        description=(
-            "Specific table filenames to check (default: all four standard tables). "
-            "Example: ['gain_curves.gc', 'opacities.opac']"
-        ),
+        description="Table filenames to check (default: all four standard tables).",
     )
 
 
@@ -349,6 +351,10 @@ class CorrectedStatsInput(BaseModel):
         default="",
         description="CASA field-name selection (comma-separated) or '' for all fields.",
     )
+    spw: str = Field(
+        default="",
+        description="CASA SpW or inclusive ':c0~c1' selection ('' = all); cannot combine ':' with chan_start/chan_end.",
+    )
     chan_start: int | None = Field(
         default=None, description="First channel to include (default 0). Use to drop band edges."
     )
@@ -375,27 +381,27 @@ class VerifyModelInput(BaseModel):
         default="",
         description="CASA field-name selection (comma-separated) or '' for all fields.",
     )
+    spw: str = Field(
+        default="",
+        description="Whole-SpW CASA selection ('' = all; ':' rejected).",
+    )
     polcal_fields: str = Field(
         default="",
-        description=(
-            "Field names expected to carry a POLARIZED model (pol-angle cals set via "
-            "ms_setjy_polcal). Only these get the cross-hand polarization-presence "
-            "check; Stokes-I flux/phase cals are never flagged for missing polarization."
-        ),
+        description="Fields expected to carry a polarized model (ms_setjy_polcal); checked for cross-hands.",
     )
     default_amp_tol: float = Field(
         default=1e-5,
-        description="|par_amp - 1.0| <= this AND flat phase AND zero amp spread => MODEL=1 Jy default (default 1e-5).",
+        description="|par_amp - 1| tol for 1 Jy default check (default 1e-5).",
         ge=0.0,
     )
     default_phase_rms_deg: float = Field(
         default=1e-3,
-        description="Phase RMS <= this (deg) counts as flat for the default check (default 1e-3).",
+        description="Flat-phase RMS tol in deg for default check (default 1e-3).",
         ge=0.0,
     )
     default_amp_std_tol: float = Field(
         default=1e-5,
-        description="Parallel-hand amp std <= this counts as zero spread for the default check (default 1e-5).",
+        description="Parallel-hand amp std tol for default check (default 1e-5).",
         ge=0.0,
     )
     plausible_min_jy: float = Field(
@@ -565,11 +571,8 @@ class CalsolStatsInput(BaseModel):
     verbosity: str = Field(
         default="compact",
         description=(
-            "'compact' (default) returns per-antenna scalar summaries (averaged over "
-            "spw/field, with signed max-abs phase_mean_deg and delay_ns) plus outliers -- "
-            "sufficient for gate decisions. 'full' returns the complete [n_ant, n_spw, n_field] "
-            "matrices inline (large). Full detail is always written to the NPZ sidecar regardless "
-            "and is queryable via ms_calsol_stats_detail."
+            "'compact' (default, per-antenna summaries + outliers) or 'full' "
+            "(inline matrices). Full detail always written to NPZ sidecar."
         ),
     )
     workdir: str = Field(
@@ -794,8 +797,9 @@ async def ms_scan_intent_summary(params: MSPathInput) -> ToolResult:
 @mcp.tool(
     name="ms_spectral_window_list",
     description=(
-        "Per-SpW frequency, spw_name, channel count, bandwidth, correlations, band name. "
-        "Emits suggested.center_channels_string, wide_channels_string, and ALMA science_spw_selection."
+        "Per-SpW frequency, spw_name, n_channels, bandwidth, correlations, band_name, "
+        "has_data. Emits active-SpW suggested.all_spw_string, center/wide_channels_string, "
+        "ALMA science_spw_selection."
     ),
     annotations={
         "title": "Spectral Window List",
@@ -1091,9 +1095,9 @@ async def ms_antenna_flag_fraction(params: AntennaFlagFractionInput) -> ToolResu
 @mcp.tool(
     name="ms_refant",
     description=(
-        "Ranked reference antenna list combining geometry (distance_from_centre_m, "
-        "max_distance_m) and flagging heuristics (null score when disabled/unavailable; "
-        "refant=None/UNAVAILABLE when unscored or empty)."
+        "Ranked refant list combining geometry (distance_from_centre_m, max_distance_m) "
+        "and field/spw flagging heuristics (null score when disabled/unavailable; "
+        "refant=None/UNAVAILABLE when unscored/empty)."
     ),
     annotations={
         "title": "Reference Antenna Selection",
@@ -1122,6 +1126,7 @@ async def ms_refant(params: RefAntInput) -> ToolResult:
     Args:
         params.ms_path:      Path to the Measurement Set.
         params.field:        CASA field selection for flagging heuristic (default = all fields).
+        params.spw:          CASA SpW selection for flagging heuristic (default = all SpWs).
         params.use_geometry: Include geometry score (default True).
         params.use_flagging: Include flagging score (default True).
 
@@ -1135,6 +1140,7 @@ async def ms_refant(params: RefAntInput) -> ToolResult:
         params.field,
         params.use_geometry,
         params.use_flagging,
+        spw=params.spw,
     )
 
 
@@ -1313,9 +1319,9 @@ async def ms_flag_summary(params: FlagSummaryInput) -> ToolResult:
 @mcp.tool(
     name="ms_pol_cal_conditions",
     description=(
-        "Polarisation-calibration conditions: observed pol calibrators at active-DDID "
-        "band_centre_ghz, spin-2 (mod-180 deg) PA spread per field (0.0 deg on "
-        "equatorial mounts) with mount flags, and PA reference levels. Measures only."
+        "Polarisation-cal conditions (optional whole-SpW filter): pol calibrators "
+        "at active-DDID band_centre_ghz, spin-2 (mod-180 deg) PA spread per field "
+        "(0.0 deg equatorial) with mount flags, PA reference levels. Measures only."
     ),
     annotations={
         "title": "Polarisation Calibration Conditions",
@@ -1343,9 +1349,10 @@ async def ms_pol_cal_conditions(params: PolCalConditionsInput) -> ToolResult:
 
     Args:
         params.ms_path: Path to the Measurement Set.
+        params.spw:     Whole-SpW CASA selection ('' = all; ':' rejected).
 
     Returns:
-        JSON with band_centre_ghz, pol_angle_calibrator (source, frac_pol_pct,
+        JSON with spw, band_centre_ghz, pol_angle_calibrator (source, frac_pol_pct,
         pol_angle_deg, stable_pa, variability_warning), leakage_calibrator
         (effective_role_at_band, pa_spread_deg, pa_spread_note, n_calibrator_scans),
         leakage_cal_candidates ranked by spin-2 PA spread, recommended_df_poltype
@@ -1354,6 +1361,7 @@ async def ms_pol_cal_conditions(params: PolCalConditionsInput) -> ToolResult:
     return await _run_tool(
         pol_cal_conditions.run,
         params.ms_path,
+        spw=params.spw,
     )
 
 
@@ -1438,9 +1446,9 @@ async def ms_verify_priorcals(params: VerifyPriorcalsInput) -> ToolResult:
 @mcp.tool(
     name="ms_corrected_stats",
     description=(
-        "Per-field parallel-hand amplitude (median/robust std/p95) and phase RMS "
-        "over [chan_start:chan_end], honoring FLAG_ROW per DATA_DESC_ID. Reports "
-        "empty_fields and fields_not_measured. Measures only."
+        "Per-field parallel-hand amp (median/std/p95) and phase RMS over spw or "
+        "[chan_start:chan_end], honoring FLAG_ROW per DDID. Reports spws_measured, "
+        "empty_fields, fields_not_measured. Measures only."
     ),
     annotations={
         "title": "Corrected Data Statistics",
@@ -1455,22 +1463,23 @@ async def ms_corrected_stats(params: CorrectedStatsInput) -> ToolResult:
     Per-field amplitude/phase stats of a visibility column on parallel hands.
 
     Queries per DATA_DESC_ID (safe on mixed-correlation and mixed-channel MSs)
-    and honors FLAG_ROW alongside FLAG. Pass chan_start/chan_end to exclude band
-    edges. Under field='', zero-row setup fields are surfaced in empty_fields
-    without downgrading completeness; missing or empty explicit fields appear in
-    fields_not_measured.
+    and honors FLAG_ROW alongside FLAG. Pass spw (whole-SpW or per-SpW inclusive
+    ':c0~c1') or chan_start/chan_end to exclude band edges. Under field='',
+    zero-row setup fields are surfaced in empty_fields without downgrading
+    completeness; missing or empty explicit fields appear in fields_not_measured.
 
     Args:
         params.ms_path:    Path to the MS.
         params.field:      CASA field-name selection or '' for all.
+        params.spw:        CASA SpW or per-SpW inclusive ':c0~c1' selection.
         params.chan_start: First channel (default 0); use to drop band edges.
         params.chan_end:   One past the last channel (default n_chan).
         params.datacolumn: 'CORRECTED_DATA' (default), 'DATA', or 'MODEL_DATA'.
         params.max_rows:   Per-field row cap (default 500 000).
 
     Returns:
-        JSON with per_field amp_median, amp_robust_std, amp_p95, phase_rms_deg,
-        plus optional empty_fields and fields_not_measured.
+        JSON with spw, spws_measured, per_field amp_median, amp_robust_std,
+        amp_p95, phase_rms_deg, plus optional empty_fields and fields_not_measured.
     """
     return await _run_tool(
         corrected_stats.run,
@@ -1480,15 +1489,16 @@ async def ms_corrected_stats(params: CorrectedStatsInput) -> ToolResult:
         params.chan_end,
         params.datacolumn,
         params.max_rows,
+        spw=params.spw,
     )
 
 
 @mcp.tool(
     name="ms_verify_model",
     description=(
-        "Per-field MODEL_DATA probe (usescratch=True): flags 1 Jy default (tight "
-        "amp/phase/par_amp_std + zero cross-hands), out-of-band amp, and missing or "
-        "partial-band polarization on polcal_fields (unpolarized_spws). Measures only."
+        "Per-field MODEL_DATA probe (usescratch=True; whole-SpW filter): flags 1 Jy "
+        "default (amp/phase/par_amp_std, zero cross-hands), out-of-band amp, "
+        "missing/partial-band pol on polcal_fields (unpolarized_spws). Measures only."
     ),
     annotations={
         "title": "Verify MODEL_DATA",
@@ -1510,6 +1520,7 @@ async def ms_verify_model(params: VerifyModelInput) -> ToolResult:
     Args:
         params.ms_path:               Path to the MS (MODEL_DATA / usescratch=True).
         params.field:                 CASA field-name selection or '' for all.
+        params.spw:                   Whole-SpW CASA selection ('' = all; ':' rejected).
         params.polcal_fields:         Fields expected to carry a polarized model.
         params.default_amp_tol:       |par_amp - 1.0| tolerance (default 1e-5).
         params.default_phase_rms_deg: Phase RMS tolerance in deg (default 1e-3).
@@ -1519,7 +1530,7 @@ async def ms_verify_model(params: VerifyModelInput) -> ToolResult:
         params.max_rows:              Per-field row cap (default 200 000).
 
     Returns:
-        JSON with per_field par_amp, par_amp_std, par_phase_rms_deg, cross_amp,
+        JSON with spw, per_field par_amp, par_amp_std, par_phase_rms_deg, cross_amp,
         crosshand_ratio, n_spws_checked, unpolarized_spws, and status flagged
         COMPLETE / SUSPECT / UNAVAILABLE, plus thresholds.
     """
@@ -1535,6 +1546,7 @@ async def ms_verify_model(params: VerifyModelInput) -> ToolResult:
         params.crosshand_ratio_thresh,
         params.max_rows,
         default_amp_std_tol=params.default_amp_std_tol,
+        spw=params.spw,
     )
 
 

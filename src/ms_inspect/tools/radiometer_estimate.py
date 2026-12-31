@@ -27,10 +27,15 @@ from ms_inspect.util.formatting import (
 )
 from ms_inspect.util.formatting import (
     normalize_field_sel,
-    normalize_spw_sel,
     response_envelope,
 )
-from ms_inspect.util.selection import match_field_names, parallel_corr_by_ddid
+from ms_inspect.util.selection import (
+    match_field_names,
+    parallel_corr_by_ddid,
+)
+from ms_inspect.util.selection import (
+    parse_spw_selection as _parse_spw_selection,
+)
 from ms_inspect.util.telescope import TelescopeProfile, resolve_telescope
 
 TOOL_NAME = "ms_radiometer_estimate"
@@ -47,31 +52,18 @@ _BRIGGS_ANCHORS = (
 
 
 def parse_spw_selection(spw_sel: str, n_spw: int) -> list[int]:
-    """Resolve a CASA SpW id/range string ('', '0~7', '0,2,4~6') against [0, n_spw)."""
-    sel = normalize_spw_sel(spw_sel)
-    if not sel:
-        return list(range(n_spw))
-    ids: set[int] = set()
-    for raw in sel.split(","):
-        tok = raw.strip().split(":", 1)[0].strip()
-        if not tok:
-            continue
-        if tok.isdigit():
-            val = int(tok)
-            if val >= n_spw:
-                raise ValueError(f"SpW {val} out of range (n_spw={n_spw})")
-            ids.add(val)
-        elif "~" in tok and all(p.strip().isdigit() for p in tok.split("~", 1)):
-            lo, hi = (int(p.strip()) for p in tok.split("~", 1))
-            matched = [s for s in range(lo, hi + 1) if s < n_spw]
-            if not matched:
-                raise ValueError(f"SpW range {tok!r} out of range (n_spw={n_spw})")
-            ids.update(matched)
-        else:
-            raise ValueError(f"Unsupported SpW token {raw!r}")
-    if not ids:
-        raise ValueError(f"SpW selection {spw_sel!r} matched no spectral windows")
-    return sorted(ids)
+    """Resolve a CASA SpW id/range string ('', '*', '0~7', '0,2,4~6') against [0, n_spw).
+
+    Thin compatibility shim onto ms_inspect.util.selection.parse_spw_selection
+    with channels='strip' so callers that accept ':chan' selections keep working.
+    """
+    return _parse_spw_selection(
+        spw_sel,
+        n_spw,
+        channels="strip",
+        allow_wildcard=True,
+        strict_bounds=True,
+    )
 
 
 def resolve_weighting_factor(weighting: str, robust: float) -> tuple[float, str, str | None]:

@@ -136,13 +136,32 @@ class TestValidate:
         assert {"field", "standard", "model", "fluxdensity"} <= debug_mode.protected("setjy")
 
     def test_mstransform_reindex_and_paths_protected(self):
-        assert {"vis", "outputvis", "reindex"} <= debug_mode.protected("mstransform")
+        assert {"vis", "outputvis", "reindex", "spw"} <= debug_mode.protected("mstransform")
 
-    def test_mstransform_reindex_rejected_by_validate(self):
+    @pytest.mark.parametrize("param,value", [("reindex", True), ("spw", "0:5~58")])
+    def test_mstransform_reindex_and_spw_rejected_by_validate(self, param, value):
         with pytest.raises(ComputationError, match="may not override"):
-            debug_mode.validate(
-                True, {"mstransform": {"reindex": True}}, ("flagdata", "mstransform")
-            )
+            debug_mode.validate(True, {"mstransform": {param: value}}, ("flagdata", "mstransform"))
+
+    @pytest.mark.parametrize(
+        "param,value",
+        [
+            ("spw", "0~15"),
+            ("field", "0"),
+            ("datacolumn", "data"),
+            ("stokes", "IQUV"),
+        ],
+    )
+    def test_tclean_preflight_keys_protected_and_rejected_by_validate(self, param, value):
+        assert param in debug_mode.protected("tclean")
+        with pytest.raises(ComputationError, match="may not override"):
+            debug_mode.validate(True, {"tclean": {param: value}}, ("tclean",))
+
+    @pytest.mark.parametrize("task", ["applycal", "polcal"])
+    def test_applycal_and_polcal_spw_protected_and_rejected_by_validate(self, task):
+        assert "spw" in debug_mode.protected(task)
+        with pytest.raises(ComputationError, match="may not override"):
+            debug_mode.validate(True, {task: {"spw": "0"}}, (task,))
 
 
 class TestWrapAndInject:

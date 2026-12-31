@@ -43,7 +43,7 @@ import math
 import numpy as np
 
 from ms_inspect.util.casa_context import open_table, validate_ms_path
-from ms_inspect.util.formatting import response_envelope
+from ms_inspect.util.formatting import normalize_spw_sel, response_envelope
 
 TOOL_NAME = "ms_refant"
 
@@ -182,6 +182,7 @@ def run(
     field: str = "",
     use_geometry: bool = True,
     use_flagging: bool = True,
+    spw: str = "",
 ) -> dict:
     """
     Select the best reference antenna from the MS.
@@ -192,6 +193,8 @@ def run(
                       Empty string = all fields.
         use_geometry: Score by distance from array centre.
         use_flagging: Score by unflagged data fraction.
+        spw:          CASA SpW selection string for flagging heuristic
+                      (empty string = all SpWs; ':chan' allowed).
 
     Returns:
         Standard response envelope with 'refant', 'refant_list', and
@@ -199,6 +202,7 @@ def run(
     """
     from ms_inspect.util.formatting import field as fmt_field  # avoid name clash
 
+    spw = normalize_spw_sel(spw).strip()
     p = validate_ms_path(ms_path)
     ms_str = str(p)
     casa_calls: list[str] = []
@@ -262,11 +266,15 @@ def run(
             )
             if field:
                 flagdata_kwargs["field"] = field
+            if spw:
+                flagdata_kwargs["spw"] = spw
 
             summary = flagdata(**flagdata_kwargs)
             field_sel_str = field if field else "<all fields>"
+            spw_sel_str = spw if spw else "<all spws>"
             casa_calls.append(
-                f"casatasks.flagdata(vis=..., mode='summary', field='{field_sel_str}')"
+                f"casatasks.flagdata(vis=..., mode='summary', "
+                f"field='{field_sel_str}', spw='{spw_sel_str}')"
             )
             ant_summary = summary.get("antenna") if isinstance(summary, dict) else None
             has_antenna_stats = isinstance(ant_summary, dict) and any(
@@ -275,9 +283,10 @@ def run(
                 for name in ant_names
             )
             if not has_antenna_stats:
+                spw_note = f", spw='{spw}'" if spw else ""
                 warnings.append(
                     f"flagdata(mode='summary') returned no per-antenna statistics for "
-                    f"field='{field_sel_str}'. {fallback_msg}"
+                    f"field='{field_sel_str}'{spw_note}. {fallback_msg}"
                 )
                 use_flagging = False
             else:
@@ -360,6 +369,7 @@ def run(
         "use_geometry": use_geometry,
         "use_flagging": use_flagging,
         "field_selection": field if field else "<all fields>",
+        "spw": spw,
         "ranked": ranked,
     }
 

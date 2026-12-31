@@ -312,7 +312,15 @@ def run(
 
     from ms_inspect.util.spw_coverage import check_spw_coverage
 
-    warnings.extend(check_spw_coverage(ms_str, field, spw, target_fields))
+    warnings.extend(
+        check_spw_coverage(
+            ms_str,
+            field,
+            spw,
+            target_fields,
+            require_cross_hands=((gaintype or "").strip().upper() == "KCROSS"),
+        )
+    )
 
     raw_by_field = uvrange_by_field or {}
     solves = _solves(field, uvrange, raw_by_field, ms_path=ms_path)
@@ -343,7 +351,7 @@ def run(
 
         raise ComputationError(
             f"spwmap length ({len(spwmap)}) must match gaintable length ({len(gaintable)}). "
-            "Pass a per-table list-of-lists, e.g. [[], [0,0,0,0]].",
+            "Pass a per-table list-of-lists, e.g. [[], [solved_spw] * n_spw_total].",
             ms_path=ms_path,
         )
 

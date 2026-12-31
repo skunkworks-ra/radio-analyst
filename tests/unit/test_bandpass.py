@@ -235,3 +235,63 @@ class TestUvrangeExecuteParityAndScriptSafetyCasaFree:
         capsys.readouterr()
         exec(code, {"__name__": "__main__"})
         assert f"Done. Caltable written to: {caltable}" in capsys.readouterr().out
+
+
+class TestWholeSpwValidationCasaFree:
+    @pytest.mark.parametrize(
+        ("bad_spw", "match"),
+        [
+            ("0:5~58", r"spw='0'"),
+            ("0:5~58,1:10~20", r"spw='0~1'"),
+            ("*:5~58", r"spw=''"),
+            ("3~1", r"Reversed"),
+            ("0:5~58;1:5~58", r"multiple ':'"),
+            ("!0", r"Negation"),
+        ],
+    )
+    def test_rejects_chan_and_malformed_spw_without_writing_script(self, tmp_path, bad_spw, match):
+        from ms_inspect.exceptions import ComputationError
+
+        ms = _make_stub_ms(tmp_path)
+        workdir = _make_workdir(tmp_path)
+        caltable = workdir / "bp.B"
+
+        with pytest.raises(ComputationError, match=match):
+            run(str(ms), "3C147", bad_spw, str(caltable), str(workdir), execute=False)
+        assert not (workdir / "bandpass_bp_B.py").exists()
+
+    def test_validates_bounds_against_spectral_window_and_allows_valid_whole_spw(
+        self, tmp_path, monkeypatch
+    ):
+        import contextlib
+
+        import ms_modify.bandpass as bp_mod
+        from ms_inspect.exceptions import ComputationError
+
+        ms = _make_stub_ms(tmp_path)
+        workdir = _make_workdir(tmp_path)
+        caltable = workdir / "bp.B"
+
+        @contextlib.contextmanager
+        def _fake_open_table(path, **_kw):
+            if str(path).endswith("SPECTRAL_WINDOW"):
+
+                class _Tb:
+                    def nrows(self):
+                        return 2
+
+                yield _Tb()
+            else:
+                raise OSError("unreadable")
+
+        monkeypatch.setattr(bp_mod, "open_table", _fake_open_table)
+
+        for oob in ("2", "0~2", "99,*"):
+            with pytest.raises(ComputationError, match="out of range"):
+                run(str(ms), "3C147", oob, str(caltable), str(workdir), execute=False)
+        assert not (workdir / "bandpass_bp_B.py").exists()
+
+        for good in ("", "*", "0", "0~1", "0,1"):
+            res = run(str(ms), "3C147", good, str(caltable), str(workdir), execute=False)
+            assert res["status"] == "ok"
+            assert res["data"]["spw"] == good

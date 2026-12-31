@@ -38,16 +38,32 @@ from ms_inspect.util.formatting import (
     response_envelope,
 )
 from ms_inspect.util.logs import write_script
-from ms_inspect.util.selection import match_field_names
+from ms_inspect.util.selection import (
+    format_spw_ranges,
+    match_field_names,
+    parse_spw_ids_unbounded,
+    parse_spw_selection,
+)
 from ms_inspect.util.stage_log import read_stage_log, record_stage
 from ms_inspect.util.workflow_state import (
+    POSTCAL_STAGES,
+    SpwCoverage,
+    active_applycal_coverage,
     applycal_succeeded,
+    build_synthetic_field_names,
     entry_measurement,
     entry_same_ms,
+    entry_spw_sel,
+    evaluate_spw_coverage,
+    fields_covered,
     flagmanager_restore_kind,
     is_calflag_apply,
+    parse_entry_spws,
+    probe_field_observed_spws,
+    probe_field_spws,
     probe_target_fields,
     target_postcal_checked,
+    verified_spw_amp_severity_coverage,
 )
 from ms_modify import debug_mode
 from ms_modify.exceptions import TcleanFailedError
@@ -544,12 +560,13 @@ def _cube_freq_bounds_hz(
 
 def _parse_spw_ids(spw_sel: str, n_spw: int) -> list[int]:
     """Resolve a CASA SPW selection string to sorted integer SPW IDs in [0, n_spw)."""
-    sel = normalize_spw_sel(spw_sel).strip()
-    if not sel or sel == "*":
-        return list(range(n_spw))
-    from ms_inspect.tools.radiometer_estimate import parse_spw_selection
-
-    return parse_spw_selection(sel, n_spw)
+    return parse_spw_selection(
+        spw_sel,
+        n_spw,
+        channels="strip",
+        allow_wildcard=True,
+        strict_bounds=True,
+    )
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -603,6 +620,7 @@ def _collect_param_warnings(
     ms_str: str,
     n_spw: int | None = None,
     datacolumn: str = "corrected",
+    field_names: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Pure parameter, outlierfile, stage_log, and live-PID preflight checks.
 
@@ -731,8 +749,21 @@ def _collect_param_warnings(
             "'<name>_mtmfs_r1' with mask '<name>_r1.mask')."
         )
 
-    # Preflight warning: stage_log.jsonl target spectrum check + SPW provenance check.
-    expected_col = "CORRECTED_DATA" if datacolumn == "corrected" else "DATA"
+    # Validate explicit SpW syntax/bounds upfront (including standalone runs
+    # without stage_log.jsonl) rather than silently falling back to all SpWs.
+    spw_syntax_ok = True
+    if spw:
+        try:
+            if n_spw is not None:
+                _parse_spw_ids(spw, n_spw)
+            else:
+                parse_spw_ids_unbounded(spw, channels="strip", allow_wildcard=True)
+        except ValueError as exc:
+            spw_syntax_ok = False
+            errors.append(f"Invalid spw selection {spw!r}: {exc}")
+
+    # Preflight stage_log checks: partial-SPW / full-pol hard errors, target spectrum
+    # check warning, and aggregated post-applycal spw_amp_severity SPW provenance.
     try:
         entries = read_stage_log(workdir_path)
         ms_resolved: Path | None = Path(ms_str).expanduser().resolve()
@@ -740,7 +771,7 @@ def _collect_param_warnings(
         entries = []
         ms_resolved = None
 
-    if entries and ms_resolved is not None:
+    if entries and ms_resolved is not None and spw_syntax_ok:
         has_active_ms_applycal = False
         for entry in entries:
             if flagmanager_restore_kind(entry, ms_resolved) == "applycal":
@@ -752,16 +783,247 @@ def _collect_param_warnings(
             ):
                 has_active_ms_applycal = True
 
+        req_spw_valid, req_spw_ids = parse_entry_spws(spw, allow_channels=True)
+        if not req_spw_valid:
+            req_spw_ids = None
+
+        real_names: list[str] | None = field_names
+        obs_spws_known: dict[int, set[int]] = {}
+
         if datacolumn == "corrected" and has_active_ms_applycal:
             names, target_ids, probe_err, _note = probe_target_fields(ms_str)
+            if names is not None:
+                real_names = names
+
+            if real_names is not None:
+                resolve_names = real_names
+                used_synthetic_names = False
+            else:
+                apply_field_sels = [field] + [
+                    entry_measurement(e).get("field")
+                    for e in entries
+                    if applycal_succeeded(e) and entry_same_ms(e, ms_resolved)
+                ]
+                resolve_names = build_synthetic_field_names(apply_field_sels)
+                used_synthetic_names = True
+
+            apply_state = active_applycal_coverage(entries, ms_resolved, resolve_names)
+            req_fids = fields_covered(field, resolve_names)
+            obs_spws_for_req: dict[int, set[int]] | None = None
+
+            if req_fids and (
+                not used_synthetic_names or bool(apply_state.ever_calflag_fields & req_fids)
+            ):
+                needs_pol = bool(set(stokes.upper()) & {"Q", "U", "V"})
+                all_unrevoked = all(
+                    apply_state.calflag_by_field.get(fid, SpwCoverage.empty()).is_all_unrevoked()
+                    and (
+                        not needs_pol
+                        or apply_state.pol_by_field.get(fid, SpwCoverage.empty()).is_all_unrevoked()
+                    )
+                    for fid in req_fids
+                )
+                if not all_unrevoked and not used_synthetic_names:
+                    obs_spws_for_req = probe_field_observed_spws(ms_str, req_fids)
+                    if obs_spws_for_req is not None:
+                        obs_spws_known.update(obs_spws_for_req)
+
+                def _suggest_covered_spw(cov_by_field: dict[int, SpwCoverage]) -> str | None:
+                    common: set[int] | None = None
+                    for fid in sorted(req_fids):
+                        cov = cov_by_field.get(fid, SpwCoverage.empty())
+                        if obs_spws_for_req is not None and fid in obs_spws_for_req:
+                            obs = obs_spws_for_req[fid]
+                            eff = obs if req_spw_ids is None else (obs & req_spw_ids)
+                            cov_set: set[int] | None = eff - cov.uncovered(eff)
+                        elif req_spw_ids is not None:
+                            cov_set = req_spw_ids - cov.uncovered(req_spw_ids)
+                        elif n_spw is not None and n_spw > 0:
+                            all_ms = set(range(n_spw))
+                            cov_set = all_ms - cov.uncovered(all_ms)
+                        else:
+                            cov_set = set(cov.spws) if (not cov.all_spws and cov.spws) else None
+                        if cov_set is None:
+                            return None
+                        common = cov_set if common is None else (common & cov_set)
+                    return format_spw_ranges(common) if common else None
+
+                def _describe_uncovered(
+                    cov_by_field: dict[int, SpwCoverage],
+                    uncovered_by_field: dict[int, set[int] | None],
+                ) -> str:
+                    parts: list[str] = []
+                    for fid, missing in uncovered_by_field.items():
+                        fname = (
+                            resolve_names[fid]
+                            if (not used_synthetic_names and fid < len(resolve_names))
+                            else (
+                                field
+                                if used_synthetic_names and resolve_names[fid] == "__all__"
+                                else resolve_names[fid]
+                                if fid < len(resolve_names)
+                                else str(fid)
+                            )
+                        )
+                        cov = cov_by_field.get(fid, SpwCoverage.empty())
+                        if missing is not None:
+                            parts.append(
+                                f"field {fname!r}: uncovered '{format_spw_ranges(missing)}' "
+                                f"(covered: {cov.format_covered()})"
+                            )
+                        elif cov.is_empty():
+                            parts.append(f"field {fname!r}: uncovered all SpWs (covered: none)")
+                        else:
+                            parts.append(
+                                f"field {fname!r}: uncovered SpWs outside '{cov.format_covered()}' "
+                                f"(covered: '{cov.format_covered()}')"
+                            )
+                    return "; ".join(parts)
+
+                calflag_ok, calflag_uncovered = evaluate_spw_coverage(
+                    apply_state.calflag_by_field,
+                    req_fids,
+                    obs_spws_for_req,
+                    required_spws=req_spw_ids,
+                    n_spw=n_spw,
+                    require_applied_when_empty_obs=True,
+                )
+                if not calflag_ok:
+                    desc = _describe_uncovered(apply_state.calflag_by_field, calflag_uncovered)
+                    suggested = _suggest_covered_spw(apply_state.calflag_by_field)
+                    remedy = (
+                        f"Pass spw={suggested!r} to ms_tclean to image only the calibrated SpWs, "
+                        "or run ms_applycal (applymode='calflag') on the uncovered SpWs first."
+                        if suggested
+                        else "Run ms_applycal (applymode='calflag') on the uncovered SpWs before imaging."
+                    )
+                    errors.append(
+                        f"Uncalibrated SpWs requested in ms_tclean (datacolumn='corrected', "
+                        f"spw={spw!r}): {desc}. Unselected SpWs retain raw uncalibrated DATA "
+                        f"in CORRECTED_DATA. {remedy}"
+                    )
+
+                if needs_pol:
+                    pol_ok, pol_uncovered = evaluate_spw_coverage(
+                        apply_state.pol_by_field,
+                        req_fids,
+                        obs_spws_for_req,
+                        required_spws=req_spw_ids,
+                        n_spw=n_spw,
+                        require_applied_when_empty_obs=True,
+                    )
+                    if not pol_ok:
+                        desc = _describe_uncovered(apply_state.pol_by_field, pol_uncovered)
+                        suggested = _suggest_covered_spw(apply_state.pol_by_field)
+                        remedy = (
+                            f"Pass spw={suggested!r} to ms_tclean to image only the full-pol "
+                            "calibrated SpWs, or run ms_applycal with full-polarization tables "
+                            "(Kcross + Df + Xf) on the uncovered SpWs first."
+                            if suggested
+                            else "Run ms_applycal with full-polarization tables "
+                            "(Kcross + Df + Xf) on the uncovered SpWs before imaging Stokes Q/U/V."
+                        )
+                        errors.append(
+                            f"Un-polarization-calibrated SpWs requested in ms_tclean "
+                            f"(stokes={stokes!r}, datacolumn='corrected', spw={spw!r}): {desc}. "
+                            f"{remedy}"
+                        )
+
+                # Warn when an explicit finite spw selection names 0-row/unobserved SpWs
+                # outside active applycal coverage (without blocking valid spw='' runs).
+                if req_spw_ids is not None and obs_spws_for_req is not None:
+                    cal_unobs_parts: list[str] = []
+                    pol_unobs_parts: list[str] = []
+                    for fid in sorted(req_fids):
+                        if fid not in obs_spws_for_req:
+                            continue
+                        unobs_req = req_spw_ids - obs_spws_for_req[fid]
+                        if not unobs_req:
+                            continue
+                        fname = (
+                            resolve_names[fid]
+                            if (not used_synthetic_names and fid < len(resolve_names))
+                            else str(fid)
+                        )
+                        cal_cov = apply_state.calflag_by_field.get(fid, SpwCoverage.empty())
+                        cal_unobs_uncov = cal_cov.uncovered(unobs_req)
+                        if cal_unobs_uncov:
+                            cal_unobs_parts.append(
+                                f"field {fname!r}: '{format_spw_ranges(cal_unobs_uncov)}' "
+                                f"(covered: {cal_cov.format_covered()})"
+                            )
+                        if needs_pol:
+                            pol_cov = apply_state.pol_by_field.get(fid, SpwCoverage.empty())
+                            pol_only_unobs_uncov = pol_cov.uncovered(unobs_req) - cal_unobs_uncov
+                            if pol_only_unobs_uncov:
+                                pol_unobs_parts.append(
+                                    f"field {fname!r}: '{format_spw_ranges(pol_only_unobs_uncov)}' "
+                                    f"(pol-covered: {pol_cov.format_covered()})"
+                                )
+                    if cal_unobs_parts:
+                        suggested = _suggest_covered_spw(apply_state.calflag_by_field)
+                        hint = (
+                            f" Pass spw={suggested!r} to name only calibrated SpWs with live data."
+                            if suggested
+                            else ""
+                        )
+                        warnings.append(
+                            f"Explicit spw={spw!r} includes 0-row/unobserved SpW(s) outside "
+                            f"active applycal coverage ({'; '.join(cal_unobs_parts)}). Those "
+                            "SpWs have no unflagged data on the requested field(s) and are "
+                            f"uncalibrated.{hint}"
+                        )
+                    if pol_unobs_parts:
+                        suggested_pol = _suggest_covered_spw(apply_state.pol_by_field)
+                        hint_pol = (
+                            f" Pass spw={suggested_pol!r} to name only full-pol calibrated SpWs "
+                            "with live data."
+                            if suggested_pol
+                            else ""
+                        )
+                        warnings.append(
+                            f"Explicit spw={spw!r} includes 0-row/unobserved SpW(s) outside "
+                            f"active full-polarization applycal coverage "
+                            f"({'; '.join(pol_unobs_parts)}). Those SpWs have no unflagged data "
+                            f"on the requested field(s) and lack polarization calibration."
+                            f"{hint_pol}"
+                        )
+
             if probe_err is not None:
                 warnings.append(
                     "Pre-imaging target spectrum check not evaluated: target fields"
                     f" could not be read ({probe_err})."
                 )
             else:
+                tids = target_ids or set()
+                obs_spws_for_targets: dict[int, set[int]] | None = None
+                if tids and obs_spws_for_req is not None and tids <= set(obs_spws_for_req):
+                    obs_spws_for_targets = obs_spws_for_req
+                elif tids:
+                    needs_target_obs = any(
+                        (cov := apply_state.calflag_by_field.get(fid)) is not None
+                        and cov.is_partial()
+                        for fid in tids
+                    ) or any(
+                        e.get("exists") is True
+                        and entry_same_ms(e, ms_resolved)
+                        and e.get("stage") in POSTCAL_STAGES
+                        and entry_spw_sel(e) not in ("", "*")
+                        for e in entries
+                    )
+                    if needs_target_obs:
+                        obs_spws_for_targets = probe_field_observed_spws(ms_str, tids)
+                        if obs_spws_for_targets is not None:
+                            obs_spws_known.update(obs_spws_for_targets)
+
                 checked, _unkeyed, any_apply = target_postcal_checked(
-                    entries, ms_resolved, names or [], target_ids or set()
+                    entries,
+                    ms_resolved,
+                    names or [],
+                    tids,
+                    observed_spws_by_field=obs_spws_for_targets,
+                    required_spws=req_spw_ids,
+                    n_spw=n_spw,
                 )
                 if any_apply and not checked:
                     warnings.append(
@@ -772,50 +1034,80 @@ def _collect_param_warnings(
                         "11-imaging.md Step 0.5 before imaging targets."
                     )
 
-        # Check whether the latest spw_amp_severity on this MS verified a narrower SPW set.
-        latest_sev: dict | None = None
-        for entry in entries:
-            if entry.get("exists") is not True or entry.get("stage") != "spw_amp_severity":
-                continue
-            if not entry_same_ms(entry, ms_resolved):
-                continue
-            meas = entry_measurement(entry)
-            col = str(meas.get("datacolumn", "CORRECTED_DATA")).upper()
-            if col != expected_col:
-                continue
-            latest_sev = entry
+        # Aggregated post-applycal spw_amp_severity SPW provenance check per (field, spw).
+        if real_names is not None:
+            sev_names = real_names
+        else:
+            sev_field_sels = [field] + [
+                entry_measurement(e).get("field")
+                for e in entries
+                if e.get("exists") is True
+                and entry_same_ms(e, ms_resolved)
+                and (
+                    e.get("stage") == "spw_amp_severity"
+                    or (datacolumn == "corrected" and e.get("stage") == "applycal")
+                )
+            ]
+            sev_names = build_synthetic_field_names(sev_field_sels)
 
-        if latest_sev is not None:
-            meas = entry_measurement(latest_sev)
-            params = latest_sev.get("params") if isinstance(latest_sev.get("params"), dict) else {}
-            if "spw" in meas and meas["spw"] is not None:
-                verified_spw = normalize_spw_sel(str(meas["spw"])).strip()
-            elif "spw" in params and params["spw"] is not None:
-                verified_spw = normalize_spw_sel(str(params["spw"])).strip()
-            else:
-                verified_spw = ""
-
-            if verified_spw and verified_spw != "*":
+        sev_per_field, _sev_all_cov = verified_spw_amp_severity_coverage(
+            entries, ms_resolved, sev_names, datacolumn
+        )
+        sev_req_fids = fields_covered(field, sev_names)
+        if sev_req_fids:
+            active_sev_covs = [
+                sev_per_field[fid]
+                for fid in sorted(sev_req_fids)
+                if fid in sev_per_field and not sev_per_field[fid].is_empty()
+            ]
+            if active_sev_covs:
+                tclean_spw_set: set[int] | None = None
+                parse_failed = False
                 if n_spw is not None and n_spw > 0:
                     try:
-                        verified_ids = set(_parse_spw_ids(verified_spw, n_spw))
-                        tclean_ids = set(_parse_spw_ids(spw, n_spw))
-                        extra = sorted(tclean_ids - verified_ids)
-                        if extra:
-                            warnings.append(
-                                f"SPW provenance mismatch: tclean spw={spw!r} selects SPW(s) "
-                                f"{extra} not covered by the latest ms_spw_amp_severity check "
-                                f"(spw={verified_spw!r}). Verify those SPWs with "
-                                "ms_spw_amp_severity or restrict tclean spw to the verified subset."
-                            )
+                        tclean_spw_set = set(_parse_spw_ids(spw, n_spw))
                     except ValueError:
-                        pass
-                elif not spw or spw == "*":
-                    warnings.append(
-                        f"SPW provenance mismatch: tclean selects all SPWs (spw={spw!r}), "
-                        f"which is wider than the latest ms_spw_amp_severity check "
-                        f"(spw={verified_spw!r}). Restrict tclean spw or re-verify all SPWs."
-                    )
+                        parse_failed = True
+                elif req_spw_ids is not None:
+                    tclean_spw_set = req_spw_ids
+
+                if not parse_failed:
+                    extra_all: set[int] = set()
+                    wider_unbounded = False
+                    verified_labels: list[str] = []
+                    for fid in sorted(sev_req_fids):
+                        cov = sev_per_field.get(fid, SpwCoverage.empty())
+                        if cov.is_all_unrevoked():
+                            continue
+                        lbl = cov.format_covered()
+                        if lbl not in verified_labels:
+                            verified_labels.append(lbl)
+                        if real_names is not None and fid in obs_spws_known:
+                            obs_fid = obs_spws_known[fid]
+                            eff_req = (
+                                obs_fid & tclean_spw_set if tclean_spw_set is not None else obs_fid
+                            )
+                            extra_all |= cov.uncovered(eff_req)
+                        elif tclean_spw_set is not None:
+                            extra_all |= cov.uncovered(tclean_spw_set)
+                        elif req_spw_valid and req_spw_ids is None:
+                            wider_unbounded = True
+                    verified_desc = ", ".join(verified_labels) or "none"
+                    if extra_all:
+                        warnings.append(
+                            f"SPW provenance mismatch: tclean spw={spw!r} selects SPW(s) "
+                            f"{sorted(extra_all)} not covered by post-applycal "
+                            f"ms_spw_amp_severity checks (verified: {verified_desc!r}). "
+                            "Verify those SPWs with ms_spw_amp_severity or restrict tclean "
+                            "spw to the verified subset."
+                        )
+                    elif wider_unbounded:
+                        warnings.append(
+                            f"SPW provenance mismatch: tclean selects all SPWs (spw={spw!r}), "
+                            f"which is wider than post-applycal ms_spw_amp_severity checks "
+                            f"(verified: {verified_desc!r}). Restrict tclean spw or re-verify "
+                            "all SPWs."
+                        )
 
     # Live-PID concurrency guard: hard error if another tclean_*.py in workdir is still running.
     try:
@@ -852,10 +1144,10 @@ def _collect_ms_geometry_warnings(
     width: str | None = None,
     allow_geometry_override: bool = False,
     debug_params: dict | None = None,
-) -> tuple[list[str], list[str], int | None, int | str, int | str]:
+) -> tuple[list[str], list[str], int | None, int | str, int | str, list[str] | None]:
     """Read-only subtable preflight checks (FIELD, SPECTRAL_WINDOW, ANTENNA; < 5 ms).
 
-    Returns (warnings, errors, n_spw, resolved_phasecenter, resolved_psfphasecenter).
+    Returns (warnings, errors, n_spw, resolved_phasecenter, resolved_psfphasecenter, field_names).
     All subtable reads are non-fatal.
     """
     warnings: list[str] = []
@@ -888,11 +1180,14 @@ def _collect_ms_geometry_warnings(
     except Exception:
         pass
 
-    # 2. SPECTRAL_WINDOW subtable: min/max frequency of selected SPW(s), refined to
-    #    sub-band bounds when specmode='cube' specifies frequency start/width/nchan.
+    # 2. SPECTRAL_WINDOW subtable: min/max frequency of selected SPW(s) scoped to
+    #    the matched field(s)' observed SPWs when available, refined to sub-band
+    #    bounds when specmode='cube' specifies frequency start/width/nchan.
     n_spw: int | None = None
     min_freq_hz: float | None = None
     max_freq_hz: float | None = None
+    spw_bounds_by_id: dict[int, tuple[float, float]] = {}
+    spw_ids: list[int] | None = None
     try:
         with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
             n_spw = tb.nrows()
@@ -900,19 +1195,31 @@ def _collect_ms_geometry_warnings(
                 try:
                     spw_ids = _parse_spw_ids(spw, n_spw)
                 except ValueError:
-                    spw_ids = list(range(n_spw))
-                lo_freqs: list[float] = []
-                hi_freqs: list[float] = []
-                for sid in spw_ids:
-                    ch = np.asarray(tb.getcell("CHAN_FREQ", sid), dtype=float).ravel()
-                    if ch.size:
-                        lo_freqs.append(float(np.min(ch)))
-                        hi_freqs.append(float(np.max(ch)))
-                if lo_freqs and hi_freqs:
-                    min_freq_hz = min(lo_freqs)
-                    max_freq_hz = max(hi_freqs)
+                    spw_ids = None
+                if spw_ids is not None:
+                    for sid in spw_ids:
+                        ch = np.asarray(tb.getcell("CHAN_FREQ", sid), dtype=float).ravel()
+                        if ch.size:
+                            spw_bounds_by_id[sid] = (float(np.min(ch)), float(np.max(ch)))
     except Exception:
         pass
+
+    if spw_ids is not None and spw_bounds_by_id:
+        freq_spw_ids = spw_ids
+        if field_read_ok and matched_fids:
+            obs_map = probe_field_spws(ms_str, set(matched_fids))
+            if obs_map:
+                field_obs_spws = set().union(*obs_map.values())
+                scoped_spw_ids = [
+                    sid for sid in spw_ids if sid in field_obs_spws and sid in spw_bounds_by_id
+                ]
+                if scoped_spw_ids:
+                    freq_spw_ids = scoped_spw_ids
+        lo_freqs = [spw_bounds_by_id[sid][0] for sid in freq_spw_ids if sid in spw_bounds_by_id]
+        hi_freqs = [spw_bounds_by_id[sid][1] for sid in freq_spw_ids if sid in spw_bounds_by_id]
+        if lo_freqs and hi_freqs:
+            min_freq_hz = min(lo_freqs)
+            max_freq_hz = max(hi_freqs)
 
     cube_bounds = _cube_freq_bounds_hz(specmode, start, width, nchan)
     if cube_bounds is not None:
@@ -1157,7 +1464,14 @@ def _collect_ms_geometry_warnings(
                     "weighting, or uvtaper -- verify pixels_per_beam_minor via ms_image_stats."
                 )
 
-    return warnings, errors, n_spw, resolved_pc, resolved_psf_pc
+    return (
+        warnings,
+        errors,
+        n_spw,
+        resolved_pc,
+        resolved_psf_pc,
+        field_names if field_read_ok else None,
+    )
 
 
 def _build_tclean_kwargs(
@@ -1574,23 +1888,28 @@ def run(
             ms_path=ms_path,
         )
 
-    geo_warnings, geo_errors, n_spw, resolved_phasecenter, resolved_psfphasecenter = (
-        _collect_ms_geometry_warnings(
-            ms_str=ms_str,
-            field=field,
-            spw=spw,
-            gridder=gridder,
-            phasecenter=phasecenter,
-            psfphasecenter=psfphasecenter,
-            cell=cell,
-            imsize=imsize,
-            specmode=specmode,
-            nchan=nchan,
-            start=start,
-            width=width,
-            allow_geometry_override=allow_geometry_override,
-            debug_params=debug_params,
-        )
+    (
+        geo_warnings,
+        geo_errors,
+        n_spw,
+        resolved_phasecenter,
+        resolved_psfphasecenter,
+        ms_field_names,
+    ) = _collect_ms_geometry_warnings(
+        ms_str=ms_str,
+        field=field,
+        spw=spw,
+        gridder=gridder,
+        phasecenter=phasecenter,
+        psfphasecenter=psfphasecenter,
+        cell=cell,
+        imsize=imsize,
+        specmode=specmode,
+        nchan=nchan,
+        start=start,
+        width=width,
+        allow_geometry_override=allow_geometry_override,
+        debug_params=debug_params,
     )
     param_warnings, param_errors = _collect_param_warnings(
         field=field,
@@ -1618,6 +1937,7 @@ def run(
         ms_str=ms_str,
         n_spw=n_spw,
         datacolumn=datacolumn,
+        field_names=ms_field_names,
     )
     all_errors = param_errors + geo_errors
     if all_errors:

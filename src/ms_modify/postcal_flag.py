@@ -44,7 +44,11 @@ from ms_inspect.util.casa_context import validate_ms_path
 from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import normalize_field_sel, normalize_spw_sel, response_envelope
 from ms_inspect.util.logs import write_script
-from ms_inspect.util.selection import match_field_names, parallel_corr_by_ddid
+from ms_inspect.util.selection import (
+    match_field_names,
+    parallel_corr_by_ddid,
+    parse_spw_ids_unbounded,
+)
 from ms_modify import debug_mode
 from ms_modify.pathguard import NEXT_FLAG_VERSION_SNIPPET, next_flag_version, next_script_path
 
@@ -93,29 +97,19 @@ def _valid_nonzero_complex(arr, np):
 
 
 def _parse_spw_ids(spw_sel: str) -> list[int]:
-    """Parse a comma-separated SpW selection into whole-SpW ints.
+    """Parse a CASA SpW selection into whole-SpW ints (best-effort, skips ':chan').
 
     Supports plain ids ('0,3,5') and inclusive ranges ('0~7', '20~28'); the two
     may be mixed ('16,20~28'). Channel syntax ('0:5~10') is NOT supported — the
     robust clip is computed per whole SpW, so any token carrying a ':channel'
     selection is skipped entirely rather than silently widened to the whole SpW.
-    Returns sorted, de-duplicated ids.
+    Returns sorted, de-duplicated ids (or [] for empty, wildcard, or unparseable).
     """
-    ids: set[int] = set()
-    for raw in spw_sel.split(","):
-        tok = raw.strip()
-        if not tok or ":" in tok:
-            continue
-        if "~" in tok:
-            lo_s, _, hi_s = tok.partition("~")
-            lo_s, hi_s = lo_s.strip(), hi_s.strip()
-            if lo_s.isdigit() and hi_s.isdigit():
-                lo, hi = int(lo_s), int(hi_s)
-                if lo <= hi:
-                    ids.update(range(lo, hi + 1))
-        elif tok.isdigit():
-            ids.add(int(tok))
-    return sorted(ids)
+    try:
+        ids = parse_spw_ids_unbounded(spw_sel, channels="skip")
+    except ValueError:
+        return []
+    return sorted(ids) if ids is not None else []
 
 
 def check_clip_policy(datacolumn: str, clip_sigma: float | None, clipmax: float | None) -> None:

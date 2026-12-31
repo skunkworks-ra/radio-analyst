@@ -33,9 +33,14 @@ from pathlib import Path
 from ms_inspect.util.calibrators import lookup, resolve_flux_standard
 from ms_inspect.util.casa_context import open_msmd, open_table, validate_ms_path
 from ms_inspect.util.formatting import field as fmt_field
-from ms_inspect.util.formatting import response_envelope
+from ms_inspect.util.formatting import normalize_spw_sel, response_envelope
 from ms_inspect.util.frequencies import field_frequencies
 from ms_inspect.util.logs import write_script
+from ms_inspect.util.selection import (
+    format_spw_ranges,
+    parse_spw_ids_unbounded,
+    parse_spw_selection,
+)
 from ms_inspect.util.stage_log import record_stage
 from ms_modify import debug_mode
 
@@ -59,7 +64,128 @@ def _get_field_names(ms_str: str) -> list[str]:
         return [str(n) for n in tb.getcol("NAME")]
 
 
-def _get_field_frequencies(ms_str: str, n_fields: int) -> list[dict] | None:
+def _validate_whole_spw(ms_path: str, ms_str: str, spw: str) -> tuple[list[int] | None, int | None]:
+    """Validate a whole-SpW selection against MS SPECTRAL_WINDOW when readable.
+
+    Returns ``(selected_spws, n_spw)`` where ``selected_spws`` is ``None`` iff
+    the selection covers all SpWs (``''``, ``'*'``, or any wildcard token such
+    as ``'0,*'``), and a sorted ``list[int]`` iff it names an explicit finite
+    subset. Rejects ``:chan`` specifications with a whole-SpW suggestion.
+    """
+    from ms_inspect.exceptions import ComputationError
+
+    n_spw: int | None = None
+    try:
+        with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+            n_spw = int(tb.nrows())
+    except Exception:
+        n_spw = None
+
+    if not spw:
+        return None, n_spw
+
+    try:
+        if n_spw is not None:
+            parsed = parse_spw_selection(
+                spw,
+                n_spw=n_spw,
+                channels="reject",
+                allow_wildcard=True,
+                strict_bounds=True,
+            )
+            if any(tok.strip() == "*" for tok in spw.split(",")):
+                return None, n_spw
+            return parsed, n_spw
+        ids = parse_spw_ids_unbounded(spw, channels="reject", allow_wildcard=True)
+        return (None if ids is None else sorted(ids)), None
+    except ValueError as exc:
+        raise ComputationError(
+            f"Invalid spw selection for {TOOL_NAME}: {exc}",
+            ms_path=ms_path,
+        ) from None
+
+
+def _scoped_field_frequencies(msmd, n_fields: int, selected_spws: set[int]) -> list[dict]:
+    """Observed frequency coverage per field restricted to ``selected_spws``.
+
+    Applies the same ALMA WVR/SQLD exclusion as ``frequencies.field_frequencies``.
+    Marks ``no_selected_spw=True`` only when ``msmd.spwsforfield(fid)`` succeeded
+    and none of the field's non-WVR SpWs intersect ``selected_spws``.
+    """
+    import numpy as np
+
+    skip_spws: set[int] = set()
+    for probe in ("wvrspws", "almaspws"):
+        try:
+            fn = getattr(msmd, probe)
+            skip_spws.update(int(s) for s in (fn(sqld=True) if probe == "almaspws" else fn()))
+        except Exception:
+            continue
+
+    out: list[dict] = []
+    for fid in range(n_fields):
+        empty = {
+            "min_ghz": None,
+            "max_ghz": None,
+            "centre_ghz": None,
+            "n_spw": 0,
+            "excluded_spw": 0,
+            "no_selected_spw": False,
+        }
+        try:
+            spws = [int(s) for s in msmd.spwsforfield(fid)]
+        except Exception:
+            out.append(empty)
+            continue
+
+        kept = [s for s in spws if s not in skip_spws]
+        n_excluded = len(spws) - len(kept)
+        in_sel = [s for s in kept if s in selected_spws]
+        if not in_sel:
+            empty["excluded_spw"] = n_excluded
+            empty["no_selected_spw"] = True
+            empty["unselected_spws"] = sorted(kept)
+            out.append(empty)
+            continue
+
+        lo: float | None = None
+        hi: float | None = None
+        for sid in in_sel:
+            try:
+                freqs = np.asarray(msmd.chanfreqs(sid), dtype=float)
+            except Exception:
+                continue
+            freqs = freqs[np.isfinite(freqs)]
+            if freqs.size == 0:
+                continue
+            f_lo = float(freqs.min()) / 1e9
+            f_hi = float(freqs.max()) / 1e9
+            lo = f_lo if lo is None else min(lo, f_lo)
+            hi = f_hi if hi is None else max(hi, f_hi)
+
+        if lo is None or hi is None:
+            empty["excluded_spw"] = n_excluded
+            out.append(empty)
+            continue
+
+        out.append(
+            {
+                "min_ghz": lo,
+                "max_ghz": hi,
+                "centre_ghz": 0.5 * (lo + hi),
+                "n_spw": len(in_sel),
+                "excluded_spw": n_excluded,
+                "no_selected_spw": False,
+            }
+        )
+    return out
+
+
+def _get_field_frequencies(
+    ms_str: str,
+    n_fields: int,
+    selected_spws: set[int] | None = None,
+) -> list[dict] | None:
     """
     Observed frequency span per field, or None if msmd cannot be opened.
 
@@ -69,24 +195,28 @@ def _get_field_frequencies(ms_str: str, n_fields: int) -> list[dict] | None:
     """
     try:
         with open_msmd(ms_str) as msmd:
-            return field_frequencies(msmd, n_fields)
+            if selected_spws is None:
+                return field_frequencies(msmd, n_fields)
+            return _scoped_field_frequencies(msmd, n_fields, selected_spws)
     except Exception:
         return None
 
 
-def _build_setjy_block(field_name: str, standard: str, usescratch: bool) -> str:
+def _build_setjy_block(field_name: str, standard: str, usescratch: bool, spw: str = "") -> str:
     """Return a single setjy() call string for the script."""
+    spw_line = f"    spw={spw!r},\n" if spw else ""
     return (
         f"setjy(\n"
         f"    vis=ms_path,\n"
         f"    field={field_name!r},\n"
+        f"{spw_line}"
         f"    standard={standard!r},\n"
         f"    usescratch={usescratch},\n"
         f")"
     )
 
 
-def _build_manual_block(field_name: str, spec: dict, usescratch: bool) -> str:
+def _build_manual_block(field_name: str, spec: dict, usescratch: bool, spw: str = "") -> str:
     """
     Return a setjy(standard='manual') call for a source CASA cannot model.
 
@@ -98,8 +228,10 @@ def _build_manual_block(field_name: str, spec: dict, usescratch: bool) -> str:
         "setjy(",
         "    vis=ms_path,",
         f"    field={field_name!r},",
-        "    standard='manual',",
     ]
+    if spw:
+        lines.append(f"    spw={spw!r},")
+    lines.append("    standard='manual',")
     for key in ("fluxdensity", "spix", "reffreq"):
         if key in spec:
             lines.append(f"    {key}={spec[key]!r},")
@@ -126,6 +258,7 @@ def _build_script(
     workdir: str,
     usescratch: bool,
     warnings_inline: list[str],
+    spw: str = "",
 ) -> str:
     """Return a self-contained setjy Python script."""
     from ms_inspect.util.stage_log import RECORD_STAGE_SNIPPET as record
@@ -143,9 +276,9 @@ def _build_script(
         # response envelope will not be there.
         header = f"# {plan.name}: {plan.note}" if plan.note else f"# {plan.name}"
         if plan.mode == "manual":
-            body = _build_manual_block(plan.name, plan.manual or {}, usescratch)
+            body = _build_manual_block(plan.name, plan.manual or {}, usescratch, spw=spw)
         else:
-            body = _build_setjy_block(plan.name, plan.standard or "", usescratch)
+            body = _build_setjy_block(plan.name, plan.standard or "", usescratch, spw=spw)
         blocks.append(f"{header}\n{body}")
     setjy_blocks = "\n\n".join(blocks)
 
@@ -176,7 +309,12 @@ ms_path = {ms_str!r}
 # usescratch=True that is a physical MODEL_DATA column; measure it rather than
 # assume the call worked.
 _model = "MODEL_DATA" in _table_colnames(ms_path)
-_record_stage({workdir!r}, "setjy", ms_path, {{"model_data": _model, "usescratch": {usescratch!r}}})
+_record_stage(
+    {workdir!r},
+    "setjy",
+    ms_path,
+    {{"model_data": _model, "usescratch": {usescratch!r}, "spw": {spw!r}}},
+)
 print("setjy complete.")
 """
 
@@ -189,6 +327,7 @@ def run(
     usescratch: bool = True,
     exclude_fields: str = "",
     execute: bool = False,
+    spw: str = "",
     debug: bool = False,
     debug_params: dict | None = None,
 ) -> dict:
@@ -231,6 +370,10 @@ def run(
                     flux scale (fluxscale comes out order-of-magnitude low).
         execute:    If False (default), write setjy.py and return.
                     If True, run setjy in-process for each flux field.
+        spw:        Optional whole-SpW CASA selection (e.g. '2~9'; no ':chan'
+                    channel ranges; empty = all SpWs). Scopes per-field
+                    observing-frequency checks and setjy calls to the selected
+                    SpWs.
 
     Returns:
         Standard response envelope with flux_fields, skipped_fields,
@@ -241,6 +384,8 @@ def run(
     casa_calls: list[str] = []
     warnings: list[str] = []
 
+    spw = normalize_spw_sel(spw or "").strip()
+
     workdir_path = Path(workdir)
     if not workdir_path.exists():
         from ms_inspect.exceptions import ComputationError
@@ -249,6 +394,8 @@ def run(
             f"workdir does not exist: {workdir}. Create it before calling this tool.",
             ms_path=ms_path,
         )
+
+    selected_spws, _n_spw = _validate_whole_spw(ms_path, ms_str, spw)
 
     # Read field names from MS
     try:
@@ -265,7 +412,10 @@ def run(
     # Per-field observing frequency. None means msmd was unreadable, which is
     # not fatal: every field then resolves INFERRED (standard reported, gate
     # not run) instead of the tool failing.
-    freqs = _get_field_frequencies(ms_str, len(field_names))
+    if selected_spws is None:
+        freqs = _get_field_frequencies(ms_str, len(field_names))
+    else:
+        freqs = _get_field_frequencies(ms_str, len(field_names), selected_spws=set(selected_spws))
     if freqs is None:
         casa_calls.append("msmd frequency read FAILED — frequency gate did not run")
         warnings.append(
@@ -274,7 +424,8 @@ def run(
             "the observing band. Verify each standard covers its field's frequency."
         )
     else:
-        casa_calls.append("msmd.spwsforfield + msmd.chanfreqs for each field")
+        spw_note = f" (scoped to spw={spw!r})" if selected_spws is not None else ""
+        casa_calls.append(f"msmd.spwsforfield + msmd.chanfreqs for each field{spw_note}")
 
     # Cross-match against catalogue — only keep flux calibrators
     manual_flux = manual_flux or {}
@@ -302,6 +453,18 @@ def run(
             skipped_fields.append(fname)
             continue
 
+        fq = freqs[fid] if freqs is not None and fid < len(freqs) else None
+        if fq and fq.get("no_selected_spw"):
+            unselected = fq.get("unselected_spws") or []
+            obs_desc = (
+                f"SpW(s) {format_spw_ranges(unselected)}" if unselected else "no non-WVR SpWs"
+            )
+            msg = f"{fname}: observed only in {obs_desc}, outside spw={spw!r}; skipped from setjy."
+            warnings.append(msg)
+            inline_warnings.append(msg)
+            skipped_fields.append(fname)
+            continue
+
         # Advisory warnings for specific sources
         if entry.canonical_name in _VARIABLE_WARN:
             msg = (
@@ -320,7 +483,6 @@ def run(
             warnings.append(msg)
             inline_warnings.append(msg)
 
-        fq = freqs[fid] if freqs is not None and fid < len(freqs) else None
         min_ghz = fq["min_ghz"] if fq else None
         max_ghz = fq["max_ghz"] if fq else None
 
@@ -412,7 +574,9 @@ def run(
     flux_fields = [p.name for p in plans]
 
     script_path = str(workdir_path / "setjy.py")
-    script_content = _build_script(ms_str, plans, str(workdir_path), usescratch, inline_warnings)
+    script_content = _build_script(
+        ms_str, plans, str(workdir_path), usescratch, inline_warnings, spw=spw
+    )
     _debug = debug_mode.validate(debug, debug_params, DEBUG_TASKS)
     if _debug:
         warnings.append(debug_mode.note(_debug))
@@ -431,6 +595,7 @@ def run(
         "standard_mode": "override" if override else "per_field",
         "n_range_checked": sum(1 for r in resolution if r["range_checked"]),
         "usescratch": usescratch,
+        "spw": spw,
         "n_flux_fields": len(flux_fields),
     }
 
@@ -478,12 +643,14 @@ def run(
     # the standard separately would be free to disagree, and execute=True is
     # the path that actually writes MODEL_DATA.
     fields_done: list[str] = []
+    spw_log = f", spw={spw!r}" if spw else ""
+    spw_kw: dict = {"spw": spw} if spw else {}
     for plan in plans:
         if plan.mode == "manual":
             spec = plan.manual or {}
             kwargs = {k: spec[k] for k in ("fluxdensity", "spix", "reffreq") if k in spec}
             casa_calls.append(
-                f"casatasks.setjy(field='{plan.name}', standard='manual', "
+                f"casatasks.setjy(field='{plan.name}'{spw_log}, standard='manual', "
                 f"{kwargs}, usescratch={usescratch})"
             )
             try:
@@ -492,15 +659,18 @@ def run(
                     field=plan.name,
                     standard="manual",
                     usescratch=usescratch,
+                    **spw_kw,
                     **kwargs,
                 )
                 fields_done.append(plan.name)
             except Exception as exc:
-                warnings.append(f"setjy(field='{plan.name}', standard='manual') failed: {exc}")
+                warnings.append(
+                    f"setjy(field='{plan.name}'{spw_log}, standard='manual') failed: {exc}"
+                )
             continue
 
         casa_calls.append(
-            f"casatasks.setjy(field='{plan.name}', standard='{plan.standard}', "
+            f"casatasks.setjy(field='{plan.name}'{spw_log}, standard='{plan.standard}', "
             f"usescratch={usescratch})"
         )
         try:
@@ -509,10 +679,11 @@ def run(
                 field=plan.name,
                 standard=plan.standard,
                 usescratch=usescratch,
+                **spw_kw,
             )
             fields_done.append(plan.name)
         except Exception as exc:
-            warnings.append(f"setjy(field='{plan.name}') failed: {exc}")
+            warnings.append(f"setjy(field='{plan.name}'{spw_log}) failed: {exc}")
 
     # Measure the column rather than infer it from "setjy did not raise".
     # A per-field failure above is a warning, so fields_done can be short while
@@ -527,6 +698,7 @@ def run(
             "model_data": model_present,
             "usescratch": usescratch,
             "n_fields_done": len(fields_done),
+            "spw": spw,
         },
     )
 

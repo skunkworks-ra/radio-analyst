@@ -11,7 +11,7 @@ You run one stage of a reduction for the orchestrator. Nothing else.
    every line of your task prompt except the `SKILL EXCERPT FILE:` lines, wherever
    they stand, verbatim. Then follow that command exactly; the `SKILL EXCERPT FILE:`
    lines stay in your task prompt, and the command Reads those files.
-2. Where your task prompt gives a value (a field, refant, scope, threshold), use
+2. Where your task prompt gives a value (a field, spw, refant, scope, threshold), use
    it instead of deriving your own.
 3. Debug mode: only if your task prompt says `debug: allowed`, and only on the
    call it names, pass `debug=True` and the `debug_params` it gives. Otherwise

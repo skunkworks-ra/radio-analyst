@@ -876,3 +876,271 @@ class TestBandCentreActiveDdids:
             tb_bad.nrows.return_value = bad_nrows
             with patch.object(pol_cal_conditions, "open_table", return_value=tb_bad):
                 assert pol_cal_conditions._read_active_ddids(ms_str, expected_n_dd=2) is None
+
+
+class TestPolCalConditionsSpwFilter:
+    """Whole-SPW filtering of band centre, scan midpoints, warnings, and server wiring."""
+
+    def test_rejects_channel_syntax_and_invalid_spw(self, tmp_path):
+        from unittest.mock import MagicMock, patch
+
+        import pytest
+
+        from ms_inspect.exceptions import ComputationError
+        from ms_inspect.tools import pol_cal_conditions
+
+        ms_dir = _make_stub_ms(tmp_path, "spw_err.ms")
+        spw_tb = MagicMock()
+        spw_tb.__enter__.return_value = spw_tb
+        spw_tb.nrows.return_value = 4
+
+        with patch.object(pol_cal_conditions, "open_table", return_value=spw_tb):
+            with pytest.raises(ComputationError, match="spw='2'"):
+                pol_cal_conditions.run(str(ms_dir), spw="2:5~58")
+            with pytest.raises(ComputationError, match="Negation"):
+                pol_cal_conditions.run(str(ms_dir), spw="!0")
+            with pytest.raises(ComputationError, match="out of range"):
+                pol_cal_conditions.run(str(ms_dir), spw="99")
+            with pytest.raises(ComputationError, match="out of range"):
+                pol_cal_conditions.run(str(ms_dir), spw="99,*")
+
+    def test_band_centre_selected_spws_hierarchy_and_warnings(self, tmp_path):
+        from unittest.mock import MagicMock, patch
+
+        import numpy as np
+
+        from ms_inspect.tools import pol_cal_conditions
+
+        # SPW 0: 8.5 GHz (2-corr active); SPW 1: 1.5 GHz (4-corr active);
+        # SPW 2: 6.0 GHz (4-corr active); SPW 3: 15.0 GHz (4-corr inactive).
+        spw_freqs = {
+            0: [8.4e9, 8.6e9],
+            1: [1.4e9, 1.6e9],
+            2: [5.9e9, 6.1e9],
+            3: [14.9e9, 15.1e9],
+        }
+        spw_tb = MagicMock()
+        spw_tb.__enter__.return_value = spw_tb
+        spw_tb.nrows.return_value = 4
+        spw_tb.getcell.side_effect = lambda col, i: np.array(spw_freqs[i], dtype=float)
+
+        dd_tb = MagicMock()
+        dd_tb.__enter__.return_value = dd_tb
+        dd_tb.getcol.return_value = [0, 1, 2, 3]
+
+        main_arr = np.array([0, 1, 2], dtype=np.int32)
+        main_tb = MagicMock()
+        main_tb.__enter__.return_value = main_tb
+        main_tb.nrows.return_value = len(main_arr)
+        main_tb.getcol.side_effect = lambda col, startrow=0, nrow=-1: (
+            main_arr[startrow : startrow + nrow] if nrow >= 0 else main_arr[startrow:]
+        )
+
+        def fake_open(path, **kw):
+            s = str(path)
+            if s.endswith("/DATA_DESCRIPTION"):
+                return dd_tb
+            if s.endswith("/SPECTRAL_WINDOW"):
+                return spw_tb
+            return main_tb
+
+        codes = [[5, 8], [5, 6, 7, 8], [5, 6, 7, 8], [5, 6, 7, 8]]
+        ms_str = str(tmp_path / "mb.ms")
+
+        # Full-pol SPW 1 preferred over 2-corr SPW 0 when both selected -> 1.5 GHz, no warning.
+        warns: list[str] = []
+        with (
+            patch.object(pol_cal_conditions, "open_table", side_effect=fake_open),
+            patch("ms_inspect.util.selection.corr_codes_by_ddid", return_value=codes),
+        ):
+            ghz, calls = pol_cal_conditions._read_band_centre_ghz(
+                ms_str, selected_spws={0, 1}, warnings=warns
+            )
+        assert 1.45 <= ghz <= 1.55
+        assert warns == []
+        assert any("spw='0~1'" in c for c in calls)
+
+        # Selecting ONLY 2-corr active SPW 0 -> 8.5 GHz + explicit full-Stokes warning.
+        warns_2c: list[str] = []
+        with (
+            patch.object(pol_cal_conditions, "open_table", side_effect=fake_open),
+            patch("ms_inspect.util.selection.corr_codes_by_ddid", return_value=codes),
+        ):
+            ghz_0, _ = pol_cal_conditions._read_band_centre_ghz(
+                ms_str, selected_spws={0}, warnings=warns_2c
+            )
+        assert 8.45 <= ghz_0 <= 8.55
+        assert any("no active full-Stokes" in w for w in warns_2c)
+
+        # Selecting ONLY inactive SPW 3 -> falls back to SPECTRAL_WINDOW metadata (15 GHz) + warns.
+        warns_inact: list[str] = []
+        with (
+            patch.object(pol_cal_conditions, "open_table", side_effect=fake_open),
+            patch("ms_inspect.util.selection.corr_codes_by_ddid", return_value=codes),
+        ):
+            ghz_3, _ = pol_cal_conditions._read_band_centre_ghz(
+                ms_str, selected_spws={3}, warnings=warns_inact
+            )
+        assert 14.95 <= ghz_3 <= 15.05
+        assert any("no active rows in MAIN" in w for w in warns_inact)
+
+        # Unreadable POLARIZATION warns that setup could not be verified (not false 2-corr claim).
+        warns_unr: list[str] = []
+        with (
+            patch.object(pol_cal_conditions, "open_table", side_effect=fake_open),
+            patch(
+                "ms_inspect.util.selection.corr_codes_by_ddid",
+                side_effect=RuntimeError("no POL"),
+            ),
+        ):
+            ghz_u, _ = pol_cal_conditions._read_band_centre_ghz(
+                ms_str, selected_spws={2}, warnings=warns_unr
+            )
+        assert 5.95 <= ghz_u <= 6.05
+        assert any("Could not read POLARIZATION" in w for w in warns_unr)
+        assert not any("no active full-Stokes" in w for w in warns_unr)
+
+    def test_read_fields_spwsforscan_filtering_and_stub_fallbacks(self, tmp_path):
+        from unittest.mock import MagicMock, patch
+
+        import numpy as np
+
+        from ms_inspect.tools import pol_cal_conditions
+
+        t0 = 5.2e9
+        msmd = MagicMock()
+        msmd.__enter__.return_value = msmd
+        msmd.fieldnames.return_value = ["3C286", "3C84"]
+        msmd.phasecenter.return_value = {"m0": {"value": 1.0}, "m1": {"value": 0.5}}
+        msmd.scannumbers.return_value = [1, 2, 3, 4]
+        msmd.fieldsforscan.side_effect = lambda s: [0] if s == 1 else [1]
+        msmd.timesforscans.side_effect = lambda ss: [t0 + 1000.0 * ss[0], t0 + 1000.0 * ss[0] + 60]
+        # Scan 1 (3C286): X-band SPW 0; Scan 2,3 (3C84): L-band SPW 2; Scan 4 (3C84): empty [].
+        msmd.spwsforscan.side_effect = lambda s: (
+            np.array([0], dtype=np.int32)
+            if s == 1
+            else (np.array([2], dtype=np.int32) if s in (2, 3) else np.array([], dtype=np.int32))
+        )
+
+        warns: list[str] = []
+        with patch.object(pol_cal_conditions, "open_msmd", return_value=msmd):
+            names, _, midpoints, calls = pol_cal_conditions._read_fields(
+                str(tmp_path / "x.ms"), selected_spws={2}, warnings=warns
+            )
+        assert names == ["3C286", "3C84"]
+        assert midpoints[0] == []  # 3C286 only in SPW 0 -> 0 scans in SPW 2!
+        assert len(midpoints[1]) == 2  # Scan 4 empty [] skipped cleanly without warning!
+        assert warns == []
+        assert any("spwsforscan()" in c and "spw='2'" in c for c in calls)
+
+        # Stub MSs where spwsforscan raises, is missing, returns MagicMock, or returns non-ints:
+        # must include scans unfiltered and emit ONE consolidated warning.
+        for bad_return in (
+            RuntimeError("no spwsforscan"),
+            MagicMock(),
+            np.array([True, False]),
+            np.array([1.5, 2.5]),
+            ["0", "1"],
+        ):
+            stub_msmd = MagicMock()
+            stub_msmd.__enter__.return_value = stub_msmd
+            stub_msmd.fieldnames.return_value = ["3C84"]
+            stub_msmd.phasecenter.return_value = {"m0": {"value": 1.0}, "m1": {"value": 0.5}}
+            stub_msmd.scannumbers.return_value = [1, 2]
+            stub_msmd.fieldsforscan.return_value = [0]
+            stub_msmd.timesforscans.side_effect = lambda ss: [t0 + 1000.0 * ss[0]]
+            if isinstance(bad_return, Exception):
+                stub_msmd.spwsforscan.side_effect = bad_return
+            else:
+                stub_msmd.spwsforscan.return_value = bad_return
+
+            w_stub: list[str] = []
+            with patch.object(pol_cal_conditions, "open_msmd", return_value=stub_msmd):
+                _, _, mp_stub, _ = pol_cal_conditions._read_fields(
+                    str(tmp_path / "stub.ms"), selected_spws={2}, warnings=w_stub
+                )
+            assert len(mp_stub[0]) == 2
+            assert len(w_stub) == 1
+            assert "unavailable for 2 scan(s)" in w_stub[0]
+
+    def test_run_emits_spw_handles_all_excluded_and_server_forwards(self, tmp_path):
+        import asyncio
+        import inspect
+        from unittest.mock import MagicMock, patch
+
+        from ms_inspect import server as inspect_srv
+        from ms_inspect.tools import pol_cal_conditions
+
+        ms_dir = _make_stub_ms(tmp_path, "spw_run.ms")
+        msmd_intents = MagicMock()
+        msmd_intents.__enter__.return_value = msmd_intents
+        msmd_intents.intentsforfield.return_value = []
+
+        # All scans excluded by selected SPW -> warns clearly and records spw in data.
+        with (
+            patch.object(pol_cal_conditions, "_read_n_spw", return_value=4),
+            patch.object(
+                pol_cal_conditions,
+                "_read_band_centre_ghz",
+                return_value=(1.5, ["tb.open(SPECTRAL_WINDOW) [spw='2~3']"]),
+            ),
+            patch.object(
+                pol_cal_conditions,
+                "_read_fields",
+                return_value=(
+                    ["3C286"],
+                    [(3.54, 0.53)],
+                    {0: []},
+                    ["msmd.spwsforscan() [spw='2~3']"],
+                ),
+            ),
+            patch.object(
+                pol_cal_conditions, "_read_array_centre", return_value=(34.08, -107.62, 2124.0, [])
+            ),
+            patch.object(pol_cal_conditions, "_read_mount_types", return_value=["ALT-AZ"]),
+            patch.object(pol_cal_conditions, "open_msmd", return_value=msmd_intents),
+        ):
+            res = pol_cal_conditions.run(str(ms_dir), spw=" 2~3 ")
+
+        assert res["data"]["spw"] == "2~3"
+        assert res["data"]["pol_angle_calibrator"]["available"] is False
+        assert any("No scans observed" in w for w in res["warnings"])
+        assert any("spw='2~3'" in c for c in res["provenance"]["casa_calls"])
+
+        # Wildcard '0,*' passes bounds validation and calls unfiltered 1-arg helpers.
+        with (
+            patch.object(pol_cal_conditions, "_read_n_spw", return_value=4),
+            patch.object(pol_cal_conditions, "_read_band_centre_ghz", return_value=(1.5, [])),
+            patch.object(
+                pol_cal_conditions,
+                "_read_fields",
+                return_value=(["3C286"], [(3.54, 0.53)], {0: [5.2e9]}, []),
+            ),
+            patch.object(
+                pol_cal_conditions, "_read_array_centre", return_value=(34.08, -107.62, 2124.0, [])
+            ),
+            patch.object(pol_cal_conditions, "_read_mount_types", return_value=["ALT-AZ"]),
+            patch.object(pol_cal_conditions, "open_msmd", return_value=msmd_intents),
+        ):
+            res_wc = pol_cal_conditions.run(str(ms_dir), spw="0,*")
+        assert res_wc["data"]["spw"] == "0,*"
+        assert res_wc["data"]["pol_angle_calibrator"]["available"] is True
+
+        # Server forwarding check.
+        captured: list[tuple[object, tuple, dict]] = []
+
+        async def fake_run_tool(tool_fn, *args, **kwargs):
+            captured.append((tool_fn, args, kwargs))
+            return {"status": "ok"}
+
+        with patch.object(inspect_srv, "_run_tool", side_effect=fake_run_tool):
+            asyncio.run(
+                inspect_srv.ms_pol_cal_conditions(
+                    inspect_srv.PolCalConditionsInput(ms_path="/data/test.ms", spw="2~9")
+                )
+            )
+        sig = inspect.signature(pol_cal_conditions.run)
+        fn, args, kwargs = captured[0]
+        assert fn is pol_cal_conditions.run
+        bound = sig.bind(*args, **kwargs)
+        assert bound.arguments["spw"] == "2~9"

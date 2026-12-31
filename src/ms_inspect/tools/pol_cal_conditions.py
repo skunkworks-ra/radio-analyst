@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Integral
 
+from ms_inspect.exceptions import ComputationError
 from ms_inspect.tools.geometry import circular_span_deg
 from ms_inspect.util.casa_context import open_msmd, open_table, validate_ms_path
 from ms_inspect.util.conversions import bundled_iers, ecef_to_geodetic, mjd_seconds_to_unix
-from ms_inspect.util.formatting import field, response_envelope
+from ms_inspect.util.formatting import field, normalize_spw_sel, response_envelope
 from ms_inspect.util.pol_calibrators import (
     LOW_POL_FRAC_PCT,
     POL_DATA_EPOCH,
@@ -43,6 +45,11 @@ from ms_inspect.util.pol_calibrators import (
     effective_role_at_band,
     lookup_pol,
     pol_properties_at_freq,
+)
+from ms_inspect.util.selection import (
+    format_spw_ranges,
+    parse_spw_ids_unbounded,
+    parse_spw_selection,
 )
 
 TOOL_NAME = "ms_pol_cal_conditions"
@@ -126,11 +133,56 @@ def _read_active_ddids(ms_str: str, expected_n_dd: int | None = None) -> set[int
     return active or None
 
 
-def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
+def _read_n_spw(ms_str: str) -> int | None:
+    """Read SPECTRAL_WINDOW row count, returning None if unreadable."""
+    try:
+        with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+            nrows = tb.nrows()
+    except Exception:
+        return None
+    if isinstance(nrows, Integral) and not isinstance(nrows, bool) and int(nrows) >= 0:
+        return int(nrows)
+    return None
+
+
+def _scan_spws(msmd: object, snum: int) -> set[int] | None:
+    """Return SPW IDs observed in scan snum, or None when spwsforscan is unavailable."""
+    import numpy as _np
+
+    fn = getattr(msmd, "spwsforscan", None)
+    if fn is None:
+        return None
+    try:
+        raw = fn(snum)
+    except Exception:
+        return None
+    if isinstance(raw, _np.ndarray):
+        if raw.ndim != 1:
+            return None
+        if raw.size > 0 and not _np.issubdtype(raw.dtype, _np.integer):
+            return None
+        return {int(x) for x in raw}
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        out: set[int] = set()
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, Integral):
+                return None
+            out.add(int(item))
+        return out
+    return None
+
+
+def _read_band_centre_ghz(
+    ms_str: str,
+    *,
+    selected_spws: set[int] | None = None,
+    warnings: list[str] | None = None,
+) -> tuple[float, list[str]]:
     """
     Return the band centre frequency in GHz across active full-Stokes science
     SPWs (falling back to active SPWs, then all SPWs if active DATA_DESC_ID
-    discovery is unavailable).
+    discovery is unavailable). When `selected_spws` is provided, restrict to
+    that subset with priority full_pol & selected -> active & selected -> selected.
 
     Avoids reading SPW 0 alone (on VLA SDMs SPW 0 is often a setup/pointing
     scan at a different band) and excludes unreferenced DATA_DESCRIPTION rows
@@ -138,12 +190,19 @@ def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
     """
     import numpy as _np
 
+    sel_label = format_spw_ranges(selected_spws) if selected_spws is not None else ""
+    spw_call = (
+        f"tb.open('{ms_str}/SPECTRAL_WINDOW') [spw='{sel_label}']"
+        if selected_spws is not None
+        else f"tb.open('{ms_str}/SPECTRAL_WINDOW')"
+    )
     casa_calls = [
-        f"tb.open('{ms_str}/SPECTRAL_WINDOW')",
+        spw_call,
         f"tb.open('{ms_str}/DATA_DESCRIPTION, POLARIZATION')",
     ]
     active_spws: set[int] | None = None
     full_pol_spws: set[int] = set()
+    corr_readable = False
     try:
         with open_table(ms_str + "/DATA_DESCRIPTION") as dd_tb:
             dd_spws = [int(x) for x in dd_tb.getcol("SPECTRAL_WINDOW_ID")]
@@ -155,8 +214,10 @@ def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
             from ms_inspect.util.selection import corr_codes_by_ddid
 
             codes_by_dd = corr_codes_by_ddid(ms_str)
+            corr_readable = bool(codes_by_dd)
         except Exception:
             codes_by_dd = []
+            corr_readable = False
         cross_codes = {6, 7, 10, 11}
         for ddid, spw_id in enumerate(dd_spws):
             if active_ddids is not None and ddid not in active_ddids:
@@ -168,12 +229,15 @@ def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
     except Exception:
         active_spws = None
         full_pol_spws = set()
+        corr_readable = False
 
     spw_medians: list[float] = []
     active_spw_medians: list[float] = []
     full_pol_medians: list[float] = []
     with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
         for sid in range(tb.nrows()):
+            if selected_spws is not None and sid not in selected_spws:
+                continue
             cf = _np.asarray(tb.getcell("CHAN_FREQ", sid), dtype=float)
             if cf.size == 0:
                 continue
@@ -188,9 +252,56 @@ def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
         chosen = full_pol_medians
     elif active_spw_medians:
         chosen = active_spw_medians
+        if selected_spws is not None and warnings is not None:
+            active_sel = format_spw_ranges(active_spws & selected_spws) if active_spws else ""
+            if corr_readable:
+                warnings.append(
+                    f"Selected SpW(s) {sel_label} contain no active full-Stokes (4-corr) "
+                    f"spectral windows; band_centre_ghz computed from active selected SpW(s) "
+                    f"{active_sel} instead (polarization calibration requires full-Stokes)."
+                )
+            else:
+                warnings.append(
+                    f"Could not read POLARIZATION setup to verify full-Stokes status for "
+                    f"selected SpW(s) {sel_label}; band_centre_ghz computed from active "
+                    f"selected SpW(s) {active_sel}."
+                )
     else:
         chosen = spw_medians
+        if selected_spws is not None and chosen and warnings is not None:
+            if active_spws is not None:
+                active_ms_label = format_spw_ranges(active_spws) or "none"
+                if corr_readable:
+                    warnings.append(
+                        f"Selected SpW(s) {sel_label} have no active rows in MAIN "
+                        f"(active MS SpWs: {active_ms_label}) and no active full-Stokes "
+                        "spectral windows; band_centre_ghz computed from SPECTRAL_WINDOW "
+                        "metadata."
+                    )
+                else:
+                    warnings.append(
+                        f"Selected SpW(s) {sel_label} have no active rows in MAIN "
+                        f"(active MS SpWs: {active_ms_label}) and POLARIZATION setup could not "
+                        "be verified; band_centre_ghz computed from SPECTRAL_WINDOW metadata."
+                    )
+            elif corr_readable:
+                warnings.append(
+                    f"Selected SpW(s) {sel_label} contain no full-Stokes (4-corr) spectral "
+                    "windows; band_centre_ghz computed from selected SpW(s) instead "
+                    "(polarization calibration requires full-Stokes)."
+                )
+            else:
+                warnings.append(
+                    f"Could not read POLARIZATION setup to verify full-Stokes status for "
+                    f"selected SpW(s) {sel_label}; band_centre_ghz computed from "
+                    "SPECTRAL_WINDOW metadata."
+                )
+
     if not chosen:
+        if selected_spws is not None:
+            raise ValueError(
+                f"Selected SpW(s) {sel_label} have no frequency channels in SPECTRAL_WINDOW."
+            )
         raise ValueError("SPECTRAL_WINDOW has no frequency channels.")
     centre_hz = float(_np.median(chosen))
     return centre_hz / 1e9, casa_calls
@@ -198,6 +309,9 @@ def _read_band_centre_ghz(ms_str: str) -> tuple[float, list[str]]:
 
 def _read_fields(
     ms_str: str,
+    *,
+    selected_spws: set[int] | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[list[str], list[tuple[float, float]], dict[int, list[float]], list[str]]:
     """
     One msmd pass over the field table.
@@ -205,7 +319,8 @@ def _read_fields(
     Returns (field_names, coords, scan_midpoints_by_field, casa_calls) where
     coords is per-field J2000 (ra_rad, dec_rad) — (nan, nan) when unreadable —
     and scan_midpoints_by_field maps field_id to the midpoint time (MJD
-    seconds) of every scan that observed it.
+    seconds) of every scan that observed it (filtered to scans intersecting
+    `selected_spws` when provided).
     """
     casa_calls = [
         "msmd.fieldnames()",
@@ -214,8 +329,11 @@ def _read_fields(
         "msmd.fieldsforscan()",
         "msmd.timesforscans()",
     ]
+    if selected_spws is not None:
+        casa_calls.append(f"msmd.spwsforscan() [spw='{format_spw_ranges(selected_spws)}']")
     coords: list[tuple[float, float]] = []
     midpoints: dict[int, list[float]] = {}
+    spwsforscan_failed: list[int] = []
 
     with open_msmd(ms_str) as msmd:
         names = list(msmd.fieldnames())
@@ -230,6 +348,12 @@ def _read_fields(
             midpoints[fid] = []
 
         for snum in sorted(msmd.scannumbers()):
+            if selected_spws is not None:
+                scan_spw_set = _scan_spws(msmd, snum)
+                if scan_spw_set is None:
+                    spwsforscan_failed.append(int(snum))
+                elif scan_spw_set.isdisjoint(selected_spws):
+                    continue
             try:
                 raw_times = msmd.timesforscans([snum])
                 t_mid = (float(min(raw_times)) + float(max(raw_times))) / 2.0
@@ -237,6 +361,12 @@ def _read_fields(
                     midpoints.setdefault(int(fid), []).append(t_mid)
             except Exception:
                 continue
+
+    if spwsforscan_failed and warnings is not None:
+        warnings.append(
+            f"msmd.spwsforscan() unavailable for {len(spwsforscan_failed)} scan(s); "
+            "included those scans unfiltered for PA-spread computation."
+        )
 
     return names, coords, midpoints, casa_calls
 
@@ -497,28 +627,50 @@ def _df_poltype_from_source_knowledge(role_at_band: str) -> tuple[str | None, st
 # ---------------------------------------------------------------------------
 
 
-def run(ms_path: str) -> dict:
+def run(ms_path: str, spw: str = "") -> dict:
     """
     Measure the polarisation-calibration conditions of this dataset.
 
     Inputs:
         ms_path: Path to the Measurement Set.
+        spw:     Whole-SpW CASA selection ('' = all; ':' channel specs rejected).
 
     Returns:
         Standard response envelope with data fields:
-          band_centre_ghz, pol_angle_calibrator, leakage_calibrator,
+          spw, band_centre_ghz, pol_angle_calibrator, leakage_calibrator,
           leakage_cal_candidates, recommended_df_poltype,
           recommended_df_poltype_basis, pa_spread_reference_levels,
           pol_cal_data_epoch, pol_cal_data_source.
     """
+    spw = normalize_spw_sel(spw).strip()
     p = validate_ms_path(ms_path)
     ms_str = str(p)
     casa_calls: list[str] = []
     warnings: list[str] = []
 
+    selected_spws: set[int] | None = None
+    if spw:
+        try:
+            unbounded = parse_spw_ids_unbounded(spw, channels="reject")
+            n_spw = _read_n_spw(ms_str)
+            if n_spw is not None:
+                parsed = parse_spw_selection(spw, n_spw, channels="reject", strict_bounds=True)
+                selected_spws = None if unbounded is None else set(parsed)
+            else:
+                selected_spws = None if unbounded is None else set(unbounded)
+        except ValueError as exc:
+            raise ComputationError(str(exc), ms_path=ms_path) from exc
+        if selected_spws is None:
+            casa_calls.append(f"spw='{spw}' (all SpWs)")
+
     # --- Band centre frequency ---
     try:
-        band_ghz, bw_calls = _read_band_centre_ghz(ms_str)
+        if selected_spws is None:
+            band_ghz, bw_calls = _read_band_centre_ghz(ms_str)
+        else:
+            band_ghz, bw_calls = _read_band_centre_ghz(
+                ms_str, selected_spws=selected_spws, warnings=warnings
+            )
         casa_calls.extend(bw_calls)
         band_ghz_field = field(round(band_ghz, 4), flag="COMPLETE")
     except Exception as e:
@@ -527,7 +679,17 @@ def run(ms_path: str) -> dict:
         band_ghz_field = field(None, flag="UNAVAILABLE", note=str(e))
 
     # --- Fields, coordinates, scan midpoints, array centre ---
-    field_names, field_coords, scan_midpoints, fld_calls = _read_fields(ms_str)
+    if selected_spws is None:
+        field_names, field_coords, scan_midpoints, fld_calls = _read_fields(ms_str)
+    else:
+        field_names, field_coords, scan_midpoints, fld_calls = _read_fields(
+            ms_str, selected_spws=selected_spws, warnings=warnings
+        )
+        if not any(scan_midpoints.values()):
+            warnings.append(
+                f"No scans observed any of the selected SpW(s) {spw!r}; "
+                "calibrator identification and PA spreads are unavailable for this selection."
+            )
     casa_calls.extend(fld_calls)
     field_ids = list(range(len(field_names)))
 
@@ -828,6 +990,7 @@ def run(ms_path: str) -> dict:
         )
 
     data = {
+        "spw": spw,
         "band_centre_ghz": band_ghz_field,
         "pol_angle_calibrator": {
             "available": angle_cal_entry is not None,

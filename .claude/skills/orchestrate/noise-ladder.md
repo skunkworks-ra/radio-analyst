@@ -201,10 +201,10 @@ N7.  Selfcal warrant & MODEL_DATA gate (Step 3):
        5. Delivered <target_prefix> is itself the Stokes I A12 pass
           (<name>_<deconvolver>, NOT a Phase B _rN pass left after a rejected
           Phase C pass).
-       6. ms_verify_model({ms}, field=<target field names>) passes 12-selfcal.md
-          T.prereq (every target field in per_field[], no 'pinned at MODEL=1 Jy
-          default' note, status != 'UNAVAILABLE' on single pointing or >= 1
-          pointing on a multi-pointing mosaic).
+       6. ms_verify_model({ms}, field=<target field names>, spw={SPW_SCOPE})
+          passes 12-selfcal.md T.prereq (every target field in per_field[], no
+          'pinned at MODEL=1 Jy default' note, status != 'UNAVAILABLE' on single
+          pointing or >= 1 pointing on a multi-pointing mosaic).
      - All 6 hold -> set {ACCEPTED_I_PREFIX} = <target_prefix>, call
        ms_record_stage_decision(seq+=1, stage={PENDING_STAGE},
        try={PENDING_TRY}, decision="next", reason="Noise ladder Checks A--C

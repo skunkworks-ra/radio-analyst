@@ -1944,3 +1944,495 @@ def test_probe_target_fields_no_target_intent_uses_active_scans_and_falls_back_c
     )
     names4, ids4, err4, note4 = workflow_state.probe_target_fields("/fake.ms")
     assert err4 is None and note4 is None and names4 == ["CAL", "SRC"] and ids4 == {1}
+
+
+# ---------------------------------------------------------------------------
+# Partial-SPW state machine, observed-SPW probing, and per-(field, spw) checks
+# ---------------------------------------------------------------------------
+
+
+def test_spw_coverage_algebra_and_entry_spw_sel_malformed_handling():
+    from ms_inspect.util.workflow_state import SpwCoverage, entry_spw_sel, parse_entry_spws
+
+    empty = SpwCoverage.empty()
+    full = SpwCoverage.all()
+    assert empty.is_empty() and not empty.is_partial() and not empty.is_all_unrevoked()
+    assert full.is_all_unrevoked() and not full.is_partial() and not full.is_empty()
+
+    # Set union across disjoint SPW subsets.
+    cov = empty.add({0, 1, 2}).add({3, 4})
+    assert cov.is_partial()
+    assert cov.uncovered({0, 1, 2, 3, 4}) == set()
+    assert cov.uncovered({0, 1, 5}) == {5}
+
+    # Co-finite revocation and recovery.
+    rev = full.remove({0, 1})
+    assert rev.is_partial() and not rev.is_all_unrevoked()
+    assert rev.uncovered({0, 1, 2, 3}) == {0, 1}
+    assert rev.add({0, 1}).is_all_unrevoked()
+    assert rev.union_cov(SpwCoverage.of({0})).uncovered({0, 1, 2}) == {1}
+    assert rev.intersect({0, 1, 2, 3}) == SpwCoverage.of({2, 3})
+
+    # Legacy missing spw -> "", blank measurement falls back to params, non-str -> None.
+    assert entry_spw_sel({"stage": "applycal", "measurement": {"field": "T"}}) == ""
+    assert (
+        entry_spw_sel(
+            {
+                "stage": "applycal",
+                "measurement": {"field": "T", "spw": "   "},
+                "params": {"spw": "2~9"},
+            }
+        )
+        == "2~9"
+    )
+    assert (
+        entry_spw_sel(
+            {
+                "stage": "applycal",
+                "measurement": {"field": "T", "spw": "2~5"},
+                "params": {"spw": "0~9"},
+            }
+        )
+        == "2~5"
+    )
+    for bad in (42, True, {"spw": "0"}):
+        assert entry_spw_sel({"stage": "applycal", "measurement": {"spw": bad}}) is None
+        assert parse_entry_spws(None) == (False, None)
+        assert parse_entry_spws(bad) == (False, None)
+
+    # postcal_flag keep_spw / drop_spw handling.
+    assert (
+        entry_spw_sel({"stage": "postcal_flag", "params": {"keep_spw": "0~7", "drop_spw": "8~9"}})
+        == "0~7,8~9"
+    )
+    assert (
+        entry_spw_sel({"stage": "postcal_flag", "params": {"keep_spw": "", "drop_spw": "8~9"}})
+        == ""
+    )
+    assert entry_spw_sel({"stage": "postcal_flag", "params": {"keep_spw": 7}}) is None
+
+    # Channel syntax rejected for applycal, stripped for postcal stages.
+    assert parse_entry_spws("0:5~58", allow_channels=False) == (False, None)
+    assert parse_entry_spws("0:5~58", allow_channels=True) == (True, {0})
+    assert parse_entry_spws("!0", allow_channels=True) == (False, None)
+
+
+def test_probe_unflagged_field_spws_honors_flag_row_and_queries_per_ddid(monkeypatch):
+    import numpy as np
+
+    from ms_inspect.util import workflow_state
+
+    queries: list[str] = []
+
+    class _FakeSub:
+        def __init__(self, flag, flag_row):
+            self._flag = flag
+            self._flag_row = flag_row
+
+        def nrows(self):
+            return self._flag.shape[-1] if self._flag.size else 0
+
+        def getcol(self, col, startrow=0, nrow=-1):
+            if col == "FLAG":
+                return self._flag[:, :, startrow : startrow + nrow]
+            if col == "FLAG_ROW":
+                return self._flag_row[startrow : startrow + nrow]
+            raise KeyError(col)
+
+        def close(self):
+            return True
+
+    class _FakeMain:
+        def colnames(self):
+            return ["DATA", "FLAG", "FLAG_ROW"]
+
+        def query(self, clause):
+            queries.append(clause)
+            # SPW 0 (dd 0): FLAG=False everywhere, but FLAG_ROW=True everywhere (fully flagged!)
+            if "DATA_DESC_ID == 0" in clause:
+                return _FakeSub(
+                    np.zeros((2, 4, 3), dtype=bool),
+                    np.ones(3, dtype=bool),
+                )
+            # SPW 1 (dd 1): 0 rows (reindex=False ghost)
+            if "DATA_DESC_ID == 1" in clause:
+                return _FakeSub(np.zeros((2, 4, 0), dtype=bool), np.zeros(0, dtype=bool))
+            # SPW 2 has TWO DDIDs (dd 2 fully flagged with 2 corr, dd 3 live with 4 corr!)
+            if "DATA_DESC_ID == 2" in clause:
+                return _FakeSub(np.ones((2, 4, 2), dtype=bool), np.zeros(2, dtype=bool))
+            if "DATA_DESC_ID == 3" in clause:
+                fl = np.ones((4, 8, 2), dtype=bool)
+                fl[0, 0, 1] = False
+                return _FakeSub(fl, np.array([True, False], dtype=bool))
+            return _FakeSub(np.zeros((2, 4, 0), dtype=bool), np.zeros(0, dtype=bool))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _FakeDD:
+        def getcol(self, col):
+            assert col == "SPECTRAL_WINDOW_ID"
+            return [0, 1, 2, 2]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    def _open(path, *_a, **_k):
+        if path.endswith("/DATA_DESCRIPTION"):
+            return _FakeDD()
+        return _FakeMain()
+
+    monkeypatch.setattr(workflow_state, "open_table", _open)
+    live = workflow_state.probe_unflagged_field_spws("/fake.ms", {1: {0, 1, 2}})
+    assert live == {1: {2}}
+    # Verify per-DDID queries (never DATA_DESC_ID IN [...]) and !FLAG_ROW predicate.
+    assert all("DATA_DESC_ID ==" in q and "!FLAG_ROW" in q for q in queries)
+    assert all("DATA_DESC_ID IN" not in q for q in queries)
+
+    # Graceful degradation when DATA_DESCRIPTION or MAIN raises.
+    monkeypatch.setattr(
+        workflow_state, "open_table", lambda *_a, **_k: (_ for _ in ()).throw(OSError("no casa"))
+    )
+    assert workflow_state.probe_unflagged_field_spws("/fake.ms", {1: {0, 1, 2}}) == {1: {0, 1, 2}}
+
+
+def test_workflow_status_fast_path_skips_spw_probe_pre_applycal_and_full_spw(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    probe_calls = 0
+
+    def _count_probe(*_a, **_k):
+        nonlocal probe_calls
+        probe_calls += 1
+        return {1: set(range(16))}
+
+    monkeypatch.setattr(workflow_status, "probe_field_observed_spws", _count_probe)
+    _solved(ms, workdir, monkeypatch)
+
+    # Pre-applycal: zero MAIN/SPW probes.
+    assert _run(ms, workdir)["data"]["next_recommended_step"] == "applycal_target"
+    assert probe_calls == 0
+
+    # Full-SPW legacy applycal (no "spw" key): zero MAIN/SPW probes.
+    _apply(workdir, ms, "T")
+    res_full = _run(ms, workdir)["data"]
+    assert res_full["target_applied_all_fields"]["value"] is True
+    assert res_full["corrected_populated_target"]["value"] is True
+    assert res_full["corrected_populated_target"]["flag"] == "COMPLETE"
+    assert res_full["uncalibrated_target_spws"] == {}
+    assert probe_calls == 0
+
+
+def test_workflow_status_partial_spw_reindex_union_and_disjoint_revocation(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+
+    # 1. Partial applycal(spw='2~9') against observed {0..15} MUST NOT report COMPLETE.
+    monkeypatch.setattr(
+        workflow_status, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(16))}
+    )
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "spw": "2~9",
+            "corrected_data": True,
+            "parang": True,
+            "pol_types": [],
+        },
+    )
+    res_part = _run(ms, workdir)
+    d_part = res_part["data"]
+    assert d_part["target_applied_all_fields"]["value"] is False
+    assert d_part["corrected_populated_target"]["value"] is False
+    assert d_part["corrected_populated_target"]["flag"] == "PARTIAL"
+    assert d_part["next_recommended_step"] == "applycal_target"
+    assert d_part["uncalibrated_target_spws"] == {"T": [0, 1, 10, 11, 12, 13, 14, 15]}
+    assert any(
+        "Partial applycal SpW coverage" in w and "0~1,10~15" in w for w in res_part["warnings"]
+    )
+
+    # 2. On reindex=False / setup-SPW MS where target only has observed unflagged SPWs {2..9},
+    #    the exact same applycal(spw='2~9') covers 100% of T's SPWs!
+    monkeypatch.setattr(
+        workflow_status, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(2, 10))}
+    )
+    res_reidx = _run(ms, workdir)
+    d_reidx = res_reidx["data"]
+    assert d_reidx["target_applied_all_fields"]["value"] is True
+    assert d_reidx["corrected_populated_target"]["value"] is True
+    assert d_reidx["corrected_populated_target"]["flag"] == "COMPLETE"
+    assert d_reidx["uncalibrated_target_spws"] == {}
+    assert d_reidx["next_recommended_step"] == "postcal_target_rfi"
+
+    # 3. Back to observed {0..15}: union with applycal(spw='0~1,10~15') completes coverage!
+    monkeypatch.setattr(
+        workflow_status, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(16))}
+    )
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "spw": "0~1,10~15",
+            "corrected_data": True,
+            "parang": True,
+            "pol_types": [],
+        },
+    )
+    d_union = _run(ms, workdir)["data"]
+    assert d_union["target_applied_all_fields"]["value"] is True
+    assert d_union["corrected_populated_target"]["value"] is True
+    assert d_union["corrected_populated_target"]["flag"] == "COMPLETE"
+    assert d_union["uncalibrated_target_spws"] == {}
+
+    # 4. Disjoint-SPW calonly revokes ONLY 8~15, keeping 0~7 covered.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "spw": "8~15",
+            "corrected_data": True,
+            "applymode": "calonly",
+            "pol_types": [],
+        },
+    )
+    d_calonly = _run(ms, workdir)["data"]
+    assert d_calonly["target_applied_all_fields"]["value"] is False
+    assert d_calonly["uncalibrated_target_spws"] == {"T": list(range(8, 16))}
+
+    # Re-applying calflag on 8~15 restores full coverage.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "spw": "8~15",
+            "corrected_data": True,
+            "applymode": "calflag",
+            "pol_types": [],
+        },
+    )
+    assert _run(ms, workdir)["data"]["target_applied_all_fields"]["value"] is True
+
+
+def test_workflow_status_partial_pol_spw_and_disjoint_stokes_i_non_revocation(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    _solved(ms, workdir, monkeypatch)
+    _kcross(workdir)
+    _dterms(workdir)
+    _xf(workdir)
+    monkeypatch.setattr(
+        workflow_status, "probe_field_observed_spws", lambda _ms, _fids: {1: set(range(16))}
+    )
+
+    # Stokes-I full applycal: zero pol SPWs applied -> pol_applied_target stays flag=COMPLETE.
+    _apply(workdir, ms, "T", pol_types=())
+    d0 = _run(ms, workdir, "IQUV")["data"]
+    assert d0["pol_applied_target"]["value"] is False
+    assert d0["pol_applied_target"]["flag"] == "COMPLETE"
+    assert d0["uncalibrated_pol_target_spws"] == {}
+
+    # Partial pol applycal(spw='2~9') -> PARTIAL flag, uncalibrated_pol_target_spws populated.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "spw": "2~9",
+            "corrected_data": True,
+            "parang": True,
+            "pol_types": ["Kcross", "Df", "Xf"],
+        },
+    )
+    res1 = _run(ms, workdir, "IQUV")
+    d1 = res1["data"]
+    assert d1["pol_applied_target"]["value"] is False
+    assert d1["pol_applied_target"]["flag"] == "PARTIAL"
+    assert d1["next_recommended_step"] == "applycal_pol_target"
+    assert d1["uncalibrated_pol_target_spws"] == {"T": [0, 1, 10, 11, 12, 13, 14, 15]}
+    assert any("Partial polarization applycal SpW coverage" in w for w in res1["warnings"])
+
+    # Disjoint-SPW Stokes-I applycal(spw='10~15', pol_types=[]) does NOT revoke 2~9 pol coverage.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "spw": "10~15",
+            "corrected_data": True,
+            "parang": True,
+            "pol_types": [],
+        },
+    )
+    d2 = _run(ms, workdir, "IQUV")["data"]
+    assert d2["uncalibrated_pol_target_spws"] == {"T": [0, 1, 10, 11, 12, 13, 14, 15]}
+
+    # Completing pol applycal on remaining SPWs reaches postcal_target_rfi.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={
+            "field": "T",
+            "spw": "0~1,10~15",
+            "corrected_data": True,
+            "parang": True,
+            "pol_types": ["Kcross", "Df", "Xf"],
+        },
+    )
+    d3 = _run(ms, workdir, "IQUV")["data"]
+    assert d3["pol_applied_target"]["value"] is True
+    assert d3["pol_applied_target"]["flag"] == "COMPLETE"
+    assert d3["uncalibrated_pol_target_spws"] == {}
+    assert d3["next_recommended_step"] == "postcal_target_rfi"
+
+
+def test_workflow_status_mock_ms_unknown_spws_and_malformed_spw(fake_ms, monkeypatch):
+    ms, workdir = fake_ms
+    monkeypatch.setattr(
+        workflow_status,
+        "_probe_target_fields",
+        lambda _ms: (["CAL", "T1", "T2"], {1, 2}, None, None),
+    )
+    monkeypatch.setattr(workflow_status, "probe_field_observed_spws", lambda _ms, _fids: None)
+    _solved(ms, workdir, monkeypatch)
+
+    # T1 has partial SPW '2~9', T2 has none applied -> never emits "only SpWs '' applied".
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={"field": "T1", "spw": "2~9", "corrected_data": True, "pol_types": []},
+    )
+    d = _run(ms, workdir)["data"]
+    assert d["target_applied_all_fields"]["value"] is False
+    assert d["uncalibrated_target_spws"]["T1"] == "unknown (only SpWs '2~9' applied)"
+    assert d["uncalibrated_target_spws"]["T2"] == "all (none applied)"
+
+    # Malformed non-string spw=42 never grants coverage and emits an unreadable-SpW warning.
+    _log(
+        workdir,
+        "applycal",
+        product=str(ms),
+        measurement={"field": "T2", "spw": 42, "corrected_data": True, "pol_types": []},
+    )
+    res_bad = _run(ms, workdir)
+    assert res_bad["data"]["target_applied_all_fields"]["value"] is False
+    assert any("unreadable SpW selection" in w and "42" in w for w in res_bad["warnings"])
+
+
+def test_target_postcal_checked_per_field_and_spw(fake_ms):
+    from ms_inspect.util.workflow_state import target_postcal_checked
+
+    ms, _workdir = fake_ms
+    ms_r = ms.resolve()
+    names = ["CAL", "T"]
+    tids = {1}
+    obs = {1: set(range(16))}
+
+    # 1. Checking spw='2' alone after applycal(spw='0~15') does NOT mark all SPWs checked.
+    entries = [
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T", "spw": "0~15"},
+        },
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T", "spw": "2"},
+        },
+    ]
+    assert target_postcal_checked(entries, ms_r, names, tids, observed_spws_by_field=obs) == (
+        False,
+        0,
+        True,
+    )
+    assert target_postcal_checked(entries, ms_r, names, tids) == (False, 0, True)
+
+    # 2. Interleaved apply(0~7) -> check(0~7) -> apply(8~15) preserves 0~7 check!
+    entries_inter = [
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T", "spw": "0~7"},
+        },
+        {
+            "stage": "spw_amp_severity",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"datacolumn": "CORRECTED_DATA", "field": "T", "spw": "0~7"},
+        },
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T", "spw": "8~15"},
+        },
+    ]
+    assert target_postcal_checked(entries_inter, ms_r, names, tids, observed_spws_by_field=obs) == (
+        False,
+        0,
+        True,
+    )
+    # Checking ONLY 8~15 completes 0~15 because 0~7 stayed checked!
+    entries_inter.append(
+        {
+            "stage": "rflag",
+            "product": str(ms),
+            "exists": True,
+            "params": {"spw": "8~15:5~58"},
+            "measurement": {"field": "T"},
+        }
+    )
+    assert target_postcal_checked(entries_inter, ms_r, names, tids, observed_spws_by_field=obs) == (
+        True,
+        0,
+        True,
+    )
+
+    # Re-applying 8~15 clears ONLY 8~15; postcal_flag(keep_spw='8~13', drop_spw='14~15') restores!
+    entries_inter.append(
+        {
+            "stage": "applycal",
+            "product": str(ms),
+            "exists": True,
+            "measurement": {"field": "T", "spw": "8~15"},
+        }
+    )
+    assert target_postcal_checked(entries_inter, ms_r, names, tids, observed_spws_by_field=obs) == (
+        False,
+        0,
+        True,
+    )
+    entries_inter.append(
+        {
+            "stage": "postcal_flag",
+            "product": str(ms),
+            "exists": True,
+            "params": {"keep_spw": "8~13", "drop_spw": "14~15"},
+            "measurement": {"field": "T"},
+        }
+    )
+    assert target_postcal_checked(entries_inter, ms_r, names, tids, observed_spws_by_field=obs) == (
+        True,
+        0,
+        True,
+    )

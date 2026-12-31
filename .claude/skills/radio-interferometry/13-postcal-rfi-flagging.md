@@ -30,11 +30,13 @@ R1.  Validate inputs and scope (Step 1):
        verifying they are null; mosaic callers must pass
        mosaic_groups[].field_names, never group_name). If any check fails ->
        hard stop.
-     - Set {ORIG_INPUT_SPW} (immutable) = explicit continuum spw: argument if
-       given (whole-SPW ID / range syntax only, e.g. '2,3,4,5' or '0~15', no
-       ':' slices, no '*', no names), else ''. Initialize {R1_SPW} =
-       {ORIG_INPUT_SPW}. (Exempt spectral-line / maser SPWs and rest-frequency
-       line windows by passing only continuum SPWs in {ORIG_INPUT_SPW}.)
+     - Set {ORIG_INPUT_SPW} (immutable) = explicit continuum spw: argument
+       stripped of any :chan suffix if given, normalizing wildcard '*'
+       (including stripped '*:chan') to '' (whole-SPW ID / range syntax only,
+       e.g. '2,3,4,5' or '0~15', no ':' slices, no '*', no names), else ''.
+       Initialize {R1_SPW} = {ORIG_INPUT_SPW}. (Exempt spectral-line / maser
+       SPWs and rest-frequency line windows by passing only continuum SPWs in
+       {ORIG_INPUT_SPW}.)
      - Set {R1_TIME} / {R1_FREQ} = retry-specified timedevscale / freqdevscale
        if supplied, else T.rflag Round 1 defaults (5.0 / 5.0).
      - Set {FORCE_RFLAG} = True if force_rflag: true or retry thresholds were
@@ -202,7 +204,7 @@ Before every `ms_apply_rflag` call, write a one-line provenance check
 | `{VIS}` | provided | full calibrated MS path (`CORRECTED_DATA` populated on targets) |
 | `{WORKDIR}` | provided | working directory for generated scripts and `stage_log.jsonl` |
 | `{TARGET_FIELD}` | `field:` arg, verified via `ms_field_list` | comma-separated target field names (never numeric IDs, never calibrators, never mosaic `group_name`) |
-| `{ORIG_INPUT_SPW}` | `spw:` arg (optional, immutable) | original continuum SPW selection in whole-SPW ID/range CASA syntax (`'2,3,4,5'` or `'0~15'`; no `:` or `*`), or `''` when all SPWs are continuum; never overwritten during `R1`--`R6` |
+| `{ORIG_INPUT_SPW}` | `spw:` arg (optional, immutable) | original continuum SPW selection stripped of any `:chan` suffix, normalizing wildcard `'*'` (including stripped `'*:chan'`) to `''` (whole-SPW ID/range CASA syntax `'2,3,4,5'` or `'0~15'`; no `:` or `*`), or `''` when all SPWs are continuum; never overwritten during `R1`--`R6` |
 | `{R1_SPW}` | `R1` / `R5` -> `R3` | continuum SPW selection for Round 1 `ms_apply_rflag` (initialized to `{ORIG_INPUT_SPW}`, updated to `{SURVIVING_SPWS}` only if `R5` routes `{ROUNDS_RUN} == 0` -> `R3`) |
 | `{FORCE_RFLAG}` | `force_rflag:` or retry arg | `True` when caller requests Round 1 regardless of `R2` `T.spectrum` (e.g. time-domain burst); default `False` |
 | `{MAX_ROUNDS}` | `max_rounds:` arg (optional) | `1` or `2` (default `2`; never `> 2`) |
@@ -225,9 +227,9 @@ ms_field_list(ms_path={VIS})
 Verify every name in `{TARGET_FIELD}` exists in `fields[].name` with no
 calibrator role (`field_role` is `["target"]` or `null`, and
 `calibrator_match` / `pol_calibrator` are `null` or omitted on slimmed mosaic
-entries). Set immutable `{ORIG_INPUT_SPW}` from `spw:` (whole-SPW ID/range
-syntax only, or `''` if all SPWs are continuum), initialize `{R1_SPW} =
-{ORIG_INPUT_SPW}`, `{FORCE_RFLAG}` from `force_rflag:` / retry args, and
+entries). Set immutable `{ORIG_INPUT_SPW}` from `spw:` stripped of any `:chan`
+suffix (normalizing wildcard `'*'` to `''`; whole-SPW ID/range syntax only, or
+`''` if all SPWs are continuum), initialize `{R1_SPW} = {ORIG_INPUT_SPW}`, `{FORCE_RFLAG}` from `force_rflag:` / retry args, and
 `{MAX_ROUNDS}` from `max_rounds:` (`<= 2`).
 
 ---

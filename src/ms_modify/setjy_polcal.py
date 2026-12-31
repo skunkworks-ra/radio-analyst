@@ -38,7 +38,11 @@ from pathlib import Path
 
 from ms_inspect.exceptions import ComputationError
 from ms_inspect.util.casa_context import open_table, validate_ms_path
-from ms_inspect.util.conversions import mjd_seconds_to_unix
+from ms_inspect.util.conversions import (
+    corr_codes_to_labels,
+    is_full_stokes,
+    mjd_seconds_to_unix,
+)
 from ms_inspect.util.formatting import field as fmt_field
 from ms_inspect.util.formatting import normalize_spw_sel, response_envelope
 from ms_inspect.util.logs import write_script
@@ -47,12 +51,27 @@ from ms_inspect.util.polcal_setjy_fit import (
     fit_stokes_i_adaptive,
     resolve_epoch,
 )
+from ms_inspect.util.selection import (
+    format_spw_ranges,
+    parse_spw_ids_unbounded,
+    parse_spw_selection,
+)
 from ms_modify.pathguard import next_script_path
 
 TOOL_NAME = "ms_setjy_polcal"
 
 _PB_STANDARD = "Perley-Butler 2017"
 _DEFAULT_MIN_CHUNK_MHZ = 32.0
+
+
+def _escape_docstring_token(text: str) -> str:
+    """Escape characters that could break or trigger warnings inside a triple-quoted docstring."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"""', '\\"\\"\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
 
 
 def _full_pol_spw_ids(ms_str: str) -> set[int]:
@@ -63,11 +82,10 @@ def _full_pol_spw_ids(ms_str: str) -> set[int]:
         codes_by_dd = corr_codes_by_ddid(ms_str)
         with open_table(ms_str + "/DATA_DESCRIPTION") as dd_tb:
             dd_spws = [int(x) for x in dd_tb.getcol("SPECTRAL_WINDOW_ID")]
-        cross_codes = {6, 7, 10, 11}
         return {
             spw_id
             for spw_id, codes in zip(dd_spws, codes_by_dd, strict=False)
-            if any(int(c) in cross_codes for c in codes)
+            if is_full_stokes(corr_codes_to_labels(codes))
         }
     except Exception:
         return set()
@@ -76,25 +94,84 @@ def _full_pol_spw_ids(ms_str: str) -> set[int]:
 def _parse_spw_filter(spw_sel: str, n_spw: int) -> set[int]:
     if not spw_sel:
         return set(range(n_spw))
-    from ms_inspect.tools.radiometer_estimate import parse_spw_selection
+    return set(
+        parse_spw_selection(
+            spw_sel,
+            n_spw=n_spw,
+            channels="reject",
+            allow_wildcard=True,
+            strict_bounds=True,
+        )
+    )
 
-    return set(parse_spw_selection(spw_sel, n_spw))
+
+def _is_wildcard_spw(spw: str) -> bool:
+    """True when a normalized SpW selection contains a wildcard '*' token."""
+    return any(tok.strip() == "*" for tok in spw.split(","))
+
+
+def _resolve_polcal_spw_selection(
+    ms_str: str,
+    spw: str,
+    n_spw: int,
+) -> tuple[list[int] | None, list[int]]:
+    """Resolve effective full-Stokes SpWs and any dropped non-full-Stokes SpWs.
+
+    When the MS contains full-Stokes (4-correlation) SpWs, all selections
+    (including empty ``''`` and wildcard ``'*'``) are intersected with them so
+    2-correlation SpWs are never overwritten with a 4-correlation polarization
+    model. On 2-correlation-only MSs where no full-Stokes SpWs exist, empty and
+    wildcard-all selections return ``(None, [])`` while explicit selections are
+    preserved as-is.
+    """
+    full_pol = {i for i in _full_pol_spw_ids(ms_str) if 0 <= i < n_spw}
+    if spw:
+        try:
+            allowed = _parse_spw_filter(spw, n_spw)
+        except ValueError as exc:
+            raise ComputationError(
+                f"Invalid spw selection for {TOOL_NAME}: {exc}",
+                ms_path=ms_str,
+            ) from None
+    else:
+        allowed = set(range(n_spw))
+
+    if full_pol:
+        intersected = sorted(allowed & full_pol)
+        dropped = sorted(allowed - full_pol)
+        if not intersected:
+            raise ComputationError(
+                f"spw={spw!r} selects no full-Stokes (4-correlation) SpWs "
+                f"(requested: {format_spw_ranges(allowed)}, full-Stokes SpWs in MS: "
+                f"{format_spw_ranges(full_pol)}). Polarization calibration models "
+                "require full-Stokes SpWs.",
+                ms_path=ms_str,
+            )
+        return intersected, dropped
+    if spw and not _is_wildcard_spw(spw):
+        return sorted(i for i in allowed if 0 <= i < n_spw), []
+    return None, []
+
+
+def _select_polcal_spw_ids_and_dropped(
+    ms_str: str,
+    spw: str = "",
+) -> tuple[list[int] | None, list[int]]:
+    """Return ``(selected_spw_ids, dropped_non_full_pol)``; re-raises ComputationError."""
+    try:
+        with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
+            n_spw = int(tb.nrows())
+        return _resolve_polcal_spw_selection(ms_str, spw, n_spw)
+    except ComputationError:
+        raise
+    except Exception:
+        return None, []
 
 
 def _select_polcal_spw_ids(ms_str: str, spw: str = "") -> list[int] | None:
     """Return sorted SPW IDs to include in polarization model fits and probes."""
-    try:
-        full_pol = _full_pol_spw_ids(ms_str)
-        with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
-            n_spw = int(tb.nrows())
-        if spw:
-            allowed = _parse_spw_filter(spw, n_spw)
-            return sorted(i for i in allowed if 0 <= i < n_spw)
-        if full_pol:
-            return sorted(i for i in full_pol if 0 <= i < n_spw)
-        return None
-    except Exception:
-        return None
+    selected, _dropped = _select_polcal_spw_ids_and_dropped(ms_str, spw=spw)
+    return selected
 
 
 def _read_band_range_ghz(ms_str: str, spw: str = "") -> tuple[float, float]:
@@ -106,12 +183,12 @@ def _read_band_range_ghz(ms_str: str, spw: str = "") -> tuple[float, float]:
     """
     import numpy as np
 
-    full_pol = _full_pol_spw_ids(ms_str)
     los: list[float] = []
     his: list[float] = []
     with open_table(ms_str + "/SPECTRAL_WINDOW") as tb:
         n_spw = int(tb.nrows())
-        allowed = _parse_spw_filter(spw, n_spw) if spw else (full_pol or set(range(n_spw)))
+        selected, _dropped = _resolve_polcal_spw_selection(ms_str, spw, n_spw)
+        allowed = selected if selected is not None else list(range(n_spw))
         for i in sorted(allowed):
             if i < 0 or i >= n_spw:
                 continue
@@ -158,18 +235,21 @@ def _build_script(
 
     record_line = (
         f'_record_stage({workdir!r}, "setjy_polcal", ms_path, '
-        f'{{"field": {field!r}, "flux_jy": round(flux_at_ref, 4), "reffreq_ghz": reffreq_ghz}})\n'
+        f'{{"field": {field!r}, "spw": {spw!r}, "flux_jy": round(flux_at_ref, 4), '
+        f'"reffreq_ghz": reffreq_ghz}})\n'
         if workdir
         else ""
     )
     spw_arg_line = f"    spw={spw!r},\n" if spw else ""
+    cal_doc = _escape_docstring_token(str(calibrator))
+    field_doc = repr(field).replace('"""', r"\"\"\"")
     return f"""\
 #!/usr/bin/env python
 \"\"\"
 Auto-generated by ms_setjy_polcal (ms_modify).
 Run with: python setjy_polcal.py
 
-Polarization angle calibrator: {calibrator} (field {field!r})
+Polarization angle calibrator: {cal_doc} (field {field_doc})
 Reference frequency: {reffreq_ghz} GHz
 
 Stokes I (flux@reffreq + spix) is probed from CASA's Perley-Butler 2017 flux
@@ -202,7 +282,7 @@ def _probe_selections():
     msmd.open(ms_path)
     try:
         spws = sorted(int(s) for s in msmd.spwsforfield(field))
-        if allowed_spws:
+        if allowed_spws is not None:
             spws = [s for s in spws if s in set(allowed_spws)]
         sels = []
         for spw in spws:
@@ -237,6 +317,11 @@ def _extract_stokes_i(ret):
 
 # --- Probe Perley-Butler Stokes I per chunk ---
 selections = _probe_selections()
+if not selections:
+    raise RuntimeError(
+        f"Perley-Butler probe found no spectral window chunks for field {{field!r}} "
+        f"(allowed_spws={{allowed_spws!r}})."
+    )
 freqs_ghz, fluxes_jy = [], []
 for sel, fghz in selections:
     ret = setjy(
@@ -296,7 +381,7 @@ def _probe_stokes_i_in_process(
     selections: list[tuple[str, float]] = []
     with open_msmd(ms_str) as msmd:
         spws = sorted(int(s) for s in msmd.spwsforfield(field))
-        if allowed_spws:
+        if allowed_spws is not None:
             spws = [s for s in spws if s in set(allowed_spws)]
         for spw in spws:
             chan_hz = np.asarray(msmd.chanfreqs(spw), dtype=float)
@@ -395,17 +480,42 @@ def run(
             ms_path=ms_path,
         )
 
-    spw = normalize_spw_sel(spw)
+    spw = normalize_spw_sel(spw or "").strip()
+    if spw:
+        try:
+            parse_spw_ids_unbounded(spw, channels="reject", allow_wildcard=True)
+        except ValueError as exc:
+            raise ComputationError(
+                f"Invalid spw selection for {TOOL_NAME}: {exc}",
+                ms_path=ms_path,
+            ) from None
+
     lookup_name = calibrator_name or field
 
     # Restrict all fits to the observed full-Stokes / selected band (spix/polindex/polangle
     # are per-band local expansions about reffreq, not global wideband fits).
-    selected_spws = _select_polcal_spw_ids(ms_str, spw=spw)
+    is_all_spw = not spw or _is_wildcard_spw(spw)
+    selected_spws, dropped_non_full_pol = _select_polcal_spw_ids_and_dropped(ms_str, spw=spw)
+    if dropped_non_full_pol and selected_spws:
+        effective_spw = format_spw_ranges(selected_spws)
+        scope_prefix = "MS includes" if is_all_spw else f"Explicit spw={spw!r} included"
+        warnings.append(
+            f"{scope_prefix} non-full-Stokes SpW(s) "
+            f"{format_spw_ranges(dropped_non_full_pol)}; restricted polarization fit "
+            f"and model to full-Stokes SpW(s) {effective_spw}."
+        )
+    else:
+        effective_spw = "" if is_all_spw else spw
+
     try:
         band_lo, band_hi = (
-            _read_band_range_ghz(ms_str, spw=spw) if spw else _read_band_range_ghz(ms_str)
+            _read_band_range_ghz(ms_str, spw=effective_spw)
+            if effective_spw
+            else _read_band_range_ghz(ms_str)
         )
         casa_calls.append("tb.open(SPECTRAL_WINDOW) → CHAN_FREQ (band range)")
+    except ComputationError:
+        raise
     except Exception as exc:
         band_lo = band_hi = None
         warnings.append(
@@ -423,7 +533,8 @@ def run(
                 ms_path=ms_path,
             )
         reffreq_ghz = round((band_lo + band_hi) / 2.0, 6)
-        reffreq_source = "band centre from SPECTRAL_WINDOW (all SpWs)"
+        spw_scope_label = "selected SpWs" if effective_spw else "all SpWs"
+        reffreq_source = f"band centre from SPECTRAL_WINDOW ({spw_scope_label})"
     else:
         reffreq_source = "caller"
 
@@ -514,7 +625,7 @@ def run(
         polangle,
         min_chunk_mhz,
         workdir=str(workdir_path),
-        spw=spw,
+        spw=effective_spw,
         allowed_spws=selected_spws,
     )
     write_script(script_path, script_content)
@@ -537,6 +648,7 @@ def run(
     base_data: dict = {
         "script_path": fmt_field(script_path),
         "calibrator": fmt_field(lookup_name),
+        "spw": effective_spw,
         "epoch": epoch,
         "reffreq_ghz": reffreq_ghz,
         "reffreq_source": reffreq_source,
@@ -598,8 +710,9 @@ def run(
 
     from casatasks import setjy  # type: ignore[import]
 
+    spw_log = f", spw={effective_spw!r}" if effective_spw else ""
     casa_calls.append(
-        f"casatasks.setjy(field='{field}', standard='manual', reffreq={reffreq_ghz}GHz)"
+        f"casatasks.setjy(field='{field}'{spw_log}, standard='manual', reffreq={reffreq_ghz}GHz)"
     )
     setjy_kwargs: dict = {
         "vis": ms_str,
@@ -613,8 +726,8 @@ def run(
         "scalebychan": True,
         "usescratch": True,
     }
-    if spw:
-        setjy_kwargs["spw"] = spw
+    if effective_spw:
+        setjy_kwargs["spw"] = effective_spw
     setjy(**setjy_kwargs)
     from ms_inspect.util.stage_log import record_stage
 
@@ -622,7 +735,12 @@ def run(
         str(workdir_path),
         "setjy_polcal",
         ms_str,
-        {"field": field, "flux_jy": round(flux_at_ref, 4), "reffreq_ghz": reffreq_ghz},
+        {
+            "field": field,
+            "spw": effective_spw,
+            "flux_jy": round(flux_at_ref, 4),
+            "reffreq_ghz": reffreq_ghz,
+        },
     )
     base_data["executed"] = True
     base_data["flux_jy"] = fmt_field(round(flux_at_ref, 4))

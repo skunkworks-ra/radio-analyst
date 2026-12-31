@@ -423,10 +423,7 @@ class ApplyPreflagInput(BaseModel):
     workdir: str = Field(..., description="Existing output directory.", min_length=1)
     cal_fields: str = Field(
         default="",
-        description=(
-            "CASA field selection for calibrators (e.g. '3C147,3C286'). "
-            "Required when do_split=True; ignored when do_split=False."
-        ),
+        description="Calibrator field selection (e.g. '3C147,3C286'); required if do_split=True.",
     )
     online_flag_file: str = Field(
         default="",
@@ -443,33 +440,23 @@ class ApplyPreflagInput(BaseModel):
     )
     quack_interval_s: float = Field(
         default=5.0,
-        description=(
-            "Seconds flagged at the start of each scan (quackmode='beg'); the first "
-            "integrations read low. Default 5.0; 0 disables."
-        ),
+        description="Scan-start seconds to quack (quackmode='beg', default 5.0; 0 disables).",
         ge=0.0,
     )
     spw: str = Field(
         default="",
         description=(
-            "Optional whole-SpW selection for calibrators.ms ('2~9', '0,3'; no channel ranges;"
-            " empty = all SpWs). Copied with mstransform(reindex=False) so calibrators.ms"
-            " keeps the full MS SpW IDs and caltables apply to the right SpWs."
+            "Whole-SpW selection (no ':chan'; '' = all). Scopes tfcrop (incl. do_split=False) "
+            "and mstransform(reindex=False) split."
         ),
     )
     do_split: bool = Field(
         default=True,
-        description=(
-            "If True (default), split cal_fields to workdir/calibrators.ms after flagging. "
-            "If False, run flagdata(mode='list') in place on ms_path without splitting."
-        ),
+        description="True (default) splits cal_fields to workdir/calibrators.ms; False flags ms_path in place.",
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "False (default) writes preflag_cmds.txt + preflag.py; "
-            "True runs flagdata(mode='list') (plus split if do_split=True) in-process."
-        ),
+        description="False writes preflag_cmds.txt + preflag.py; True runs in-process.",
     )
     debug: bool = _debug_field()
     debug_params: dict[str, dict[str, Any]] = _debug_params_field()
@@ -502,6 +489,10 @@ class SetjyInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     ms_path: str = Field(..., description="Path to calibrators.ms (or full MS).", min_length=1)
     workdir: str = Field(..., description="Existing directory for setjy.py.", min_length=1)
+    spw: str = Field(
+        default="",
+        description="Whole-SpW selection (no ':chan'; '' = all) scoping frequency checks and setjy.",
+    )
     standard: str = Field(
         default="",
         description="Optional whole-run flux standard override (empty resolves per field).",
@@ -531,46 +522,30 @@ class SetjyPolcalInput(BaseModel):
     ms_path: str = Field(..., description="MS path.", min_length=1)
     field: str = Field(
         ...,
-        description=(
-            "CASA field selection string for the polarization angle calibrator "
-            "(e.g. '3C48', 'J0137+3309')."
-        ),
+        description="Pol-angle calibrator field (e.g. '3C48', 'J0137+3309').",
         min_length=1,
     )
     workdir: str = Field(
         ...,
-        description="Existing directory for the generated setjy_polcal.py script.",
+        description="Existing directory for setjy_polcal.py.",
         min_length=1,
     )
     reffreq_ghz: float | None = Field(
         default=None,
-        description=(
-            "Reference frequency in GHz for the polynomial expansion. Default: the band "
-            "centre, midway between the lowest and highest channel of all SpWs."
-        ),
+        description="Polynomial reference frequency in GHz (default: band centre).",
         gt=0.0,
     )
     calibrator_name: str = Field(
         default="",
-        description=(
-            "Catalogue name to look up (e.g. '3C48'). Defaults to field if empty. "
-            "Use this when the field name in the MS differs from the catalogue name."
-        ),
+        description="Catalogue name override (defaults to field).",
     )
     epoch: str = Field(
         default="",
-        description=(
-            "Catalogue epoch key for the polarization data. Leave empty to "
-            "auto-select the epoch nearest the observation date (latest if "
-            "unknown)."
-        ),
+        description="Catalogue epoch key ('' = nearest observation date, else latest).",
     )
     pol_freq_range_lo_ghz: float | None = Field(
         default=None,
-        description=(
-            "Lower bound (GHz) to restrict polindex and polangle fits. Default: the "
-            "observed band plus the nearest catalogue node on each side of it."
-        ),
+        description="Lower GHz bound for polindex/polangle fits (default: band + nearest nodes).",
         gt=0.0,
     )
     pol_freq_range_hi_ghz: float | None = Field(
@@ -590,23 +565,18 @@ class SetjyPolcalInput(BaseModel):
     )
     min_chunk_mhz: float = Field(
         default=32.0,
-        description=(
-            "Minimum width (MHz) of each Perley-Butler Stokes I probe chunk when "
-            "equipartitioning a wide SPW (default 32)."
-        ),
+        description="Min Perley-Butler Stokes I probe chunk width in MHz (default 32).",
         gt=0.0,
     )
     execute: bool = Field(
         default=False,
-        description=(
-            "If False (default), write setjy_polcal.py and return. "
-            "If True, probe Perley-Butler Stokes I and set the manual model in-process."
-        ),
+        description="False writes setjy_polcal.py; True runs in-process.",
     )
     spw: str = Field(
         default="",
         description=(
-            "Optional CASA SPW selection (empty = auto-select full-Stokes SPWs when present)."
+            "Whole-SpW selection (no ':chan'; '' = full-Stokes SpWs when present; "
+            "explicit intersects full-Stokes)."
         ),
     )
 
@@ -617,22 +587,22 @@ class PolcalInput(BaseModel):
     field: str = Field(
         ...,
         description=(
-            "Calibrator field from ms_pol_cal_conditions: a verified candidate from "
-            "leakage_cal_candidates for Df/Df+QU (leakage_zero_pol for 'Df', or "
-            "circular-basis >=3 scans and >=30 deg PA spread for 'Df+QU'), or "
-            "pol_angle_calibrator for Xf (never guess from memory)."
+            "Calibrator field from ms_pol_cal_conditions (leakage_cal_candidates "
+            "for Df/Df+QU, pol_angle_calibrator for Xf)."
         ),
         min_length=1,
+    )
+    spw: str = Field(
+        default="",
+        description="Whole-SpW selection (no ':chan'; '' = all).",
     )
     caltable: str = Field(..., description="Output caltable path.", min_length=1)
     workdir: str = Field(..., description="Output workdir.", min_length=1)
     poltype: str = Field(
         ...,
         description=(
-            "'Df' (strictly for effective_role_at_band=='leakage_zero_pol' before Xf), "
-            "'Df+QU' (circular basis, >=3 scans and >=30 deg PA spread for any polarized "
-            "or unknown-pol candidate from leakage_cal_candidates before Xf), or 'Xf' "
-            "(circular-basis position angle on pol_angle_calibrator)."
+            "'Df' (leakage_zero_pol), 'Df+QU' (circular, >=3 scans & >=30 deg PA spread), "
+            "or 'Xf' (pol_angle_calibrator)."
         ),
     )
     solint: str = Field(default="inf", description="Solution interval (default 'inf').")
@@ -643,17 +613,13 @@ class PolcalInput(BaseModel):
     spwmap: list[list[int]] = Field(
         default_factory=list,
         description=(
-            "Optional per-prior-table SPW map (list-of-lists aligned to gaintable), "
-            "e.g. [[], [0,0,0,0]] to fan an spw-combined prior (VLA multiband-delay "
-            "Kcross) across all SPWs. Empty → CASA identity (default per-SPW behaviour)."
+            "Per-prior SPW map aligned to gaintable, e.g. [[], [solved_spw]*n_spw_total] "
+            "for multiband Kcross (empty = identity)."
         ),
     )
     gainfield: list[str] = Field(
         default_factory=list,
-        description=(
-            "Optional per-prior-table field selection (aligned to gaintable): which "
-            "field's solutions each prior applies. Empty → solutions from every field."
-        ),
+        description="Per-prior field selection aligned to gaintable (empty = all).",
     )
     parang: bool = Field(
         default=True,
@@ -681,13 +647,12 @@ class ApplyInitialRflagInput(BaseModel):
     workdir: str = Field(..., description="Existing directory for generated scripts.", min_length=1)
     field: str = Field(
         ...,
-        description=(
-            "REQUIRED. The field(s) to flag — scope to whichever field's CORRECTED column "
-            "is genuinely calibrated at this point (e.g. the bandpass calibrator right after "
-            "initial_bandpass, or all calibrators after the full solve). An all-field pass over "
-            "uncalibrated fields flags ~90% of the data and is recoverable only by re-splitting."
-        ),
+        description="REQUIRED. Calibrated field(s) only (e.g. bp_field); flagging uncalibrated fields flags ~90%.",
         min_length=1,
+    )
+    spw: str = Field(
+        default="",
+        description="CASA SpW/channel selection ('' = all).",
     )
     timedevscale: float = Field(
         default=5.0,
@@ -972,6 +937,7 @@ async def ms_setjy(params: SetjyInput) -> ToolResult:
         params.manual_flux: Explicit flux for sources CASA cannot model.
         params.usescratch: Fill MODEL_DATA (True, default) or virtual model (False).
         params.exclude_fields: Field names to omit (pol-angle cal overlap).
+        params.spw:        Optional whole-SpW selection (empty = all SpWs).
         params.execute:    Generate script only (False) or run setjy in-process (True).
 
     Returns:
@@ -989,6 +955,7 @@ async def ms_setjy(params: SetjyInput) -> ToolResult:
         usescratch=params.usescratch,
         exclude_fields=params.exclude_fields,
         execute=params.execute,
+        spw=params.spw,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1091,6 +1058,7 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
         params.workdir:      Existing directory for generated scripts.
         params.field:        REQUIRED. Field(s) whose CORRECTED column is valid at this stage.
                              All-field passes over uncalibrated fields are unsafe (see field docs).
+        params.spw:          Optional CASA SpW/channel selection (empty = all SpWs).
         params.timedevscale: rflag time deviation threshold (default 5.0).
         params.freqdevscale: rflag frequency deviation threshold (default 5.0).
         params.timecutoff:   tfcrop time deviation threshold (default 4.0).
@@ -1112,6 +1080,7 @@ async def ms_apply_initial_rflag(params: ApplyInitialRflagInput) -> ToolResult:
         params.freqcutoff,
         params.execute,
         params.skip_no_model,
+        spw=params.spw,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1329,7 +1298,7 @@ class GaincalInput(BaseModel):
     interp: list[str] = Field(default_factory=list, description="Interpolation mode per gaintable.")
     spwmap: list[list[int]] = Field(
         default_factory=list,
-        description="Optional per-prior-table SPW map (e.g. [[], [0,0,0,0]]).",
+        description="Optional per-prior-table SPW map (e.g. [[], [solved_spw] * n_spw_total]).",
     )
     gainfield: list[str] = Field(
         default_factory=list,
@@ -1443,12 +1412,15 @@ class ApplycalInput(BaseModel):
     field: str = Field(
         ..., description="CASA field selection to apply calibration to.", min_length=1
     )
+    spw: str = Field(
+        default="",
+        description="Whole-SpW selection (no ':chan'; '' = all); unselected active SpWs keep raw DATA.",
+    )
     gaintable: list[str] = Field(
         ...,
         description=(
-            "Ordered non-empty list of caltable paths to apply "
-            "(empty gaintable is rejected to prevent unintended parang rotation; "
-            "for pre-calibrated MSs with visibilities in DATA, pass datacolumn='data' to ms_tclean)."
+            "Non-empty ordered caltable paths (empty rejected; use ms_tclean "
+            "datacolumn='data' for pre-calibrated DATA)."
         ),
     )
     workdir: str = Field(..., description="Output workdir.", min_length=1)
@@ -1462,7 +1434,10 @@ class ApplycalInput(BaseModel):
     )
     spwmap: list[list[int]] = Field(
         default_factory=list,
-        description="Optional per-table SPW map aligned to gaintable.",
+        description=(
+            "Optional per-table SPW map aligned to gaintable "
+            "(e.g. [[], [solved_spw] * n_spw_total, []])."
+        ),
     )
     calwt: bool = Field(
         default=False,
@@ -1607,6 +1582,7 @@ async def ms_polcal(params: PolcalInput) -> ToolResult:
     Args:
         params.ms_path:      Path to the Measurement Set.
         params.field:        CASA field selection for calibrator.
+        params.spw:          Optional whole-SpW selection (empty = all SpWs).
         params.caltable:     Output caltable path.
         params.workdir:      Existing directory for script output.
         params.poltype:      'Df', 'Df+QU', or 'Xf'.
@@ -1619,7 +1595,7 @@ async def ms_polcal(params: PolcalInput) -> ToolResult:
         params.execute:      Generate script only (False) or run in-process (True).
 
     Returns:
-        JSON with script_path, caltable, poltype, field, solint, combine, refant.
+        JSON with script_path, caltable, poltype, field, spw, solint, combine, refant.
     """
     return await _run_tool(
         polcal.run,
@@ -1638,6 +1614,7 @@ async def ms_polcal(params: PolcalInput) -> ToolResult:
         params.target_fields,
         params.execute,
         gainfield=params.gainfield or None,
+        spw=params.spw,
         debug=params.debug,
         debug_params=params.debug_params,
     )
@@ -1793,6 +1770,7 @@ async def ms_applycal(params: ApplycalInput) -> ToolResult:
     Args:
         params.ms_path:    Path to the Measurement Set.
         params.field:      Field to apply calibration to.
+        params.spw:        Optional whole-SpW selection (empty = all SpWs).
         params.gaintable:  Ordered list of caltables (priorcals + K + B + fluxtable).
         params.workdir:    Existing directory for script output.
         params.gainfield:  Per-table field selection for solution rows.
@@ -1804,7 +1782,7 @@ async def ms_applycal(params: ApplycalInput) -> ToolResult:
         params.execute:    Generate script only (False) or run in-process (True).
 
     Returns:
-        JSON with script_path, corrected_written, field, n_tables, applymode.
+        JSON with script_path, corrected_written, field, spw, n_tables, applymode.
     """
     return await _run_tool(
         applycal.run,
@@ -1820,6 +1798,7 @@ async def ms_applycal(params: ApplycalInput) -> ToolResult:
         params.parang,
         params.flagbackup,
         params.execute,
+        spw=params.spw,
         debug=params.debug,
         debug_params=params.debug_params,
     )
