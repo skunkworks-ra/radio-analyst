@@ -50,7 +50,7 @@ report when a check fails. The commands are namespaced by the plugin:
 
 | Command | Takes you from → to |
 |---|---|
-| `/radio-analyst:orchestrate <ms> workdir=<dir> online_flags=<path>\|none [stokes=I\|IQUV]` | Raw MS → first Stokes I image: a driver runs each stage (inspect, precal, calibrate, image, then post-cal flagging or selfcal when its checks call for them) in its own stage agent, checks every stage with read-only tools before the next starts, and writes the report. `stokes=IQUV` adds polarisation calibration after calibrate and an IQUV cube at the end. |
+| `/radio-analyst:orchestrate <ms> workdir=<dir> online_flags=<path>\|none [stokes=I\|IQUV]` | Raw MS (or `sdm_path=<asdm_dir>`) → calibrated continuum image: a driver runs each stage (optional import, inspect, precal, calibrate, polcal when feasible, pre-imaging target RFI triage / postcal, image, and selfcal when its checks call for them) in its own stage agent, checks every stage with read-only tools before the next starts, and writes the report. By default it runs full-Stokes IQUV whenever calibrators pass the polarisation feasibility gate (else Stokes I); `stokes=IQUV` runs polarisation calibration after calibrate and finishes with an IQUV continuum image (use `/radio-analyst:image` with `cube_width:` for an IQUV frequency cube). |
 | `/radio-analyst:inspect <ms>` | A new MS → a data-quality report with a go/no-go for calibration (orientation + instrument sanity, 12 tools, nothing written). |
 | `/radio-analyst:precal <ms>` | Imported MS → pre-calibrated calibrators: online flags, deterministic preflag, prior caltables (gain curves, opacity, requantizer, antenna positions), flux models, reference antenna, initial bandpass, residual RFI flagging. |
 | `/radio-analyst:calibrate <ms>` | Pre-calibrated MS → calibrated target: initial phase → delay → bandpass → gain → fluxscale → applycal, with solution statistics checked after every solve. |
@@ -91,8 +91,10 @@ numbers and a completeness flag on each field (`COMPLETE`, `INFERRED`,
 `PARTIAL`, `SUSPECT`, `UNAVAILABLE`). No tool decides whether you may proceed.
 Thresholds depend on your science goal, so that judgement lives in the
 `radio-interferometry` skill, where Claude applies it and shows you the inputs.
-For example, 24° of parallactic-angle coverage doesn't block a leakage solve.
-It becomes "proceed, and limit fractional-polarisation claims to a few percent".
+For example, `ms_pol_cal_conditions` reports the measured parallactic-angle
+coverage without deciding go/no-go; the skill applies the `30°` practical floor
+for `Df+QU` (stopping below `30°`, proceeding with a percent-level caveat at
+`30°–60°`, and treating `≥ 60°` as well conditioned).
 
 **Nothing is written without a script you can read.** Every tool that modifies
 data or imports an ASDM (18 in total) defaults to `execute=False`. It returns a

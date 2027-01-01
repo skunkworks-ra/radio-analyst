@@ -105,3 +105,52 @@ class TestSpwCoverageWiring:
         caltable = str(workdir / "pol.df")
         result = run(real_ms_raw, "3C147", caltable, str(workdir), poltype="Df", execute=False)
         assert not any("SpW coverage gap" in w for w in result["warnings"])
+
+
+class TestScriptSafety:
+    def test_build_script_docstring_matches_script_filename(self, tmp_path):
+        from ms_modify.polcal import _build_script, _script_path
+
+        caltable = str(tmp_path / "pol.df")
+        expected_name = _script_path(tmp_path, caltable).name
+        assert expected_name == "polcal_pol_df.py"
+        script = _build_script(
+            ms_str="/tmp/x.ms",
+            caltable=caltable,
+            workdir=str(tmp_path),
+            field="3C147",
+            poltype="Df",
+            solint="inf",
+            combine="scan",
+            refant="ea01",
+            gaintable=[],
+            interp=[],
+            parang=True,
+        )
+        assert f"Run with: python {expected_name}" in script
+
+    def test_build_script_compiles_with_adversarial_caltable_and_field(self):
+        """Quotes, backslashes, braces, triple quotes, and newlines compile cleanly."""
+        import warnings
+
+        from ms_modify.polcal import _build_script
+
+        adv_caltable = '/tmp/work/p\'a"b\\x1{x}"""\n.df'
+        adv_field = 'f\'a"b\\x1{x}"""\n'
+        script = _build_script(
+            ms_str="/tmp/x.ms",
+            caltable=adv_caltable,
+            workdir="/tmp/work",
+            field=adv_field,
+            poltype="Df",
+            solint="inf",
+            combine="scan",
+            refant="ea01",
+            gaintable=[],
+            interp=[],
+            parang=True,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SyntaxWarning)
+            compile(script, "<polcal_test>", "exec")
+        assert f'print("Done. Caltable written to:", {adv_caltable!r})' in script

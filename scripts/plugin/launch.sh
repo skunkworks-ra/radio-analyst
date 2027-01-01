@@ -56,8 +56,8 @@ exec_server() {
 if [[ -z "$RA_DATA" ]]; then
     need_pixi
     MANIFEST="$RA_ROOT/pixi.toml"
-    pixi install --manifest-path "$MANIFEST" --quiet
-    if ! ra_casa_check pixi run --manifest-path "$MANIFEST" python 2>/dev/null; then
+    pixi install --manifest-path "$MANIFEST" --quiet >&2
+    if ! ra_casa_installed pixi run --manifest-path "$MANIFEST" python 2>/dev/null; then
         echo "[$SERVER] Installing CASA $RA_CASA_VERSION..." >&2
         ra_casa_install pixi run --manifest-path "$MANIFEST" python
     fi

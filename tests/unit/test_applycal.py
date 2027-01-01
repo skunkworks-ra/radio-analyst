@@ -242,3 +242,28 @@ def test_applycal_rejects_empty_gaintable(real_ms_raw, tmp_path):
             gaintable=[],
             workdir=str(wd),
         )
+
+
+def test_build_script_compiles_with_adversarial_field():
+    """Quotes, backslashes, braces, triple quotes, and newlines in field compile cleanly."""
+    import warnings
+
+    from ms_modify.applycal import _build_script
+
+    adv_field = 'f\'a"b\\x1{x}"""\n'
+    script = _build_script(
+        ms_str="/tmp/x.ms",
+        workdir="/tmp/work",
+        field=adv_field,
+        gaintable=["/tmp/work/g.G"],
+        gainfield=[adv_field],
+        interp=["nearest"],
+        calwt=False,
+        applymode="calflag",
+        parang=True,
+        flagbackup=True,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        compile(script, "<applycal_test>", "exec")
+    assert f'print("Done. CORRECTED_DATA populated for field:", {adv_field!r})' in script

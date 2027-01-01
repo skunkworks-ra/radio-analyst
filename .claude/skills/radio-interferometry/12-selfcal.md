@@ -34,21 +34,29 @@ S1.  Verify prerequisites and extract prior state (Step 1):
        * Resolve {TARGET_FIELD} from {TCLEAN_PARAMS}.field via ms_field_list
          to explicit comma-separated target field names (never numeric IDs,
          never wildcards, never mosaic group_name) and their integer field_ids.
-       * Check T.prereq model provenance: {TCLEAN_PARAMS}.savemodel must be
+       * Check T.prereq model provenance: {TCLEAN_PARAMS}.ms_path must resolve
+         to {VIS} (catches passing original {VIS} when 11-imaging.md A13
+         imaged target_peeled.ms), {TCLEAN_PARAMS}.savemodel must be
          'modelcolumn', AND no subsequent tclean entry on {VIS} covering
          {TARGET_FIELD} may have savemodel == 'modelcolumn' (guards against a
          rejected Phase C pass leaving stale MODEL_DATA behind a kept Phase B
-         image). If failed -> hard stop.
+         image). Also hard-stop if stage_log.jsonl records ms_casa_task:uvsub
+         on {VIS} (A13 peeling leaves peeled visibilities in CORRECTED_DATA
+         while DATA remains unpeeled; gaincal/applycal read DATA and would
+         un-peel CORRECTED_DATA -- split CORRECTED_DATA to a new DATA-only MS
+         first if selfcal is wanted). If failed -> hard stop.
        * Extract {BASE_GAINTABLE}, {BASE_GAINFIELD}, {BASE_INTERP},
          {BASE_SPWMAP} (= params.spwmap or []), and {BASE_POL_TYPES}
          (= measurement.pol_types) strictly from the latest completed
          applymode='calflag' applycal entry on {VIS} covering {TARGET_FIELD}
          whose gaintable excludes pcal1.g and unity.g (if any; do NOT exclude
          pre-selfcal applycal entries merely because a later
-         flagmanager(mode='restore') ran). Also note any other OBSERVE_TARGET
-         fields on {VIS} that had a completed applymode='calflag' applycal
-         (excluding pcal1.g / unity.g) as {OTHER_APPLIED_TARGETS} with their
-         stacks for rollback.
+         flagmanager(mode='restore') ran). If the pointings in {TARGET_FIELD}
+         do NOT share one single prior applycal stack (e.g. separate
+         phase-calibrator groups), hard stop and selfcal each phase-cal group
+         separately. Also note any other OBSERVE_TARGET fields on {VIS} that
+         had a completed applymode='calflag' applycal (excluding pcal1.g /
+         unity.g) as {OTHER_APPLIED_TARGETS} with their stacks for rollback.
        * Detect pre-calibrated DATA-only split MS: {IS_PRECAL_SPLIT} = True
          iff {TCLEAN_PARAMS}.datacolumn == 'data' AND stage_log.jsonl has no
          prior pre-selfcal applycal (excluding pcal1.g / unity.g) / preflag /
@@ -95,7 +103,11 @@ S1.  Verify prerequisites and extract prior state (Step 1):
      - Call ms_verify_model({VIS}, field={TARGET_FIELD}) -> check T.prereq:
        * Every target field must be listed in per_field[] with no note saying
          'pinned at MODEL=1 Jy default' ('outside plausible band' alone is
-         fine for a faint target).
+         fine for a faint target). Quantitative override for a genuine ~1 Jy
+         compact target: ONLY override a 'pinned at MODEL=1 Jy default' note
+         when stage_log.jsonl confirms {TCLEAN_PARAMS}.savemodel ==
+         'modelcolumn' for {IMAGENAME} on {VIS} AND (abs(par_amp - 1.0) >
+         1e-5 OR par_amp_std > 1e-5 OR par_phase_rms > 1e-3).
        * Single pointing: status != 'UNAVAILABLE'. Multi-pointing mosaic
          (>= 2 target fields): at least one target field has status !=
          'UNAVAILABLE'. Set {SOLVE_TARGET_FIELD} to the comma-separated target
@@ -104,15 +116,25 @@ S1.  Verify prerequisites and extract prior state (Step 1):
          rows). If failed -> hard stop.
 
 S2.  Assess whether selfcal is warranted (Step 2):
-     - If first-pass ms_image_stats values were not supplied in args, call
-       ms_image_stats on {FIRST_PBCOR} (with {FIRST_PSF}, pb_level={PB_LEVEL})
-       -> record {DR_BEFORE}, {RES_DR_BEFORE}, {RMS_BEFORE}, {RES_RMS_BEFORE},
-       {PEAK_BEFORE}, {NEG_TO_PEAK_BEFORE}, {MODEL_NEG_POS_BEFORE}.
+     - Whenever supplied first-pass stats omit ANY of dynamic_range,
+       flat_noise_peak_jy, flat_noise_min_jy, sigma_res
+       (residual_out_mask_rms_jy else residual_rms_jy), or
+       model_neg_to_pos_flux_ratio, call ms_image_stats on {FIRST_PBCOR}
+       (with {FIRST_PSF}, pb_level={PB_LEVEL}). Record {DR_BEFORE},
+       {RES_DR_BEFORE}, {RMS_BEFORE}, {RES_RMS_BEFORE}, {SIGMA_RES_BEFORE}
+       (= residual_out_mask_rms_jy else residual_rms_jy), {PEAK_BEFORE},
+       {FLAT_PEAK_BEFORE}, {FLAT_MIN_BEFORE}, {NEG_TO_PEAK_BEFORE}, and
+       {MODEL_NEG_POS_BEFORE}.
      - Check T.warrant image gates:
        * {DR_BEFORE} < 30 -> clean stop (calibration/sensitivity limit;
          selfcal unlikely to help).
-       * {NEG_TO_PEAK_BEFORE} > 0.05 OR {MODEL_NEG_POS_BEFORE} >= 0.25 ->
-         clean stop (never selfcal against a bowled or over-negative model).
+       * ANY of {FLAT_MIN_BEFORE}, {FLAT_PEAK_BEFORE}, or {SIGMA_RES_BEFORE}
+         is null / UNAVAILABLE -> clean stop (cannot verify an unbowled
+         first-pass Stokes I model before selfcal; record
+         bowl_gate: not_checked (UNAVAILABLE)).
+       * abs(min(0, {FLAT_MIN_BEFORE})) > max(0.05 * {FLAT_PEAK_BEFORE},
+         5.5 * {SIGMA_RES_BEFORE}) OR {MODEL_NEG_POS_BEFORE} >= 0.25 -> clean
+         stop (never selfcal against a bowled or over-negative model).
      - If {TCLEAN_PARAMS}.datacolumn == 'corrected' (CORRECTED_DATA exists):
        for each target field_id in {TARGET_FIELD}, call
        ms_residual_stats(ms_path={VIS}, field_id=<id>, workdir={WORKDIR}).
@@ -147,10 +169,11 @@ S3.  Solve phase-only gains pcal1.g against MODEL_DATA (Step 3):
          ms_gaincal ONCE with minsnr=2.0 -> run; if pcal1.g is still not
          created on disk -> clean stop (insufficient target SNR; do NOT apply).
        * Else call ms_calsol_stats(caltable_path='{WORKDIR}/pcal1.g',
-         workdir={WORKDIR}). If overall_flagged_frac > 0.30 (at minsnr=3.0) ->
-         retry ms_gaincal ONCE with minsnr=2.0 (same caltable pcal1.g) -> run
-         -> re-run ms_calsol_stats (or clean stop if pcal1.g absent).
-       * If overall_flagged_frac > 0.50 OR
+         workdir={WORKDIR}). If active_flagged_frac is None OR
+         active_flagged_frac > 0.30 (at minsnr=3.0) -> retry ms_gaincal ONCE
+         with minsnr=2.0 (same caltable pcal1.g) -> run -> re-run
+         ms_calsol_stats (or clean stop if pcal1.g absent).
+       * If active_flagged_frac is None OR active_flagged_frac > 0.50 OR
          len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > max(3, int(0.15 * n_antennas)) ->
          clean stop (do NOT apply broken pcal1.g).
        * If phase_mean_abs_max_deg is not None AND
@@ -196,11 +219,17 @@ S6.  Measure {IMAGENAME}_sc1 and compare before vs after (Step 5):
      - Call ms_image_stats on {SC1_PBCOR} (with {SC1_PSF},
        pb_level={PB_LEVEL}, png_path='{IMAGENAME}_sc1.png').
      - Compute dr_change_pct = 100 * ({DR_AFTER} - {DR_BEFORE}) / {DR_BEFORE},
-       plus deltas in rms_jy, residual_out_mask_rms_jy (or residual_rms_jy),
-       residual_dynamic_range, peak_jy, negative_to_peak_ratio, and
-       model_neg_to_pos_flux_ratio.
+       sigma_res = residual_out_mask_rms_jy (else residual_rms_jy), plus deltas
+       in rms_jy, sigma_res, residual_dynamic_range, peak_jy,
+       flat_noise_peak_jy, flat_noise_min_jy, negative_to_peak_ratio, and
+       model_neg_to_pos_flux_ratio. If ANY of flat_noise_min_jy,
+       flat_noise_peak_jy, or sigma_res is null / UNAVAILABLE on
+       {IMAGENAME}_sc1, skip the bowl check and record a
+       bowl_gate: not_checked (UNAVAILABLE) warning in S7; otherwise evaluate
+       bowl_fail = (abs(min(0, flat_noise_min_jy)) >
+       max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)).
      - Classify against T.improve:
-       * dr_change_pct <= 0 OR negative_to_peak_ratio > 0.05 OR
+       * dr_change_pct <= 0 OR bowl_fail OR
          model_neg_to_pos_flux_ratio >= 0.25 -> diverged / no gain: run
          Rollback (below) so {VIS} FLAG and CORRECTED_DATA return cleanly to
          the pre-selfcal state, keep the first-pass image, point at pcal1.g
@@ -242,10 +271,11 @@ S6.  Measure {IMAGENAME}_sc1 and compare before vs after (Step 5):
 
 S7.  Done (T.done). Emit the outcome (clean early stop, verified rollback, or
      accepted {IMAGENAME}_sc1), before/after comparison table (rms_jy,
-     residual_out_mask_rms_jy / residual_rms_jy, dynamic_range,
-     residual_dynamic_range, peak_jy, negative_to_peak_ratio,
-     model_neg_to_pos_flux_ratio), pcal1.g stats, plot/PNG paths, and T.improve
-     classification. Stop here -- NEVER run a second selfcal pass automatically.
+     sigma_res = residual_out_mask_rms_jy / residual_rms_jy, dynamic_range,
+     residual_dynamic_range, peak_jy, flat_noise_peak_jy, flat_noise_min_jy,
+     negative_to_peak_ratio, bowl_gate status, model_neg_to_pos_flux_ratio),
+     pcal1.g stats, plot/PNG paths, and T.improve classification. Stop here --
+     NEVER run a second selfcal pass automatically.
 ```
 
 Side rules:
@@ -266,15 +296,18 @@ Side rules:
 
 ## Thresholds
 
+Throughout this table, `sigma_res` denotes `residual_out_mask_rms_jy` (else
+`residual_rms_jy`).
+
 | Name | Limit |
 |---|---|
-| `T.prereq` | Normal MS: `ms_workflow_status` `corrected_populated_target == True` and `next_recommended_step == 'selfcal_or_done'`; pre-calibrated split MS (`datacolumn='data'`): `'tclean' in stages_completed`. First-pass image exists, `{TCLEAN_PARAMS}.savemodel == 'modelcolumn'` with no later target `savemodel='modelcolumn'` pass. `ms_verify_model({VIS}, field={TARGET_FIELD})`: every target field present by name, no `'pinned at MODEL=1 Jy default'` note (`outside plausible band` alone is fine), `status != 'UNAVAILABLE'` on single pointing (or `>= 1` target field on a multi-pointing mosaic) |
-| `T.warrant` | First-pass `dynamic_range >= 30`; flat-noise `negative_to_peak_ratio <= 0.05`; `model_neg_to_pos_flux_ratio < 0.25`; when `CORRECTED_DATA` exists, `ms_residual_stats` across every target pointing and every in-scope SPW in `{SPW}` (with `median_amp > 0`): `p95_amp / median_amp <= 10.0` |
-| `T.pcal` | Initial `minsnr=3.0`; if `pcal1.g` is not created (zero solutions, `rc=1`) or `overall_flagged_frac > 0.30` -> retry once with `minsnr=2.0`; after retry, absent `pcal1.g`, `overall_flagged_frac > 0.50`, or `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > max(3, int(0.15 * n_antennas))` -> clean stop (do NOT apply); if `phase_mean_abs_max_deg is not None and phase_mean_abs_max_deg < 1.0 and all((r is None or r < 1.0) for r in phase_rms_deg)` -> clean stop (near-zero phase error; do NOT apply or re-image) |
+| `T.prereq` | Normal MS: `ms_workflow_status` `corrected_populated_target == True` and `next_recommended_step == 'selfcal_or_done'`; pre-calibrated split MS (`datacolumn='data'`): `'tclean' in stages_completed`. First-pass image exists, `{TCLEAN_PARAMS}.ms_path` resolves to `{VIS}`, `{TCLEAN_PARAMS}.savemodel == 'modelcolumn'` with no later target `savemodel='modelcolumn'` pass, no `ms_casa_task:uvsub` peeled-only `CORRECTED_DATA` on `{VIS}`, and `{TARGET_FIELD}` shares one prior `applycal` stack. `ms_verify_model({VIS}, field={TARGET_FIELD})`: every target field present by name, no `'pinned at MODEL=1 Jy default'` note (`outside plausible band` alone is fine; quantitative override on a genuine ~1 Jy compact target ONLY when `stage_log.jsonl` confirms `savemodel == 'modelcolumn'` on `{VIS}` AND (`abs(par_amp - 1.0) > 1e-5` OR `par_amp_std > 1e-5` OR `par_phase_rms > 1e-3`)), `status != 'UNAVAILABLE'` on single pointing (or `>= 1` target field on a multi-pointing mosaic) |
+| `T.warrant` | First-pass `dynamic_range >= 30`; `flat_noise_min_jy`, `flat_noise_peak_jy`, and `sigma_res` all non-null (`UNAVAILABLE` -> clean stop, cannot verify unbowled model) with bowl gate `abs(min(0, flat_noise_min_jy)) <= max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)`; `model_neg_to_pos_flux_ratio < 0.25`; when `CORRECTED_DATA` exists, `ms_residual_stats` across every target pointing and every in-scope SPW in `{SPW}` (with `median_amp > 0`): `p95_amp / median_amp <= 10.0` |
+| `T.pcal` | Initial `minsnr=3.0`; if `pcal1.g` is not created (zero solutions, `rc=1`) or `active_flagged_frac is None` or `active_flagged_frac > 0.30` -> retry once with `minsnr=2.0`; after retry, absent `pcal1.g`, `active_flagged_frac is None`, `active_flagged_frac > 0.50`, or `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) > max(3, int(0.15 * n_antennas))` -> clean stop (do NOT apply); if `phase_mean_abs_max_deg is not None and phase_mean_abs_max_deg < 1.0 and all((r is None or r < 1.0) for r in phase_rms_deg)` -> clean stop (near-zero phase error; do NOT apply or re-image) |
 | `T.apply` | Full prior stack `{BASE_GAINTABLE}` (including `{POL_TABLES}` if `stokes=IQUV`, never duplicated) + `pcal1.g` (`gainfield=''`, `interp='nearest'`), `calwt=False`, `applymode='calflag'`, `parang={PARANG}`, `flagbackup=True`; `stage_log.jsonl` confirms `corrected_data == True` and expected `pol_types` |
 | `T.converge` | `{IMAGENAME}_sc1` `ms_tclean` has `converged == True` (`stopcode in (2, 8)`); else run Rollback |
-| `T.improve` | `dr_change_pct = 100 * (DR_after - DR_before) / DR_before`: `<= 0%` (or `negative_to_peak_ratio > 0.05` or `model_neg_to_pos_flux_ratio >= 0.25`) -> diverged / no gain (run Rollback, keep first-pass image); `0..10%` -> negligible (stop, no further selfcal recommended); `10..50%` -> moderate (recommend one more round to user, stop); `>= 50%` -> significant (strongly recommend full selfcal loop to user, stop) |
-| `T.done` | Either clean stop at `S2`/`S3`, verified rollback at `S5`/`S6`, or accepted `{IMAGENAME}_sc1` with before/after table (`rms_jy`, `residual_out_mask_rms_jy` / `residual_rms_jy`, `dynamic_range`, `residual_dynamic_range`, `peak_jy`, `negative_to_peak_ratio`, `model_neg_to_pos_flux_ratio`), `pcal1.g` stats, plot/PNG paths, and `T.improve` verdict; never iterates automatically |
+| `T.improve` | `dr_change_pct = 100 * (DR_after - DR_before) / DR_before`: `<= 0%` (or `abs(min(0, flat_noise_min_jy)) > max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)` when all three are non-null, else warn `bowl_gate: not_checked (UNAVAILABLE)`, or `model_neg_to_pos_flux_ratio >= 0.25`) -> diverged / no gain (run Rollback, keep first-pass image); `0..10%` -> negligible (stop, no further selfcal recommended); `10..50%` -> moderate (recommend one more round to user, stop); `>= 50%` -> significant (strongly recommend full selfcal loop to user, stop) |
+| `T.done` | Either clean stop at `S2`/`S3`, verified rollback at `S5`/`S6`, or accepted `{IMAGENAME}_sc1` with before/after table (`rms_jy`, `sigma_res` = `residual_out_mask_rms_jy` / `residual_rms_jy`, `dynamic_range`, `residual_dynamic_range`, `peak_jy`, `flat_noise_peak_jy`, `flat_noise_min_jy`, `negative_to_peak_ratio`, bowl-gate status, `model_neg_to_pos_flux_ratio`), `pcal1.g` stats, plot/PNG paths, and `T.improve` verdict; never iterates automatically |
 
 ---
 
@@ -356,7 +389,7 @@ ms_gaincal(
     refant        = {REFANT},
     gaintype      = 'G',
     calmode       = 'p',
-    minsnr        = 3.0,          # retry once with 2.0 if overall_flagged_frac > 0.30
+    minsnr        = 3.0,          # retry once with 2.0 if active_flagged_frac > 0.30
     gaintable     = {BASE_GAINTABLE},
     gainfield     = {BASE_GAINFIELD},
     interp        = {BASE_INTERP},
@@ -462,7 +495,4 @@ selfcal improved DR (`dr_change_pct > 0` without rollback), or
 - **Why rollback restores both `FLAG` and `CORRECTED_DATA`:** `S4`
   `applymode='calflag'` mutates `FLAG` and overwrites `CORRECTED_DATA`; leaving
   a diverged `pcal1.g` applied would corrupt Stage 6 `image_iquv`.
-- **Why `dynamic_range >= 30`, `negative_to_peak_ratio <= 0.05`, and
-  `model_neg_to_pos_flux_ratio < 0.25`:** below DR ~30 solutions fit noise
-  rather than antenna phase errors, and selfcal against a bowled or negative
-  model locks artefacts into the phases permanently.
+- **Why `dynamic_range >= 30`, `abs(min(0, flat_noise_min_jy)) <= max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)`, and `model_neg_to_pos_flux_ratio < 0.25`:** below DR ~30 solutions fit noise rather than antenna phase errors, and selfcal against a bowled or negative model locks artefacts into the phases permanently. The `5.5 * sigma_res` floor prevents clean Gaussian thermal-noise extrema (typically ~4.5 sigma, i.e. 0.15 of peak at DR=30) from falsely failing the bowl gate across `30 <= DR <= ~110`.

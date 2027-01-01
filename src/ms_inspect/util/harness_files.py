@@ -58,7 +58,7 @@ STAGE_SPECS: dict[str, StageAgentSpec] = {
             "ms_path: <exact path to the MS for downstream stages (continuum.ms if split, else imported .ms)>",
             "raw_ms_path: <exact path to the imported .ms>",
             "online_flags: <exact path to .flagonline.txt>",
-            "continuum_spws: <whole-SPW IDs/ranges in downstream ms_path numbering, or \"\" if all SPWs in downstream ms_path are continuum; never 'all'>",
+            'continuum_spws: <whole-SPW IDs/ranges in downstream ms_path numbering, "" if all SPWs in downstream ms_path are continuum, or "none" ONLY on hard stop; never \'all\' or pre-split IDs>',
             "full_stokes: <yes | no>",
         ),
     ),
@@ -101,6 +101,7 @@ STAGE_SPECS: dict[str, StageAgentSpec] = {
             "Image stage of an orchestrated reduction. Runs the image command "
             "on one MS and returns a STAGE HANDOFF block."
         ),
+        extra_handoff_lines=("peeled_ms_path: <abs path to target_peeled.ms, or none>",),
     ),
     "selfcal": StageAgentSpec(
         stage="selfcal",

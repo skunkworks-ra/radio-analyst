@@ -27,6 +27,7 @@ Actions:
 from __future__ import annotations
 
 import functools
+import glob
 import hashlib
 import importlib
 import inspect
@@ -134,6 +135,22 @@ _PRODUCT_SOLVE_STAGES = frozenset(
         "make_mask",
     }
 )
+_ORPHANABLE_CALTABLE_STAGES = frozenset({"gaincal", "bandpass", "fluxscale", "polcal"})
+_APPLYCAL_STATE_PRESERVING_STAGES = frozenset(
+    {
+        "tclean",
+        "make_mask",
+        "setjy",
+        "setjy_polcal",
+        "gaincal",
+        "bandpass",
+        "fluxscale",
+        "polcal",
+        "priorcals",
+        "flag_caltable",
+    }
+)
+_CASA_FIELD_META_CHARS = frozenset("*?~><^/;!&|()[]\"'")
 _MODEL_STAGES = frozenset({"setjy", "setjy_polcal"})
 _MODEL_CONSUMER_STAGES = frozenset(
     {"initial_bandpass", "initial_rflag", "gaincal", "bandpass", "polcal", "postcal_flag"}
@@ -212,15 +229,223 @@ def _canon_path(raw: str, wd: Path) -> str:
     return str(in_wd.resolve())
 
 
+def _is_ms_path(p: str) -> bool:
+    return p.rstrip("/").lower().endswith((".ms", ".mms"))
+
+
+def _ms_parent_paths(p: str) -> list[str]:
+    return [str(anc) for anc in Path(p).parents if _is_ms_path(anc.name)]
+
+
 def _add_ms_target(raw: str, wd: Path, out: set[str]) -> None:
     cp = _canon_path(raw, wd)
     if not cp:
         return
     out.add(cp)
-    if ".ms/" in cp:
-        for anc in Path(cp).parents:
-            if anc.name.endswith(".ms"):
-                out.add(str(anc))
+    out.update(_ms_parent_paths(cp))
+
+
+def _is_empty_priorcals(grp: list[dict], prods_c: tuple[str, ...], wd: Path) -> bool:
+    """True when a priorcals group produced zero caltables (product is the MS or empty)."""
+    if str(grp[0].get("stage", "")) != "priorcals":
+        return False
+    meas = grp[-1].get("measurement") if isinstance(grp[-1].get("measurement"), dict) else {}
+    if meas.get("n_priorcals") == 0:
+        return True
+    if not prods_c:
+        return True
+    params = grp[-1].get("params") if isinstance(grp[-1].get("params"), dict) else {}
+    ms_c = _canon_path(str(params.get("ms_path", "")), wd)
+    return all(_is_ms_path(p) or (bool(ms_c) and p == ms_c) for p in prods_c)
+
+
+def _flagmanager_restore_version(params: dict, meas: dict) -> str:
+    """Return the non-empty string versionname of a flagmanager entry, else empty string."""
+    inner = params.get("params") if isinstance(params.get("params"), dict) else {}
+    for d in (meas, params, inner):
+        val = d.get("versionname")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _is_postcal_flag_restore_version(versionname: str | None) -> bool:
+    """True for explicit post-applycal flagging backups (never applycal rollbacks).
+
+    Empty or unrecognized version names return False so they conservatively
+    follow the applycal-rollback path.
+    """
+    if not isinstance(versionname, str):
+        return False
+    ver = versionname.strip().lower()
+    if not ver:
+        return False
+    if ver in ("before_rflag", "before_postcal_flag"):
+        return True
+    return any(
+        ver.startswith(prefix) and len(ver) > len(prefix)
+        for prefix in ("before_rflag_", "before_postcal_flag_", "postcal_")
+    )
+
+
+def _is_skipped_initial_rflag(stg: str, params: dict | None, meas: dict | None) -> bool:
+    if stg != "initial_rflag":
+        return False
+    p = params if isinstance(params, dict) else {}
+    m = meas if isinstance(meas, dict) else {}
+    return (
+        p.get("skip_no_model") is True
+        or str(m.get("mode") or "").strip().lower() == "skipped_no_model"
+    )
+
+
+def _parse_plain_field_tokens(sel: str | None) -> frozenset[str] | None:
+    """Return literal field-name tokens if ``sel`` has no wildcards or numeric IDs, else None."""
+    if not isinstance(sel, str):
+        return None
+    stripped = sel.strip()
+    if not stripped:
+        return None
+    tokens: set[str] = set()
+    for raw_tok in stripped.split(","):
+        tok = raw_tok.strip()
+        if not tok or tok.isdigit() or any(ch in _CASA_FIELD_META_CHARS for ch in tok):
+            return None
+        tokens.add(tok)
+    return frozenset(tokens) if tokens else None
+
+
+def _field_sels_may_overlap(a: str | None, b: str | None) -> bool:
+    """Fail-safe field overlap check: False only when both are disjoint plain literal name sets."""
+    ta = _parse_plain_field_tokens(a)
+    tb = _parse_plain_field_tokens(b)
+    if ta is None or tb is None:
+        return True
+    return not ta.isdisjoint(tb)
+
+
+def _field_sel_covers(superset_sel: str | None, target_sel: str | None) -> bool:
+    """True when ``superset_sel`` is guaranteed to cover every field selected by ``target_sel``."""
+    if isinstance(superset_sel, str) and not superset_sel.strip():
+        return True
+    if (
+        superset_sel is not None
+        and target_sel is not None
+        and superset_sel.strip() == target_sel.strip()
+    ):
+        return True
+    tsup = _parse_plain_field_tokens(superset_sel)
+    ttgt = _parse_plain_field_tokens(target_sel)
+    return tsup is not None and ttgt is not None and ttgt <= tsup
+
+
+def _group_field_sel(grp: list[dict]) -> str | None:
+    from ms_inspect.util.formatting import normalize_field_sel
+
+    params = grp[-1].get("params") if isinstance(grp[-1].get("params"), dict) else {}
+    inner = params.get("params") if isinstance(params.get("params"), dict) else {}
+    meas = grp[-1].get("measurement") if isinstance(grp[-1].get("measurement"), dict) else {}
+    for d in (params, inner, meas):
+        if "field" in d and d["field"] is not None:
+            return normalize_field_sel(str(d["field"]))
+    return None
+
+
+def _has_consumer_between(
+    entries: list[tuple[int, str | None]],
+    lo: int,
+    hi: int,
+    field_sel: str | None = None,
+) -> bool:
+    return any(lo < x < hi and _field_sels_may_overlap(f_sel, field_sel) for x, f_sel in entries)
+
+
+def _normalize_csv_tokens(raw: str) -> str:
+    from ms_inspect.util.formatting import normalize_field_sel
+
+    norm = normalize_field_sel(raw)
+    if not norm.strip():
+        return ""
+    return ",".join(tok.strip() for tok in norm.split(","))
+
+
+def _applycal_canonical_sig(grp: list[dict], prods_c: tuple[str, ...], wd: Path) -> tuple | None:
+    """Canonical semantic signature of an applycal group for no-op duplicate collapse.
+
+    Returns None when MS, field, or gaintable is missing so sparse records are never collapsed.
+    """
+    params = grp[-1].get("params") if isinstance(grp[-1].get("params"), dict) else {}
+    meas = grp[-1].get("measurement") if isinstance(grp[-1].get("measurement"), dict) else {}
+    ms_c = prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd)
+    raw_field = params.get("field") if "field" in params else meas.get("field")
+    raw_gts = params.get("gaintable")
+    gts = (
+        raw_gts
+        if isinstance(raw_gts, (list, tuple))
+        else ([raw_gts] if isinstance(raw_gts, str) and raw_gts else [])
+    )
+    if not ms_c or raw_field is None or not gts:
+        return None
+    gts_c = tuple(_canon_path(g, wd) for g in gts if isinstance(g, str) and g)
+    if len(gts_c) != len(gts):
+        return None
+    n = len(gts_c)
+    raw_gf = params.get("gainfield")
+    gf = (
+        tuple(_normalize_csv_tokens(str(x)) for x in raw_gf)
+        if isinstance(raw_gf, (list, tuple)) and raw_gf
+        else ("",) * n
+    )
+    raw_interp = params.get("interp")
+    interp = (
+        tuple(str(x).strip().lower() for x in raw_interp)
+        if isinstance(raw_interp, (list, tuple)) and raw_interp
+        else ("linear",) * n
+    )
+    raw_spwmap = params.get("spwmap")
+    if isinstance(raw_spwmap, (list, tuple)) and raw_spwmap:
+        rows: list[tuple] = []
+        for row in raw_spwmap:
+            if isinstance(row, (list, tuple)):
+                rows.append(tuple(row))
+            else:
+                rows.append((row,))
+        spwmap: tuple = () if all(len(r) == 0 for r in rows) else tuple(rows)
+    else:
+        spwmap = ()
+    calwt = bool(params.get("calwt", False))
+    applymode = str(meas.get("applymode") or params.get("applymode") or "calflag").strip().lower()
+    parang = bool(meas["parang"] if "parang" in meas else params.get("parang", True))
+    ignored = {
+        "ms_path",
+        "field",
+        "gaintable",
+        "gainfield",
+        "interp",
+        "spwmap",
+        "calwt",
+        "applymode",
+        "parang",
+        "flagbackup",
+        "workdir",
+        "execute",
+    }
+    extra_keys = sorted(
+        k for k in params if k not in ignored and params[k] not in (None, False, "", {}, [])
+    )
+    extras = tuple((k, json.dumps(params[k], sort_keys=True, default=str)) for k in extra_keys)
+    return (
+        ms_c,
+        _normalize_csv_tokens(str(raw_field)),
+        gts_c,
+        gf,
+        interp,
+        spwmap,
+        calwt,
+        applymode,
+        parang,
+        extras,
+    )
 
 
 def _stage_to_tool(stage: str) -> str:
@@ -324,7 +549,7 @@ def _group_input_caltables(grp: list[dict], prods_canon: tuple[str, ...], wd: Pa
     if stg == "ms_casa_tool" or stg.startswith("ms_casa_tool:"):
         ext_in, _ = _casa_tool_inputs_and_outputs(params, wd)
         for tc in ext_in:
-            if not tc.endswith(".ms") and ".ms/" not in tc and tc not in prods_set:
+            if not _is_ms_path(tc) and not _ms_parent_paths(tc) and tc not in prods_set:
                 out.add(tc)
     return out
 
@@ -360,7 +585,7 @@ def _group_ms_targets(grp: list[dict], wd: Path) -> set[str]:
             if isinstance(mip, (list, tuple)):
                 for item in mip:
                     if isinstance(item, str) and (
-                        item.rstrip("/").endswith(".ms") or ".ms/" in item
+                        _is_ms_path(item) or bool(_ms_parent_paths(item))
                     ):
                         _add_ms_target(item, wd, out)
         prod = g.get("product")
@@ -370,8 +595,11 @@ def _group_ms_targets(grp: list[dict], wd: Path) -> set[str]:
             and (
                 stg in _INPLACE_MS_MUTATOR_STAGES
                 or (
-                    not stg.startswith(("ms_casa_task:", "ms_casa_tool"))
-                    and (prod.rstrip("/").endswith(".ms") or ".ms/" in prod)
+                    (
+                        not stg.startswith(("ms_casa_task:", "ms_casa_tool"))
+                        or stg == "ms_casa_task:flagmanager"
+                    )
+                    and (_is_ms_path(prod) or bool(_ms_parent_paths(prod)))
                 )
             )
         ):
@@ -385,7 +613,7 @@ def _group_recreated_ms(grp: list[dict], prods_canon: tuple[str, ...], wd: Path)
     stg = str(grp[0].get("stage", ""))
     params = grp[-1].get("params") if isinstance(grp[-1].get("params"), dict) else {}
     if stg == "import_asdm":
-        return {p for p in prods_canon if p.endswith(".ms")}
+        return {p for p in prods_canon if _is_ms_path(p)}
     if stg == "preflag":
         src_ms = _canon_path(str(params.get("ms_path", "")), wd)
         if src_ms:
@@ -399,7 +627,7 @@ def _is_corrected_consumer(stg: str, params: dict, meas: dict | None = None) -> 
     """True when ``stg`` consumes ``CORRECTED_DATA`` to mutate visibilities or model."""
     meas_d = meas if isinstance(meas, dict) else {}
     if stg == "initial_rflag":
-        return True
+        return not _is_skipped_initial_rflag(stg, params, meas_d)
     if stg in ("rflag", "postcal_flag"):
         return str(params.get("datacolumn", "corrected")).lower() != "data"
     if stg == "tclean":
@@ -415,7 +643,9 @@ def _is_corrected_consumer(stg: str, params: dict, meas: dict | None = None) -> 
     return False
 
 
-def _is_model_consumer(stg: str, params: dict | None = None) -> bool:
+def _is_model_consumer(stg: str, params: dict | None = None, meas: dict | None = None) -> bool:
+    if stg == "initial_rflag":
+        return not _is_skipped_initial_rflag(stg, params, meas)
     if stg in _MODEL_CONSUMER_STAGES:
         return True
     if stg == "rflag":
@@ -541,7 +771,7 @@ def load_effective_records(wd: Path) -> list[dict]:
         def _rolled_back_by_preflag_retry(p_c: str, stage_name: str, step_idx: int) -> bool:
             if stage_name in ("set_intents", "intents", "priorcals", "setjy", "setjy_polcal"):
                 return False
-            candidates = [p_c] + [str(anc) for anc in Path(p_c).parents if anc.name.endswith(".ms")]
+            candidates = [p_c] + _ms_parent_paths(p_c)
             return any(
                 c in preflag_retried_srcs
                 and first_preflag_src_idx[c] < step_idx < last_preflag_src_idx[c]
@@ -601,13 +831,22 @@ def load_effective_records(wd: Path) -> list[dict]:
                     req_inputs.add(ct_c)
             elif (
                 stg in _INPLACE_MS_MUTATOR_STAGES
-                or stg in ("set_intents", "intents")
+                or stg in ("set_intents", "intents", "ms_casa_task:flagmanager")
                 or (stg.startswith("ms_casa_task:") and bool(meas.get("modifies_in_place")))
             ):
                 req_inputs.update(_group_ms_targets(grp, wd))
+            elif stg == "priorcals":
+                ms_c = _canon_path(str(params.get("ms_path", "")), wd)
+                req_inputs.update(_group_ms_targets(grp, wd))
+                if ms_c:
+                    req_inputs.add(ms_c)
+                if not _is_empty_priorcals(grp, prods_c, wd):
+                    created_outs.update(
+                        p for p in prods_c if not _is_ms_path(p) and (not ms_c or p != ms_c)
+                    )
             elif stg == "initial_bandpass":
                 ms_c = _canon_path(str(params.get("ms_path", "")), wd) or (
-                    prods_c[-1] if prods_c and prods_c[-1].endswith(".ms") else ""
+                    prods_c[-1] if prods_c and _is_ms_path(prods_c[-1]) else ""
                 )
                 if ms_c:
                     req_inputs.add(ms_c)
@@ -619,10 +858,7 @@ def load_effective_records(wd: Path) -> list[dict]:
             input_recreated_later = any(
                 last_recreate_idx.get(p, -1) > idx
                 or _rolled_back_by_preflag_retry(p, stg, idx)
-                or any(
-                    anc.name.endswith(".ms") and last_recreate_idx.get(str(anc), -1) > idx
-                    for anc in Path(p).parents
-                )
+                or any(last_recreate_idx.get(anc, -1) > idx for anc in _ms_parent_paths(p))
                 for p in req_inputs
             )
             if input_recreated_later or any(_path_is_invalid(p) for p in req_inputs):
@@ -632,22 +868,44 @@ def load_effective_records(wd: Path) -> list[dict]:
                 for co in created_outs:
                     invalid_paths.discard(co)
 
+    first_orphanable_solve_idx: dict[str, int] = {}
+    for i, g_i in enumerate(groups):
+        if i in wiped_indices:
+            continue
+        s_i = str(g_i[0].get("stage", ""))
+        m_i = g_i[-1].get("measurement") if isinstance(g_i[-1].get("measurement"), dict) else {}
+        p_i = group_prods_canon[i]
+        is_ct_solve_i = s_i in _ORPHANABLE_CALTABLE_STAGES or (
+            s_i.startswith("ms_casa_task:")
+            and bool(p_i)
+            and not any(_is_ms_path(p) for p in p_i)
+            and not m_i.get("modifies_in_place")
+        )
+        if is_ct_solve_i:
+            for pc in p_i:
+                if not _is_ms_path(pc):
+                    first_orphanable_solve_idx.setdefault(pc, i)
+
     # 2. Walk newest -> oldest, dropping superseded solves, orphaned caltable flags,
     #    superseded applycals, and mutations on MSs that a later step recreated from scratch.
     #    kept_applied_ms_for_ct records ONLY kept applycal / initial_bandpass steps so a
     #    dropped applycal never keeps dead upstream solves or flags alive.
-    kept_groups_rev: list[list[dict]] = []
-    kept_applied_ms_for_ct: dict[str, list[tuple[int, str]]] = {}
+    kept_groups_rev: list[tuple[int, list[dict]]] = []
+    kept_applied_ms_for_ct: dict[str, list[tuple[int, str, str | None]]] = {}
+    kept_applycals_by_ms: dict[str, list[tuple[int, str | None]]] = {}
+    kept_priorcals_ms: set[str] = set()
     kept_products_by_stage: dict[str, set[str]] = {}
     next_kept_solve_for_prod: dict[str, int] = {}
     kept_caltable_consumers_by_ct: dict[str, list[int]] = {}
+    dropped_caltable_consumers_by_ct: dict[str, list[int]] = {}
     kept_tclean_at: dict[str, int] = {}
     kept_tclean_products: set[str] = set()
     kept_auto_flag_caltables: set[str] = set()
     kept_setjy_at: dict[tuple[str, str, str], int] = {}
     kept_applycal_at: dict[tuple[str, str], tuple[int, set[str], tuple[str, ...]]] = {}
     rolled_back_apply_by_ms: dict[str, int] = {}
-    kept_corrected_consumers_by_ms: dict[str, list[int]] = {}
+    kept_corrected_consumers_by_ms: dict[str, list[tuple[int, str | None]]] = {}
+    kept_corrected_readers_by_ms: dict[str, list[tuple[int, str | None]]] = {}
     kept_model_consumers_by_ms: dict[str, list[int]] = {}
     kept_model_write_by_ms: dict[str, int] = {}
     kept_ms_activity_by_ms: dict[str, list[int]] = {}
@@ -658,12 +916,29 @@ def load_effective_records(wd: Path) -> list[dict]:
         if _has_idx_between(kept_caltable_consumers_by_ct.get(ct_c, []), step_idx, resolve_idx):
             return True
         min_apply_idx = step_idx if allow_self_apply else step_idx + 1
-        for a_idx, ms_c in kept_applied_ms_for_ct.get(ct_c, ()):
-            if min_apply_idx <= a_idx < resolve_idx and _has_idx_between(
-                kept_corrected_consumers_by_ms.get(ms_c, []), a_idx, resolve_idx
+        for a_idx, ms_c, a_field in kept_applied_ms_for_ct.get(ct_c, ()):
+            if min_apply_idx <= a_idx < resolve_idx and _has_consumer_between(
+                kept_corrected_consumers_by_ms.get(ms_c, []), a_idx, resolve_idx, a_field
             ):
                 return True
         return False
+
+    def _ct_has_kept_consumer(ct_c: str, step_idx: int, resolve_hi: int) -> bool:
+        return _has_idx_between(
+            kept_caltable_consumers_by_ct.get(ct_c, []), step_idx, resolve_hi
+        ) or any(
+            step_idx < a_idx < resolve_hi for a_idx, _, _ in kept_applied_ms_for_ct.get(ct_c, ())
+        )
+
+    def _ct_has_dropped_consumer(ct_c: str, step_idx: int, resolve_hi: int) -> bool:
+        return _has_idx_between(
+            dropped_caltable_consumers_by_ct.get(ct_c, []), step_idx, resolve_hi
+        )
+
+    def _record_dropped_apply_inputs(step_idx: int, mode: str, has_later_overlap: bool) -> None:
+        if mode != "calonly" and has_later_overlap:
+            for in_ct in group_input_cts[step_idx]:
+                dropped_caltable_consumers_by_ct.setdefault(in_ct, []).append(step_idx)
 
     for idx in range(len(groups) - 1, -1, -1):
         if idx in wiped_indices:
@@ -677,13 +952,14 @@ def load_effective_records(wd: Path) -> list[dict]:
         is_casa_task_solve = (
             stg.startswith("ms_casa_task:")
             and bool(prods_c)
-            and not any(p.endswith(".ms") for p in prods_c)
+            and not any(_is_ms_path(p) for p in prods_c)
             and not meas.get("modifies_in_place")
         )
 
-        # (a2) ms_casa_task:flagmanager(mode='restore'): rollback step for a failed applycal.
-        #      Drop the restore itself from replay and invalidate earlier unconsumed applycals
-        #      on the same MS so replay runs only the clean post-recovery applycal chain.
+        # (a2) ms_casa_task:flagmanager(mode='restore'): preserve explicit post-applycal
+        #      flagging restores (before_rflag*, before_postcal_flag*, postcal_*); drop
+        #      applycal rollbacks (applycal_*, pre_selfcal*, empty/unknown) and track the
+        #      nearest subsequent restore per MS so earlier unconsumed applycals are pruned.
         inner_params = params.get("params") if isinstance(params.get("params"), dict) else {}
         if (
             stg == "ms_casa_task:flagmanager"
@@ -692,9 +968,11 @@ def load_effective_records(wd: Path) -> list[dict]:
             .lower()
             == "restore"
         ):
-            for m_c in ms_targets:
-                rolled_back_apply_by_ms.setdefault(m_c, idx)
-            continue
+            restore_ver = _flagmanager_restore_version(params, meas)
+            if not _is_postcal_flag_restore_version(restore_ver):
+                for m_c in ms_targets:
+                    rolled_back_apply_by_ms[m_c] = idx
+                continue
 
         # (b) set_intents / intents: deduplicate by canonical MS path so replay never
         #     triggers IntentsAlreadyPopulatedError on a second call.
@@ -727,7 +1005,11 @@ def load_effective_records(wd: Path) -> list[dict]:
                     is_quarantined = (rej_dir / p0_path.name).exists()
                     if not is_quarantined and img_c and p0.startswith(img_c):
                         suffix = p0[len(img_c) :]
-                        is_quarantined = any(rej_dir.glob(f"{Path(img_c).name}.attempt*{suffix}"))
+                        is_quarantined = any(
+                            rej_dir.glob(
+                                f"{glob.escape(Path(img_c).name)}.attempt*{glob.escape(suffix)}"
+                            )
+                        )
                     if is_quarantined:
                         next_mw = (
                             kept_model_write_by_ms.get(ms_c, len(groups)) if ms_c else len(groups)
@@ -759,46 +1041,101 @@ def load_effective_records(wd: Path) -> list[dict]:
             kept_tclean_products.update(prods_c)
 
         # (d) Product-producing solve/setup stages and caltable-producing ms_casa_task:*
-        #     (including subset partial crashes).
-        elif (stg in _PRODUCT_SOLVE_STAGES or is_casa_task_solve) and prods_c:
-            already = kept_products_by_stage.get(stg, set())
-            if set(prods_c) <= already:
-                if stg in ("import_asdm", "preflag", "set_intents"):
+        #     (including subset partial crashes, empty-priors priorcals, and rolled-back
+        #     orphan caltable solves).
+        elif (stg in _PRODUCT_SOLVE_STAGES or is_casa_task_solve) and (
+            prods_c or stg == "priorcals"
+        ):
+            if stg == "priorcals" and _is_empty_priorcals(grp, prods_c, wd):
+                pc_ms = _group_ms_targets(grp, wd)
+                ms_c_pc = _canon_path(str(params.get("ms_path", "")), wd)
+                if ms_c_pc:
+                    pc_ms.add(ms_c_pc)
+                if pc_ms and pc_ms <= kept_priorcals_ms:
                     continue
-                consumed = any(
-                    _ct_consumed_before_resolve(p_c, idx, next_kept_solve_for_prod.get(p_c, idx))
-                    for p_c in prods_c
-                    if not p_c.endswith(".ms")
-                )
-                if not consumed and stg == "initial_bandpass":
-                    ms_c_self = _canon_path(str(params.get("ms_path", "")), wd) or (
-                        prods_c[-1] if prods_c[-1].endswith(".ms") else ""
-                    )
-                    if ms_c_self and ms_c_self in prods_c:
-                        consumed = any(
-                            _has_idx_between(
-                                kept_corrected_consumers_by_ms.get(ms_c_self, []),
-                                idx,
-                                next_kept_solve_for_prod.get(p_c, idx),
-                            )
-                            for p_c in prods_c
-                            if p_c != ms_c_self
+                kept_priorcals_ms.update(pc_ms)
+            else:
+                already = kept_products_by_stage.get(stg, set())
+                if prods_c and set(prods_c) <= already:
+                    if stg in ("import_asdm", "preflag", "set_intents"):
+                        continue
+                    consumed = any(
+                        _ct_consumed_before_resolve(
+                            p_c, idx, next_kept_solve_for_prod.get(p_c, idx)
                         )
-                if not consumed:
-                    continue
-            kept_products_by_stage.setdefault(stg, set()).update(prods_c)
-            for p_c in prods_c:
-                if not p_c.endswith(".ms"):
-                    next_kept_solve_for_prod[p_c] = idx
+                        for p_c in prods_c
+                        if not _is_ms_path(p_c)
+                    )
+                    if not consumed and stg == "initial_bandpass":
+                        ms_c_self = _canon_path(str(params.get("ms_path", "")), wd) or (
+                            prods_c[-1] if _is_ms_path(prods_c[-1]) else ""
+                        )
+                        ib_field = (
+                            normalize_field_sel(str(params["applycal_field"]))
+                            if "applycal_field" in params and params["applycal_field"] is not None
+                            else None
+                        )
+                        if ms_c_self and ms_c_self in prods_c:
+                            consumed = any(
+                                _has_consumer_between(
+                                    kept_corrected_consumers_by_ms.get(ms_c_self, []),
+                                    idx,
+                                    next_kept_solve_for_prod.get(p_c, idx),
+                                    ib_field,
+                                )
+                                for p_c in prods_c
+                                if p_c != ms_c_self
+                            )
+                    if not consumed:
+                        continue
+                if stg in _ORPHANABLE_CALTABLE_STAGES or is_casa_task_solve:
+                    ct_prods = [p_c for p_c in prods_c if not _is_ms_path(p_c)]
+                    if (
+                        ct_prods
+                        and all(
+                            not _ct_has_kept_consumer(
+                                p_c, idx, next_kept_solve_for_prod.get(p_c, len(groups))
+                            )
+                            for p_c in ct_prods
+                        )
+                        and any(
+                            _ct_has_dropped_consumer(
+                                p_c, idx, next_kept_solve_for_prod.get(p_c, len(groups))
+                            )
+                            for p_c in ct_prods
+                        )
+                    ):
+                        for in_ct in group_input_cts[idx]:
+                            dropped_caltable_consumers_by_ct.setdefault(in_ct, []).append(idx)
+                        continue
+                if stg == "priorcals":
+                    pc_ms = _group_ms_targets(grp, wd)
+                    ms_c_pc = _canon_path(str(params.get("ms_path", "")), wd)
+                    if ms_c_pc:
+                        pc_ms.add(ms_c_pc)
+                    kept_priorcals_ms.update(pc_ms)
+                kept_products_by_stage.setdefault(stg, set()).update(prods_c)
+                for p_c in prods_c:
+                    if not _is_ms_path(p_c):
+                        next_kept_solve_for_prod[p_c] = idx
 
         # (e) flag_caltable: drop flags before a re-solve unless that earlier solve was
-        #     itself consumed before the re-solve; deduplicate repeated auto-flags after a solve.
+        #     itself consumed before the re-solve; drop flags on orphaned rolled-back solves;
+        #     deduplicate repeated auto-flags after a solve.
         elif stg == "flag_caltable":
             ct_c = prods_c[0] if prods_c else _canon_path(str(params.get("caltable_path", "")), wd)
             if ct_c:
                 next_s = next_kept_solve_for_prod.get(ct_c, -1)
                 if next_s > idx and not _ct_consumed_before_resolve(
                     ct_c, idx, next_s, allow_self_apply=False
+                ):
+                    continue
+                first_s = first_orphanable_solve_idx.get(ct_c, -1)
+                resolve_hi = next_kept_solve_for_prod.get(ct_c, len(groups))
+                if (
+                    0 <= first_s < idx
+                    and not _ct_has_kept_consumer(ct_c, idx, resolve_hi)
+                    and _ct_has_dropped_consumer(ct_c, idx, resolve_hi)
                 ):
                     continue
                 mode_val = str(meas.get("mode") or params.get("mode") or "auto").lower()
@@ -834,26 +1171,46 @@ def load_effective_records(wd: Path) -> list[dict]:
             if ms_c:
                 kept_model_write_by_ms[ms_c] = idx
 
-        # (g) applycal: drop when (i) any input caltable was re-solved later with no kept
-        #     CORRECTED_DATA consumer on this MS in between, or (ii) a later kept applycal
-        #     overwrote the same (ms, field) with no intervening kept MS consumer/modifier
-        #     and no newly solved caltables applied in the later applycal (e.g. Stokes IQUV 7c -> polcal -> 5b).
+        # (g) applycal: drop when (i) calonly has no kept overlapping CORRECTED_DATA reader
+        #     before the next overwriting applycal, (ii) rolled back by a later applycal
+        #     flagmanager restore with no intervening kept reader, (iii) any input caltable
+        #     was re-solved later with no kept CORRECTED_DATA consumer in between, or (iv) a
+        #     later kept applycal overwrote the same (ms, field) with no intervening kept MS
+        #     activity or newly solved caltables.
         elif stg == "applycal":
             ms_c = prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd)
             ap_mode = (
                 str(meas.get("applymode") or params.get("applymode") or "calflag").strip().lower()
             )
-            if ap_mode == "calonly" and (
-                not ms_c
-                or not _has_idx_between(
-                    kept_corrected_consumers_by_ms.get(ms_c, []), idx, len(groups)
+            raw_field = params.get("field") if "field" in params else meas.get("field")
+            norm_field = normalize_field_sel(str(raw_field)) if raw_field is not None else None
+            has_later_overlapping_kept_apply = bool(ms_c) and any(
+                a_idx > idx and _field_sels_may_overlap(lf, norm_field)
+                for a_idx, lf in kept_applycals_by_ms.get(ms_c, ())
+            )
+
+            if ap_mode == "calonly":
+                calonly_hi = (
+                    min(
+                        (
+                            a_idx
+                            for a_idx, lf in kept_applycals_by_ms.get(ms_c, ())
+                            if a_idx > idx and _field_sel_covers(lf, norm_field)
+                        ),
+                        default=len(groups),
+                    )
+                    if ms_c
+                    else len(groups)
                 )
-            ):
-                continue
+                if not ms_c or not _has_consumer_between(
+                    kept_corrected_readers_by_ms.get(ms_c, []), idx, calonly_hi, norm_field
+                ):
+                    continue
             rb_idx = rolled_back_apply_by_ms.get(ms_c, -1) if ms_c else -1
-            if rb_idx > idx and not _has_idx_between(
-                kept_corrected_consumers_by_ms.get(ms_c, []), idx, rb_idx
+            if rb_idx > idx and not _has_consumer_between(
+                kept_corrected_readers_by_ms.get(ms_c, []), idx, rb_idx, norm_field
             ):
+                _record_dropped_apply_inputs(idx, ap_mode, has_later_overlapping_kept_apply)
                 continue
             raw_gts = params.get("gaintable")
             gts = (
@@ -871,18 +1228,18 @@ def load_effective_records(wd: Path) -> list[dict]:
                     if gt_c:
                         cur_gts_c.add(gt_c)
                     next_s = next_kept_solve_for_prod.get(gt_c, -1)
-                    if next_s > idx and not _has_idx_between(
-                        kept_corrected_consumers_by_ms.get(ms_c, []), idx, next_s
+                    if next_s > idx and not _has_consumer_between(
+                        kept_corrected_consumers_by_ms.get(ms_c, []), idx, next_s, norm_field
                     ):
                         stale_table = True
                         break
                 if stale_table:
+                    _record_dropped_apply_inputs(idx, ap_mode, has_later_overlapping_kept_apply)
                     continue
 
             cur_pol_types = tuple(str(x) for x in (meas.get("pol_types") or ()))
-            raw_field = params.get("field") if "field" in params else meas.get("field")
-            if ms_c and raw_field is not None:
-                akey = (ms_c, normalize_field_sel(str(raw_field)))
+            if ms_c and norm_field is not None:
+                akey = (ms_c, norm_field)
                 later_info = kept_applycal_at.get(akey)
                 if later_info is not None:
                     later_a, later_gts_c, later_pol_types = later_info
@@ -900,25 +1257,36 @@ def load_effective_records(wd: Path) -> list[dict]:
                             )
                         )
                         if not has_intervening:
+                            _record_dropped_apply_inputs(
+                                idx, ap_mode, has_later_overlapping_kept_apply
+                            )
                             continue
                 kept_applycal_at[akey] = (idx, cur_gts_c, cur_pol_types)
 
         # Group is kept: update state for earlier indices.
-        kept_groups_rev.append(grp)
+        kept_groups_rev.append((idx, grp))
 
         if stg == "applycal":
             ms_c_ap = prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd)
             if ms_c_ap:
+                kept_applycals_by_ms.setdefault(ms_c_ap, []).append((idx, norm_field))
                 for gt_c in cur_gts_c:
-                    kept_applied_ms_for_ct.setdefault(gt_c, []).append((idx, ms_c_ap))
+                    kept_applied_ms_for_ct.setdefault(gt_c, []).append((idx, ms_c_ap, norm_field))
         elif stg == "initial_bandpass" and len(prods_c) >= 2:
             ms_c_ib = _canon_path(str(params.get("ms_path", "")), wd) or (
-                prods_c[-1] if prods_c[-1].endswith(".ms") else ""
+                prods_c[-1] if _is_ms_path(prods_c[-1]) else ""
+            )
+            ib_field_k = (
+                normalize_field_sel(str(params["applycal_field"]))
+                if "applycal_field" in params and params["applycal_field"] is not None
+                else None
             )
             if ms_c_ib:
                 for ct_c in prods_c:
                     if ct_c != ms_c_ib:
-                        kept_applied_ms_for_ct.setdefault(ct_c, []).append((idx, ms_c_ib))
+                        kept_applied_ms_for_ct.setdefault(ct_c, []).append(
+                            (idx, ms_c_ib, ib_field_k)
+                        )
 
         if stg not in ("flag_caltable", "applycal"):
             for in_ct in group_input_cts[idx]:
@@ -931,16 +1299,103 @@ def load_effective_records(wd: Path) -> list[dict]:
                 kept_auto_flag_caltables.discard(p_c)
 
         is_corr_cons = _is_corrected_consumer(stg, params, meas)
-        is_mod_cons = _is_model_consumer(stg, params)
+        is_corr_reader = is_corr_cons or (
+            stg == "tclean" and str(params.get("datacolumn", "corrected")).lower() != "data"
+        )
+        is_mod_cons = _is_model_consumer(stg, params, meas)
+        grp_field = _group_field_sel(grp)
+        skip_ms_act = _is_skipped_initial_rflag(stg, params, meas)
         for m_c in ms_targets:
-            if stg != "applycal":
+            if stg != "applycal" and not skip_ms_act:
                 kept_ms_activity_by_ms.setdefault(m_c, []).append(idx)
             if is_corr_cons:
-                kept_corrected_consumers_by_ms.setdefault(m_c, []).append(idx)
+                kept_corrected_consumers_by_ms.setdefault(m_c, []).append((idx, grp_field))
+            if is_corr_reader:
+                kept_corrected_readers_by_ms.setdefault(m_c, []).append((idx, grp_field))
             if is_mod_cons:
                 kept_model_consumers_by_ms.setdefault(m_c, []).append(idx)
 
-    kept_groups = list(reversed(kept_groups_rev))
+    # Forward pass: collapse later applycal groups that are exact no-op duplicates of an
+    # earlier kept applycal (for example after a pruned selfcal rollback separated only by
+    # tclean(savemodel='modelcolumn')).
+    kept_groups: list[list[dict]] = []
+    active_applycal_by_ms: dict[str, list[tuple[str | None, tuple, set[str]]]] = {}
+    for idx, grp in reversed(kept_groups_rev):
+        stg = str(grp[0].get("stage", ""))
+        params = grp[-1].get("params") if isinstance(grp[-1].get("params"), dict) else {}
+        meas = grp[-1].get("measurement") if isinstance(grp[-1].get("measurement"), dict) else {}
+        prods_c = group_prods_canon[idx]
+
+        if stg == "applycal":
+            sig = _applycal_canonical_sig(grp, prods_c, wd)
+            ms_c_f = (
+                sig[0]
+                if sig is not None
+                else (prods_c[0] if prods_c else _canon_path(str(params.get("ms_path", "")), wd))
+            )
+            norm_f = sig[1] if sig is not None else _group_field_sel(grp)
+            if (
+                sig is not None
+                and ms_c_f
+                and any(esig == sig for _, esig, _ in active_applycal_by_ms.get(ms_c_f, ()))
+            ):
+                continue
+            kept_groups.append(grp)
+            if ms_c_f:
+                surviving = [
+                    item
+                    for item in active_applycal_by_ms.get(ms_c_f, ())
+                    if not _field_sels_may_overlap(item[0], norm_f)
+                ]
+                if sig is not None:
+                    surviving.append((norm_f, sig, set(sig[2])))
+                if surviving:
+                    active_applycal_by_ms[ms_c_f] = surviving
+                else:
+                    active_applycal_by_ms.pop(ms_c_f, None)
+            continue
+
+        kept_groups.append(grp)
+
+        # Invalidate active applycals on ANY MS if this step modified/recreated an input caltable.
+        modified_paths: set[str] = set(prods_c)
+        if stg == "flag_caltable":
+            ct_p = _canon_path(str(params.get("caltable_path", "")), wd)
+            if ct_p:
+                modified_paths.add(ct_p)
+        elif stg == "ms_casa_tool" or stg.startswith("ms_casa_tool:"):
+            ext_in, tool_created = _casa_tool_inputs_and_outputs(params, wd)
+            modified_paths.update(tool_created)
+            if params.get("allow_write") is not False:
+                modified_paths.update(ext_in)
+            wpaths = meas.get("written_paths")
+            if isinstance(wpaths, (list, tuple)):
+                for wp in wpaths:
+                    if isinstance(wp, str) and wp:
+                        modified_paths.add(_canon_path(wp, wd))
+        mip = meas.get("modifies_in_place")
+        if isinstance(mip, (list, tuple)):
+            for item in mip:
+                if isinstance(item, str) and item:
+                    modified_paths.add(_canon_path(item, wd))
+        modified_paths.discard("")
+        if modified_paths:
+            for ms_k in list(active_applycal_by_ms):
+                remaining = [
+                    item
+                    for item in active_applycal_by_ms[ms_k]
+                    if item[2].isdisjoint(modified_paths)
+                ]
+                if remaining:
+                    active_applycal_by_ms[ms_k] = remaining
+                else:
+                    active_applycal_by_ms.pop(ms_k, None)
+
+        if stg not in _APPLYCAL_STATE_PRESERVING_STAGES and not _is_skipped_initial_rflag(
+            stg, params, meas
+        ):
+            for m_c in _group_ms_targets(grp, wd):
+                active_applycal_by_ms.pop(m_c, None)
 
     # Track latest sha256 and kept-group count per script_path so shared/overwritten
     # script files fall back to run(**params, execute=True) across all sharing groups.

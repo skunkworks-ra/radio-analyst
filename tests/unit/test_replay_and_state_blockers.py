@@ -2704,3 +2704,1425 @@ class TestAdversaryRegressions:
         apply_gts = [r["params"]["gaintable"] for r in recs if r["tool"] == "ms_applycal"]
         assert apply_gts
         assert all(str(pcal) not in gt for gt in apply_gts)
+
+
+class TestReplayOrderingRollbacksAndPruning:
+    def test_empty_priorcals_wiped_on_preflag_retry_trailing_slash_and_mms(self, tmp_path):
+        # Case A: preflag(do_split=True) -> empty priorcals("calibrators.ms/") -> preflag retry -> empty priorcals
+        wd_a = tmp_path / "work_a"
+        wd_a.mkdir()
+        raw_ms = _make_ms(tmp_path / "obs.ms")
+        cal_ms = _make_ms(wd_a / "calibrators.ms")
+        _append_stage_entries(
+            wd_a,
+            [
+                {
+                    "stage": "preflag",
+                    "product": str(raw_ms),
+                    "params": {"ms_path": str(raw_ms), "workdir": str(wd_a), "cal_fields": "0"},
+                },
+                {
+                    "stage": "preflag",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(raw_ms), "workdir": str(wd_a), "cal_fields": "0"},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": f"{cal_ms}/",
+                    "params": {"ms_path": f"{cal_ms}/", "workdir": str(wd_a), "attempt": 1},
+                    "measurement": {"n_priorcals": 0, "skipped": ["gain_curves.gc"]},
+                },
+                {
+                    "stage": "preflag",
+                    "product": str(raw_ms),
+                    "params": {"ms_path": str(raw_ms), "workdir": str(wd_a), "cal_fields": "0,1"},
+                },
+                {
+                    "stage": "preflag",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(raw_ms), "workdir": str(wd_a), "cal_fields": "0,1"},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "workdir": str(wd_a), "attempt": 2},
+                    "measurement": {"n_priorcals": 0, "skipped": ["gain_curves.gc"]},
+                },
+            ],
+        )
+        recs_a = reduction_log.load_effective_records(wd_a)
+        assert [r["tool"] for r in recs_a] == ["ms_apply_preflag", "ms_generate_priorcals"]
+        assert recs_a[0]["params"]["cal_fields"] == "0,1"
+        assert recs_a[1]["params"]["attempt"] == 2
+
+        # Case B: .mms extension with preflag retry
+        wd_b = tmp_path / "work_b"
+        wd_b.mkdir()
+        raw_mms = _make_ms(tmp_path / "obs.mms")
+        cal_mms = _make_ms(wd_b / "calibrators.mms")
+        _append_stage_entries(
+            wd_b,
+            [
+                {
+                    "stage": "preflag",
+                    "product": str(raw_mms),
+                    "params": {"ms_path": str(raw_mms), "workdir": str(wd_b), "cal_fields": "0"},
+                },
+                {
+                    "stage": "preflag",
+                    "product": str(cal_mms),
+                    "params": {"ms_path": str(raw_mms), "workdir": str(wd_b), "cal_fields": "0"},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(cal_mms),
+                    "params": {"ms_path": str(cal_mms), "workdir": str(wd_b), "attempt": 1},
+                },
+                {
+                    "stage": "preflag",
+                    "product": str(raw_mms),
+                    "params": {"ms_path": str(raw_mms), "workdir": str(wd_b), "cal_fields": "0,1"},
+                },
+                {
+                    "stage": "preflag",
+                    "product": str(cal_mms),
+                    "params": {"ms_path": str(raw_mms), "workdir": str(wd_b), "cal_fields": "0,1"},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(cal_mms),
+                    "params": {"ms_path": str(cal_mms), "workdir": str(wd_b), "attempt": 2},
+                },
+            ],
+        )
+        recs_b = reduction_log.load_effective_records(wd_b)
+        assert [r["tool"] for r in recs_b] == ["ms_apply_preflag", "ms_generate_priorcals"]
+        assert recs_b[0]["params"]["cal_fields"] == "0,1"
+        assert recs_b[1]["params"]["attempt"] == 2
+
+        # Case C: preflag(do_split=True) -> empty priorcals(calibrators.ms) -> initial_bandpass
+        #         -> preflag(do_split=False) -> empty priorcals(obs.ms)
+        # Empty priorcals must not discard calibrators.ms from invalid_paths.
+        wd_c = tmp_path / "work_c"
+        wd_c.mkdir()
+        cal_c = _make_ms(wd_c / "calibrators.ms")
+        ig_c = _make_caltable(wd_c / "init_gain.g")
+        ibp_c = _make_caltable(wd_c / "BP0.b")
+        _append_stage_entries(
+            wd_c,
+            [
+                {
+                    "stage": "preflag",
+                    "product": str(raw_ms),
+                    "params": {"ms_path": str(raw_ms), "workdir": str(wd_c), "do_split": True},
+                },
+                {
+                    "stage": "preflag",
+                    "product": str(cal_c),
+                    "params": {"ms_path": str(raw_ms), "workdir": str(wd_c), "do_split": True},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(cal_c),
+                    "params": {"ms_path": str(cal_c), "workdir": str(wd_c)},
+                    "measurement": {"n_priorcals": 0, "skipped": ["gain_curves.gc"]},
+                },
+                {
+                    "stage": "initial_bandpass",
+                    "product": str(ig_c),
+                    "params": {"ms_path": str(cal_c), "workdir": str(wd_c)},
+                },
+                {
+                    "stage": "initial_bandpass",
+                    "product": str(ibp_c),
+                    "params": {"ms_path": str(cal_c), "workdir": str(wd_c)},
+                },
+                {
+                    "stage": "initial_bandpass",
+                    "product": str(cal_c),
+                    "params": {"ms_path": str(cal_c), "workdir": str(wd_c)},
+                },
+                {
+                    "stage": "preflag",
+                    "product": str(raw_ms),
+                    "params": {"ms_path": str(raw_ms), "workdir": str(wd_c), "do_split": False},
+                    "measurement": {"do_split": False},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(raw_ms),
+                    "params": {"ms_path": str(raw_ms), "workdir": str(wd_c)},
+                    "measurement": {"n_priorcals": 0, "skipped": ["gain_curves.gc"]},
+                },
+            ],
+        )
+        recs_c = reduction_log.load_effective_records(wd_c)
+        assert [r["tool"] for r in recs_c] == ["ms_apply_preflag", "ms_generate_priorcals"]
+        assert recs_c[0]["params"]["do_split"] is False
+        assert recs_c[1]["params"]["ms_path"] == str(raw_ms)
+
+    def test_empty_priorcals_dedup_superseded_empty_product_and_import_asdm_retry(self, tmp_path):
+        # Case A: repeated empty priorcals on the same MS deduplicates to the latest
+        wd_a = tmp_path / "dedup_empty"
+        wd_a.mkdir()
+        obs_ms = _make_ms(wd_a / "obs.ms")
+        _append_stage_entries(
+            wd_a,
+            [
+                {
+                    "stage": "priorcals",
+                    "product": str(obs_ms),
+                    "params": {"ms_path": str(obs_ms), "attempt": 1},
+                    "measurement": {"n_priorcals": 0},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(obs_ms),
+                    "params": {"ms_path": str(obs_ms), "attempt": 2},
+                    "measurement": {"n_priorcals": 0},
+                },
+            ],
+        )
+        recs_a = reduction_log.load_effective_records(wd_a)
+        assert len(recs_a) == 1
+        assert recs_a[0]["params"]["attempt"] == 2
+
+        # Case B: empty priorcals (including product="") superseded by later antpos.ap priorcals
+        wd_b = tmp_path / "superseded_empty"
+        wd_b.mkdir()
+        ap_tbl = _make_caltable(wd_b / "antpos.ap")
+        _append_stage_entries(
+            wd_b,
+            [
+                {
+                    "stage": "priorcals",
+                    "product": "",
+                    "params": {"ms_path": f"{obs_ms}/", "attempt": 1},
+                    "measurement": {"n_priorcals": 0},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(obs_ms),
+                    "params": {"ms_path": str(obs_ms), "attempt": 2},
+                    "measurement": {"n_priorcals": 0},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(ap_tbl),
+                    "params": {"ms_path": str(obs_ms), "attempt": 3},
+                },
+            ],
+        )
+        recs_b = reduction_log.load_effective_records(wd_b)
+        assert len(recs_b) == 1
+        assert recs_b[0]["params"]["attempt"] == 3
+        assert recs_b[0]["outputs"]["product"] == str(ap_tbl)
+
+        # Case C: import_asdm retry after empty priorcals wipes first import + first priorcals
+        wd_c = tmp_path / "import_retry"
+        wd_c.mkdir()
+        obs_c = _make_ms(wd_c / "obs.ms")
+        _append_stage_entries(
+            wd_c,
+            [
+                {
+                    "stage": "import_asdm",
+                    "product": str(obs_c),
+                    "params": {"asdm_path": "/raw/obs.sdm", "ms_path": str(obs_c), "attempt": 1},
+                },
+                {
+                    "stage": "priorcals",
+                    "product": str(obs_c),
+                    "params": {"ms_path": str(obs_c)},
+                    "measurement": {"n_priorcals": 0},
+                },
+                {
+                    "stage": "import_asdm",
+                    "product": str(obs_c),
+                    "params": {"asdm_path": "/raw/obs.sdm", "ms_path": str(obs_c), "attempt": 2},
+                },
+            ],
+        )
+        recs_c = reduction_log.load_effective_records(wd_c)
+        assert [r["tool"] for r in recs_c] == ["ms_import_asdm"]
+        assert recs_c[0]["params"]["attempt"] == 2
+
+    def test_double_flagmanager_restore_drops_first_applycal_and_keeps_pre_restore_consumers(
+        self, tmp_path
+    ):
+        # Case A: Double restore (C13r recovery + later S6 selfcal rollback)
+        wd_a = tmp_path / "double_restore"
+        wd_a.mkdir()
+        ms = _make_ms(tmp_path / "full.ms")
+        bad_g = _make_caltable(wd_a / "bad.G")
+        good_g = _make_caltable(wd_a / "good.G")
+        pcal = _make_caltable(wd_a / "pcal1.g")
+        base_img = wd_a / "tgt.image"
+        base_img.mkdir()
+        rej = wd_a / "rejected"
+        rej.mkdir()
+        (rej / "tgt_sc1.image").mkdir()
+
+        _append_stage_entries(
+            wd_a,
+            [
+                {
+                    "stage": "gaincal",
+                    "product": str(bad_g),
+                    "params": {"ms_path": str(ms), "caltable": str(bad_g)},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(bad_g)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+                    },
+                    "measurement": {"mode": "restore", "versionname": "applycal_1"},
+                },
+                {
+                    "stage": "flag_data",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "antenna": "ea05", "reason": "bad ant"},
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(good_g),
+                    "params": {"ms_path": str(ms), "caltable": str(good_g)},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(good_g)],
+                        "applymode": "calflag",
+                        "flagbackup": True,
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(base_img),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "imagename": str(wd_a / "tgt"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(pcal),
+                    "params": {
+                        "ms_path": str(ms),
+                        "caltable": str(pcal),
+                        "gaintable": [str(good_g)],
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(good_g), str(pcal)],
+                        "applymode": "calflag",
+                        "flagbackup": True,
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(wd_a / "tgt_sc1.image"),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "imagename": str(wd_a / "tgt_sc1"),
+                        "savemodel": "none",
+                    },
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_2"},
+                    },
+                    "measurement": {"mode": "restore", "versionname": "applycal_2"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(good_g)],
+                        "applymode": "calflag",
+                        "flagbackup": False,
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_a = reduction_log.load_effective_records(wd_a)
+        assert [r["tool"] for r in recs_a] == [
+            "ms_flag_data",
+            "ms_gaincal",
+            "ms_applycal",
+            "ms_tclean",
+        ]
+        assert recs_a[1]["outputs"]["product"] == str(good_g)
+        assert recs_a[2]["params"]["gaintable"] == [str(good_g)]
+        assert recs_a[3]["params"]["imagename"] == str(wd_a / "tgt")
+
+        # Case B & C: Kept tclean (both savemodel='modelcolumn' and savemodel='none') before restore
+        # preserves the preceding applycal.
+        for savemodel in ("modelcolumn", "none"):
+            wd_k = tmp_path / f"kept_before_restore_{savemodel}"
+            wd_k.mkdir()
+            img_k = wd_k / "img.image"
+            img_k.mkdir()
+            _append_stage_entries(
+                wd_k,
+                [
+                    {
+                        "stage": "applycal",
+                        "product": str(ms),
+                        "params": {
+                            "ms_path": str(ms),
+                            "field": "TARGET",
+                            "gaintable": [str(good_g)],
+                        },
+                        "measurement": {"field": "TARGET", "applymode": "calflag"},
+                    },
+                    {
+                        "stage": "tclean",
+                        "product": str(img_k),
+                        "params": {
+                            "ms_path": str(ms),
+                            "field": "TARGET",
+                            "imagename": str(wd_k / "img"),
+                            "savemodel": savemodel,
+                        },
+                    },
+                    {
+                        "stage": "ms_casa_task:flagmanager",
+                        "product": str(ms),
+                        "params": {
+                            "task": "flagmanager",
+                            "params": {
+                                "vis": str(ms),
+                                "mode": "restore",
+                                "versionname": "applycal_1",
+                            },
+                        },
+                        "measurement": {"mode": "restore", "versionname": "applycal_1"},
+                    },
+                ],
+            )
+            recs_k = reduction_log.load_effective_records(wd_k)
+            assert [r["tool"] for r in recs_k] == ["ms_applycal", "ms_tclean"]
+
+    def test_flagmanager_restore_versionname_scoping(self, tmp_path):
+        ms = _make_ms(tmp_path / "obs.ms")
+        gt = _make_caltable(tmp_path / "flux.G")
+
+        # Direct boundary checks matching workflow_state.is_postcal_flag_restore_version
+        for postcal_ver in (
+            "before_rflag",
+            "BEFORE_RFLAG_2",
+            "before_postcal_flag",
+            "before_postcal_flag_2",
+            "postcal_backup",
+        ):
+            assert reduction_log._is_postcal_flag_restore_version(postcal_ver) is True
+        for rollback_ver in (
+            "",
+            "   ",
+            None,
+            123,
+            "applycal_1",
+            "pre_selfcal",
+            "pre_selfcal_1",
+            "before_initial_rflag",
+            "flagdata_1",
+            "before_rflag_",
+            "before_postcal_flag_",
+            "postcal_",
+            "before_rflagging",
+            "custom_backup",
+        ):
+            assert reduction_log._is_postcal_flag_restore_version(rollback_ver) is False  # type: ignore[arg-type]
+
+        # Postcal before_rflag restore is preserved in replay so rolled-back rflag flags are undone.
+        wd_post = tmp_path / "postcal_restore"
+        wd_post.mkdir()
+        _append_stage_entries(
+            wd_post,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "field": "TARGET", "gaintable": [str(gt)]},
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "rflag",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "field": "TARGET", "timedevscale": 3.0},
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {
+                            "vis": str(ms),
+                            "mode": "restore",
+                            "versionname": "BEFORE_RFLAG_2",
+                        },
+                    },
+                    "measurement": {"mode": "restore", "versionname": "BEFORE_RFLAG_2"},
+                },
+                {
+                    "stage": "rflag",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "field": "TARGET", "timedevscale": 5.0},
+                },
+            ],
+        )
+        recs_post = reduction_log.load_effective_records(wd_post)
+        assert [r["tool"] for r in recs_post] == [
+            "ms_applycal",
+            "ms_apply_rflag",
+            "ms_casa_task",
+            "ms_apply_rflag",
+        ]
+        assert recs_post[2]["params"]["params"]["versionname"] == "BEFORE_RFLAG_2"
+
+        # Non-postcal restores (pre_selfcal, empty, bare "postcal_", "before_rflagging") roll back applycal.
+        for bad_ver in ("pre_selfcal", "", "postcal_", "before_rflagging"):
+            wd_rb = tmp_path / f"rb_{bad_ver or 'empty'}"
+            wd_rb.mkdir()
+            _append_stage_entries(
+                wd_rb,
+                [
+                    {
+                        "stage": "applycal",
+                        "product": str(ms),
+                        "params": {"ms_path": str(ms), "field": "TARGET", "gaintable": [str(gt)]},
+                        "measurement": {"field": "TARGET", "applymode": "calflag"},
+                    },
+                    {
+                        "stage": "ms_casa_task:flagmanager",
+                        "product": str(ms),
+                        "params": {
+                            "task": "flagmanager",
+                            "params": {"vis": str(ms), "mode": "restore", "versionname": bad_ver},
+                        },
+                        "measurement": {"mode": "restore", "versionname": bad_ver},
+                    },
+                ],
+            )
+            assert reduction_log.load_effective_records(wd_rb) == []
+
+    def test_initial_rflag_skip_no_model_not_consumer_while_normal_is(self, tmp_path):
+        # Direct helper checks
+        assert (
+            reduction_log._is_corrected_consumer("initial_rflag", {"skip_no_model": True}) is False
+        )
+        assert reduction_log._is_model_consumer("initial_rflag", {"skip_no_model": True}) is False
+        assert (
+            reduction_log._is_corrected_consumer("initial_rflag", {}, {"mode": "skipped_no_model"})
+            is False
+        )
+        assert (
+            reduction_log._is_model_consumer("initial_rflag", {}, {"mode": "skipped_no_model"})
+            is False
+        )
+        assert (
+            reduction_log._is_corrected_consumer("initial_rflag", {"skip_no_model": False}) is True
+        )
+        assert reduction_log._is_model_consumer("initial_rflag", {"skip_no_model": False}) is True
+        assert reduction_log._is_corrected_consumer("initial_rflag", {}) is True
+        assert reduction_log._is_model_consumer("initial_rflag", {}) is True
+
+        # End-to-end: skipped initial_rflag allows earlier setjy and initial_bandpass to deduplicate
+        wd_skip = tmp_path / "skip_no_model"
+        wd_skip.mkdir()
+        cal_ms = _make_ms(wd_skip / "calibrators.ms")
+        ig = _make_caltable(wd_skip / "init_gain.g")
+        ibp = _make_caltable(wd_skip / "BP0.b")
+        ib1 = {"ms_path": str(cal_ms), "applycal_field": "3C147", "ref_ant": "ea01"}
+        ib2 = {"ms_path": str(cal_ms), "applycal_field": "3C147", "ref_ant": "ea02"}
+        _append_stage_entries(
+            wd_skip,
+            [
+                {
+                    "stage": "setjy",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "usescratch": False},
+                },
+                {"stage": "initial_bandpass", "product": str(ig), "params": ib1},
+                {"stage": "initial_bandpass", "product": str(ibp), "params": ib1},
+                {"stage": "initial_bandpass", "product": str(cal_ms), "params": ib1},
+                {
+                    "stage": "initial_rflag",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "field": "3C147", "skip_no_model": True},
+                    "measurement": {"mode": "skipped_no_model", "field": "3C147"},
+                },
+                {
+                    "stage": "setjy",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "usescratch": True},
+                },
+                {"stage": "initial_bandpass", "product": str(ig), "params": ib2},
+                {"stage": "initial_bandpass", "product": str(ibp), "params": ib2},
+                {"stage": "initial_bandpass", "product": str(cal_ms), "params": ib2},
+            ],
+        )
+        recs_skip = reduction_log.load_effective_records(wd_skip)
+        setjys = [r for r in recs_skip if r["tool"] == "ms_setjy"]
+        ibs = [r for r in recs_skip if r["tool"] == "ms_initial_bandpass"]
+        assert len(setjys) == 1 and setjys[0]["params"]["usescratch"] is True
+        assert len(ibs) == 1 and ibs[0]["params"]["ref_ant"] == "ea02"
+        assert any(r["tool"] == "ms_apply_initial_rflag" for r in recs_skip)
+
+        # Measurement-only skipped_no_model also does not block overwriting applycal dedup
+        wd_m = tmp_path / "skip_meas_only"
+        wd_m.mkdir()
+        gt = _make_caltable(wd_m / "flux.G")
+        _append_stage_entries(
+            wd_m,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "field": "3C147", "gaintable": [str(gt)]},
+                },
+                {
+                    "stage": "initial_rflag",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms), "field": "3C147"},
+                    "measurement": {"mode": "skipped_no_model"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(cal_ms),
+                    "params": {
+                        "ms_path": str(cal_ms),
+                        "field": "3C147",
+                        "gaintable": [str(gt)],
+                        "interp": ["nearest"],
+                    },
+                },
+            ],
+        )
+        recs_m = reduction_log.load_effective_records(wd_m)
+        assert [r["tool"] for r in recs_m] == ["ms_apply_initial_rflag", "ms_applycal"]
+        assert recs_m[1]["params"]["interp"] == ["nearest"]
+
+    def test_calonly_upper_bound_and_field_disjoint_pruning(self, tmp_path):
+        ms = _make_ms(tmp_path / "full.ms")
+        gt = _make_caltable(tmp_path / "flux.G")
+
+        # Case A: diagnostic calonly(TARGET) -> flag_data -> calflag(TARGET) -> tclean(TARGET)
+        wd_a = tmp_path / "calonly_bounded"
+        wd_a.mkdir()
+        img_a = wd_a / "tgt.image"
+        img_a.mkdir()
+        _append_stage_entries(
+            wd_a,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(gt)],
+                        "applymode": "calonly",
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calonly"},
+                },
+                {
+                    "stage": "flag_data",
+                    "product": str(ms),
+                    "params": {"ms_path": str(ms), "antenna": "ea05", "reason": "bad ant"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(gt)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img_a),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "imagename": str(wd_a / "tgt"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+            ],
+        )
+        recs_a = reduction_log.load_effective_records(wd_a)
+        assert [r["tool"] for r in recs_a] == ["ms_flag_data", "ms_applycal", "ms_tclean"]
+        assert recs_a[1]["params"]["applymode"] == "calflag"
+
+        # Case B: calonly(3C286) + applycal(TARGET) + tclean(TARGET) -> disjoint field drops calonly
+        wd_b = tmp_path / "calonly_disjoint"
+        wd_b.mkdir()
+        img_b = wd_b / "tgt.image"
+        img_b.mkdir()
+        _append_stage_entries(
+            wd_b,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "gaintable": [str(gt)],
+                        "applymode": "calonly",
+                    },
+                    "measurement": {"field": "3C286", "applymode": "calonly"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(gt)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img_b),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "imagename": str(wd_b / "tgt"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+            ],
+        )
+        recs_b = reduction_log.load_effective_records(wd_b)
+        assert [r["tool"] for r in recs_b] == ["ms_applycal", "ms_tclean"]
+        assert recs_b[0]["params"]["field"] == "TARGET"
+
+        # Case C: calonly(3C286) -> postcal_flag(3C286) -> calflag(3C286) keeps calonly
+        wd_c = tmp_path / "calonly_consumed"
+        wd_c.mkdir()
+        _append_stage_entries(
+            wd_c,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "gaintable": [str(gt)],
+                        "applymode": "calonly",
+                    },
+                    "measurement": {"field": "3C286", "applymode": "calonly"},
+                },
+                {
+                    "stage": "postcal_flag",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "datacolumn": "residual",
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "gaintable": [str(gt)],
+                        "applymode": "calflag",
+                    },
+                    "measurement": {"field": "3C286", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_c = reduction_log.load_effective_records(wd_c)
+        assert [r["tool"] for r in recs_c] == ["ms_applycal", "ms_postcal_flag", "ms_applycal"]
+        assert recs_c[0]["params"]["applymode"] == "calonly"
+
+        # Case D: superset field covers subset calonly, while numeric/glob/bracket tokens stay conservative
+        assert reduction_log._field_sel_covers("SRC_1, SRC_2", "SRC_1") is True
+        assert reduction_log._field_sel_covers("   ", "SRC_1") is True
+        assert reduction_log._field_sels_may_overlap("3C286", "TARGET") is False
+        assert reduction_log._field_sels_may_overlap("0", "TARGET") is True
+        assert reduction_log._field_sels_may_overlap("SRC[01]", "TARGET") is True
+        assert reduction_log._field_sels_may_overlap('"3C286"', "TARGET") is True
+
+    def test_selfcal_rollback_prunes_orphan_pcal_flag_and_collapses_duplicate_applycal(
+        self, tmp_path
+    ):
+        # Case A: Standard S6 rollback with flag_caltable(pcal1.g) + duplicate post-rollback applycal
+        wd_a = tmp_path / "s6_standard"
+        wd_a.mkdir()
+        ms = _make_ms(tmp_path / "obs.ms")
+        flux_g = _make_caltable(wd_a / "flux.G")
+        pcal1 = _make_caltable(wd_a / "pcal1.g")
+        pcal2 = _make_caltable(wd_a / "pcal2.g")
+        base_img = wd_a / "src.image"
+        base_img.mkdir()
+        rej = wd_a / "rejected"
+        rej.mkdir()
+        (rej / "src_sc1.image").mkdir()
+
+        _append_stage_entries(
+            wd_a,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(flux_g)],
+                        "applymode": "calflag",
+                        "flagbackup": True,
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(base_img),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "imagename": str(wd_a / "src"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(pcal1),
+                    "params": {
+                        "ms_path": str(ms),
+                        "caltable": str(pcal1),
+                        "gaintable": [str(flux_g)],
+                    },
+                },
+                {
+                    "stage": "flag_caltable",
+                    "product": str(pcal1),
+                    "params": {"caltable_path": str(pcal1), "mode": None},
+                    "measurement": {"mode": "rflag"},
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(pcal2),
+                    "params": {
+                        "ms_path": str(ms),
+                        "caltable": str(pcal2),
+                        "gaintable": [str(flux_g), str(pcal1)],
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(flux_g), str(pcal2)],
+                        "applymode": "calflag",
+                        "flagbackup": True,
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(wd_a / "src_sc1.image"),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "imagename": str(wd_a / "src_sc1"),
+                        "savemodel": "none",
+                    },
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+                    },
+                    "measurement": {"mode": "restore", "versionname": "applycal_1"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(flux_g)],
+                        "applymode": "calflag",
+                        "flagbackup": False,
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_a = reduction_log.load_effective_records(wd_a)
+        assert [r["tool"] for r in recs_a] == ["ms_applycal", "ms_tclean"]
+        assert recs_a[0]["params"]["gaintable"] == [str(flux_g)]
+
+        # Case B: Pre-calibrated DATA-only split MS S6 rollback using unity.g
+        wd_b = tmp_path / "s6_precal_split"
+        wd_b.mkdir()
+        pcal_b = _make_caltable(wd_b / "pcal1.g")
+        unity_b = _make_caltable(wd_b / "unity.g")
+        base_b = wd_b / "split.image"
+        base_b.mkdir()
+        rej_b = wd_b / "rejected"
+        rej_b.mkdir()
+        (rej_b / "split_sc1.image").mkdir()
+        _append_stage_entries(
+            wd_b,
+            [
+                {
+                    "stage": "tclean",
+                    "product": str(base_b),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "datacolumn": "data",
+                        "imagename": str(wd_b / "split"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(pcal_b),
+                    "params": {"ms_path": str(ms), "caltable": str(pcal_b), "gaintable": []},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(pcal_b)],
+                        "parang": False,
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag", "parang": False},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(wd_b / "split_sc1.image"),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "datacolumn": "corrected",
+                        "imagename": str(wd_b / "split_sc1"),
+                        "savemodel": "none",
+                    },
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+                    },
+                    "measurement": {"mode": "restore", "versionname": "applycal_1"},
+                },
+                {
+                    "stage": "ms_casa_task:gencal",
+                    "product": str(unity_b),
+                    "params": {
+                        "task": "gencal",
+                        "params": {
+                            "vis": str(ms),
+                            "caltable": str(unity_b),
+                            "caltype": "amp",
+                            "parameter": [1.0],
+                        },
+                        "workdir": str(wd_b),
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(unity_b)],
+                        "parang": False,
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag", "parang": False},
+                },
+            ],
+        )
+        recs_b = reduction_log.load_effective_records(wd_b)
+        assert [r["tool"] for r in recs_b] == ["ms_tclean", "ms_casa_task", "ms_applycal"]
+        assert recs_b[1]["outputs"]["product"] == str(unity_b)
+        assert recs_b[2]["params"]["gaintable"] == [str(unity_b)]
+
+    def test_partial_reductions_and_external_or_shared_caltables_never_pruned(self, tmp_path):
+        ms = _make_ms(tmp_path / "full.ms")
+        ms2 = _make_ms(tmp_path / "other.ms")
+        cal_ms = _make_ms(tmp_path / "calibrators.ms")
+
+        # 1. In-progress reduction with no applycal yet (and with trailing diagnostic calonly)
+        for with_calonly in (False, True):
+            wd_p = tmp_path / f"partial_{with_calonly}"
+            wd_p.mkdir()
+            bp = _make_caltable(wd_p / "BP.B")
+            g = _make_caltable(wd_p / "gain.G")
+            entries = [
+                {
+                    "stage": "setjy",
+                    "product": str(cal_ms),
+                    "params": {"ms_path": str(cal_ms)},
+                },
+                {
+                    "stage": "bandpass",
+                    "product": str(bp),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(bp)},
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(g),
+                    "params": {
+                        "ms_path": str(cal_ms),
+                        "caltable": str(g),
+                        "gaintable": [str(bp)],
+                    },
+                },
+            ]
+            if with_calonly:
+                entries.append(
+                    {
+                        "stage": "applycal",
+                        "product": str(cal_ms),
+                        "params": {
+                            "ms_path": str(cal_ms),
+                            "field": "3C286",
+                            "gaintable": [str(bp), str(g)],
+                            "applymode": "calonly",
+                        },
+                        "measurement": {"field": "3C286", "applymode": "calonly"},
+                    }
+                )
+            _append_stage_entries(wd_p, entries)
+            recs_p = reduction_log.load_effective_records(wd_p)
+            assert [r["tool"] for r in recs_p] == ["ms_setjy", "ms_bandpass", "ms_gaincal"]
+
+        # 2. Mid-recovery stale_table re-solve with no subsequent applycal yet keeps K0.K & G1(inf)
+        wd_stale = tmp_path / "mid_recovery_stale"
+        wd_stale.mkdir()
+        k0 = _make_caltable(wd_stale / "K0.K")
+        g1 = _make_caltable(wd_stale / "G1.G")
+        _append_stage_entries(
+            wd_stale,
+            [
+                {
+                    "stage": "gaincal",
+                    "product": str(k0),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(k0), "gaintype": "K"},
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(g1),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(g1), "solint": "60s"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "TARGET",
+                        "gaintable": [str(k0), str(g1)],
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(g1),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(g1), "solint": "inf"},
+                },
+            ],
+        )
+        recs_stale = reduction_log.load_effective_records(wd_stale)
+        assert [r["outputs"]["product"] for r in recs_stale] == [str(k0), str(g1)]
+        assert recs_stale[1]["params"]["solint"] == "inf"
+
+        # 3. Paused C13r restore with no replacement applycal yet preserves full K->B->G->flux.G chain
+        wd_c13r = tmp_path / "c13r_paused"
+        wd_c13r.mkdir()
+        k = _make_caltable(wd_c13r / "delay.K")
+        b = _make_caltable(wd_c13r / "BP.B")
+        g = _make_caltable(wd_c13r / "gain.G")
+        f = _make_caltable(wd_c13r / "flux.G")
+        _append_stage_entries(
+            wd_c13r,
+            [
+                {
+                    "stage": "gaincal",
+                    "product": str(k),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(k), "gaintype": "K"},
+                },
+                {
+                    "stage": "bandpass",
+                    "product": str(b),
+                    "params": {
+                        "ms_path": str(cal_ms),
+                        "caltable": str(b),
+                        "gaintable": [str(k)],
+                    },
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(g),
+                    "params": {
+                        "ms_path": str(cal_ms),
+                        "caltable": str(g),
+                        "gaintable": [str(k), str(b)],
+                    },
+                },
+                {
+                    "stage": "fluxscale",
+                    "product": str(f),
+                    "params": {
+                        "ms_path": str(cal_ms),
+                        "caltable": str(g),
+                        "fluxtable": str(f),
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "3C286",
+                        "gaintable": [str(k), str(b), str(f)],
+                    },
+                    "measurement": {"field": "3C286", "applymode": "calflag"},
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+                    },
+                    "measurement": {"mode": "restore", "versionname": "applycal_1"},
+                },
+            ],
+        )
+        recs_c13r = reduction_log.load_effective_records(wd_c13r)
+        assert [r["tool"] for r in recs_c13r] == [
+            "ms_gaincal",
+            "ms_bandpass",
+            "ms_gaincal",
+            "ms_fluxscale",
+        ]
+
+        # 4. Caltable applied by a rolled-back applycal AND a kept applycal on another MS stays kept;
+        #    standalone flag_caltable(external.G) stays kept even after a rolled-back applycal.
+        wd_shared = tmp_path / "shared_and_external"
+        wd_shared.mkdir()
+        pcal_s = _make_caltable(wd_shared / "pcal1.g")
+        ext_g = _make_caltable(wd_shared / "external.G")
+        base_g = _make_caltable(wd_shared / "base.G")
+        _append_stage_entries(
+            wd_shared,
+            [
+                {
+                    "stage": "flag_caltable",
+                    "product": str(ext_g),
+                    "params": {"caltable_path": str(ext_g), "mode": None},
+                    "measurement": {"mode": "rflag"},
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(pcal_s),
+                    "params": {"ms_path": str(ms), "caltable": str(pcal_s)},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(ext_g), str(pcal_s)],
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+                {
+                    "stage": "ms_casa_task:flagmanager",
+                    "product": str(ms),
+                    "params": {
+                        "task": "flagmanager",
+                        "params": {"vis": str(ms), "mode": "restore", "versionname": "applycal_1"},
+                    },
+                    "measurement": {"mode": "restore", "versionname": "applycal_1"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms),
+                    "params": {
+                        "ms_path": str(ms),
+                        "field": "SRC",
+                        "gaintable": [str(base_g)],
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(ms2),
+                    "params": {
+                        "ms_path": str(ms2),
+                        "field": "SRC",
+                        "gaintable": [str(pcal_s)],
+                    },
+                    "measurement": {"field": "SRC", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_shared = reduction_log.load_effective_records(wd_shared)
+        assert [r["tool"] for r in recs_shared] == [
+            "ms_flag_caltable",
+            "ms_gaincal",
+            "ms_applycal",
+            "ms_applycal",
+        ]
+        assert recs_shared[0]["outputs"]["product"] == str(ext_g)
+        assert recs_shared[1]["outputs"]["product"] == str(pcal_s)
+
+    def test_forward_duplicate_applycal_defaults_all_fields_and_invalidation(self, tmp_path):
+        full_ms = _make_ms(tmp_path / "full.ms")
+        cal_ms = _make_ms(tmp_path / "calibrators.ms")
+        flux_g = _make_caltable(tmp_path / "flux.G")
+
+        # Case A: field="" + applycal defaults collapse across tclean
+        wd_a = tmp_path / "dup_defaults"
+        wd_a.mkdir()
+        img_a = wd_a / "all.image"
+        img_a.mkdir()
+        _append_stage_entries(
+            wd_a,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(full_ms),
+                    "params": {
+                        "ms_path": str(full_ms),
+                        "field": "",
+                        "gaintable": [str(flux_g)],
+                        "flagbackup": True,
+                    },
+                    "measurement": {"field": "", "applymode": "calflag", "parang": True},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img_a),
+                    "params": {
+                        "ms_path": str(full_ms),
+                        "imagename": str(wd_a / "all"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(full_ms),
+                    "params": {
+                        "ms_path": str(full_ms),
+                        "field": "  ",
+                        "gaintable": [str(flux_g)],
+                        "gainfield": [""],
+                        "interp": ["linear"],
+                        "spwmap": [[]],
+                        "calwt": False,
+                        "applymode": "calflag",
+                        "parang": True,
+                        "flagbackup": False,
+                        "debug": False,
+                        "debug_params": None,
+                    },
+                    "measurement": {"field": "", "applymode": "calflag", "parang": True},
+                },
+            ],
+        )
+        recs_a = reduction_log.load_effective_records(wd_a)
+        assert [r["tool"] for r in recs_a] == ["ms_applycal", "ms_tclean"]
+
+        # Case B: Cross-MS caltable re-solve on calibrators.ms invalidates active applycal on full.ms
+        wd_b = tmp_path / "cross_ms_invalidate"
+        wd_b.mkdir()
+        img_b = wd_b / "tgt.image"
+        img_b.mkdir()
+        _append_stage_entries(
+            wd_b,
+            [
+                {
+                    "stage": "gaincal",
+                    "product": str(flux_g),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(flux_g), "solint": "60s"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(full_ms),
+                    "params": {
+                        "ms_path": str(full_ms),
+                        "field": "TARGET",
+                        "gaintable": [str(flux_g)],
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "tclean",
+                    "product": str(img_b),
+                    "params": {
+                        "ms_path": str(full_ms),
+                        "field": "TARGET",
+                        "imagename": str(wd_b / "tgt"),
+                        "savemodel": "modelcolumn",
+                    },
+                },
+                {
+                    "stage": "gaincal",
+                    "product": str(flux_g),
+                    "params": {"ms_path": str(cal_ms), "caltable": str(flux_g), "solint": "inf"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(full_ms),
+                    "params": {
+                        "ms_path": str(full_ms),
+                        "field": "TARGET",
+                        "gaintable": [str(flux_g)],
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_b = reduction_log.load_effective_records(wd_b)
+        assert [r["tool"] for r in recs_b] == [
+            "ms_gaincal",
+            "ms_applycal",
+            "ms_tclean",
+            "ms_gaincal",
+            "ms_applycal",
+        ]
+
+        # Case C: flag_data on full.ms between two identical applycals keeps both
+        wd_c = tmp_path / "flag_data_invalidates"
+        wd_c.mkdir()
+        _append_stage_entries(
+            wd_c,
+            [
+                {
+                    "stage": "applycal",
+                    "product": str(full_ms),
+                    "params": {
+                        "ms_path": str(full_ms),
+                        "field": "TARGET",
+                        "gaintable": [str(flux_g)],
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+                {
+                    "stage": "flag_data",
+                    "product": str(full_ms),
+                    "params": {"ms_path": str(full_ms), "antenna": "ea01", "reason": "bad ant"},
+                },
+                {
+                    "stage": "applycal",
+                    "product": str(full_ms),
+                    "params": {
+                        "ms_path": str(full_ms),
+                        "field": "TARGET",
+                        "gaintable": [str(flux_g)],
+                    },
+                    "measurement": {"field": "TARGET", "applymode": "calflag"},
+                },
+            ],
+        )
+        recs_c = reduction_log.load_effective_records(wd_c)
+        assert [r["tool"] for r in recs_c] == ["ms_applycal", "ms_flag_data", "ms_applycal"]
+
+    def test_tclean_quarantined_imagename_with_glob_metacharacters(self, tmp_path):
+        ms = _make_ms(tmp_path / "obs.ms")
+
+        # Literal match on metacharacters '[', ']', '*', '?' prunes quarantined attempt
+        wd_hit = tmp_path / "glob_hit"
+        wd_hit.mkdir()
+        rej_hit = wd_hit / "rejected"
+        rej_hit.mkdir()
+        (rej_hit / "src[1]*?_sc1.attempt1.image").mkdir()
+        _append_stage_entries(
+            wd_hit,
+            [
+                {
+                    "stage": "tclean",
+                    "product": str(wd_hit / "src[1]*?_sc1.image"),
+                    "params": {
+                        "ms_path": str(ms),
+                        "imagename": str(wd_hit / "src[1]*?_sc1"),
+                        "savemodel": "none",
+                    },
+                }
+            ],
+        )
+        assert reduction_log.load_effective_records(wd_hit) == []
+
+        # Non-matching rejected file must not falsely match metacharacters as wildcards
+        wd_miss = tmp_path / "glob_miss"
+        wd_miss.mkdir()
+        rej_miss = wd_miss / "rejected"
+        rej_miss.mkdir()
+        (rej_miss / "src1xx_sc1.attempt1.image").mkdir()
+        _append_stage_entries(
+            wd_miss,
+            [
+                {
+                    "stage": "tclean",
+                    "product": str(wd_miss / "src[1]*?_sc1.image"),
+                    "params": {
+                        "ms_path": str(ms),
+                        "imagename": str(wd_miss / "src[1]*?_sc1"),
+                        "savemodel": "none",
+                    },
+                }
+            ],
+        )
+        recs_miss = reduction_log.load_effective_records(wd_miss)
+        assert len(recs_miss) == 1
+        assert recs_miss[0]["tool"] == "ms_tclean"

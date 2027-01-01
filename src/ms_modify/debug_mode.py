@@ -47,6 +47,9 @@ PROTECTED: dict[str, frozenset[str]] = {
     | {"field", "spw", "scan", "timerange", "selectdata", "intent", "observation"}
     | {"standard", "model", "fluxdensity", "spix", "reffreq", "usescratch"},
     "applycal": _PATHS | {"flagbackup"},
+    # mstransform(reindex=False) preserves original SpW IDs in calibrators.ms so
+    # caltables match the full MS; overriding reindex would silently renumber SpWs.
+    "mstransform": _PATHS | {"reindex"},
 }
 
 

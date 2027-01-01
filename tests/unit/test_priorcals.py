@@ -161,6 +161,113 @@ class TestVerifyPriorcals:
         result = run(str(ms), str(workdir))
         assert result["data"]["n_checked"]["value"] == 4
 
+    def test_telescope_vla_formatted_and_unwrapped_on_wire(self, tmp_path):
+        from unittest.mock import patch
+
+        from ms_inspect.tools import priorcals_check
+        from ms_inspect.util.formatting import wire_envelope
+        from ms_inspect.util.telescope import profile_from_name
+
+        ms = self._make_ms(tmp_path)
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        with patch.object(
+            priorcals_check, "resolve_telescope", return_value=profile_from_name("EVLA")
+        ):
+            res = priorcals_check.run(str(ms), str(workdir), table_names=["gain_curves.gc"])
+
+        assert res["data"]["telescope"] == {"value": "VLA", "flag": "COMPLETE"}
+        assert res["completeness_summary"] == "COMPLETE"
+        assert any("OBSERVATION" in c for c in res["provenance"]["casa_calls"])
+        assert any("Run priorcals.py first" in w for w in res["warnings"])
+
+        wire = wire_envelope(res)
+        assert wire["data"]["telescope"] == "VLA"
+        assert "telescope" not in wire["field_flags"]
+        assert wire["completeness_summary"] == "COMPLETE"
+
+    def test_telescope_non_vla_meerkat_warning_and_wire(self, tmp_path):
+        from unittest.mock import patch
+
+        from ms_inspect.tools import priorcals_check
+        from ms_inspect.util.formatting import wire_envelope
+        from ms_inspect.util.telescope import profile_from_name
+
+        ms = self._make_ms(tmp_path)
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        with patch.object(
+            priorcals_check, "resolve_telescope", return_value=profile_from_name("MeerKAT")
+        ):
+            res = priorcals_check.run(str(ms), str(workdir), table_names=["gain_curves.gc"])
+
+        assert res["data"]["telescope"] == {"value": "MeerKAT", "flag": "COMPLETE"}
+        assert res["completeness_summary"] == "COMPLETE"
+        assert any("OBSERVATION" in c for c in res["provenance"]["casa_calls"])
+        assert any("MeerKAT" in w and "expected" in w for w in res["warnings"])
+        assert not any("Run priorcals.py first" in w for w in res["warnings"])
+
+        wire = wire_envelope(res)
+        assert wire["data"]["telescope"] == "MeerKAT"
+        assert "telescope" not in wire["field_flags"]
+        assert wire["completeness_summary"] == "COMPLETE"
+
+    def test_telescope_unrecognised_returns_unavailable_field_and_wire_flag(self, tmp_path):
+        from unittest.mock import patch
+
+        from ms_inspect.tools import priorcals_check
+        from ms_inspect.util.formatting import wire_envelope
+
+        ms = self._make_ms(tmp_path)
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        with patch.object(priorcals_check, "resolve_telescope", return_value=None):
+            res = priorcals_check.run(str(ms), str(workdir), table_names=["gain_curves.gc"])
+
+        tel = res["data"]["telescope"]
+        assert tel["value"] is None
+        assert tel["flag"] == "UNAVAILABLE"
+        assert "TELESCOPE_NAME" in tel["note"]
+        assert res["completeness_summary"] == "UNAVAILABLE"
+        assert any("OBSERVATION" in c for c in res["provenance"]["casa_calls"])
+        assert any("Could not resolve telescope" in w for w in res["warnings"])
+
+        wire = wire_envelope(res)
+        assert wire["data"]["telescope"] is None
+        assert wire["field_flags"]["telescope"]["flag"] == "UNAVAILABLE"
+        assert wire["completeness_summary"] == "UNAVAILABLE"
+
+    def test_telescope_read_exception_returns_unavailable_field_and_wire_flag(self, tmp_path):
+        from unittest.mock import patch
+
+        from ms_inspect.tools import priorcals_check
+        from ms_inspect.util.formatting import wire_envelope
+
+        ms = self._make_ms(tmp_path)
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        with patch.object(
+            priorcals_check, "resolve_telescope", side_effect=RuntimeError("OBSERVATION corrupt")
+        ):
+            res = priorcals_check.run(str(ms), str(workdir), table_names=["gain_curves.gc"])
+
+        tel = res["data"]["telescope"]
+        assert tel["value"] is None
+        assert tel["flag"] == "UNAVAILABLE"
+        assert "OBSERVATION corrupt" in tel["note"]
+        assert res["completeness_summary"] == "UNAVAILABLE"
+        assert any("OBSERVATION" in c for c in res["provenance"]["casa_calls"])
+        assert any("OBSERVATION corrupt" in w for w in res["warnings"])
+
+        wire = wire_envelope(res)
+        assert wire["data"]["telescope"] is None
+        assert wire["field_flags"]["telescope"]["flag"] == "UNAVAILABLE"
+        assert wire["completeness_summary"] == "UNAVAILABLE"
+
 
 def test_priorcals_records_stage_when_all_priors_skip(tmp_path):
     """Non-VLA telescopes where all 4 gencal tables skip must still write a

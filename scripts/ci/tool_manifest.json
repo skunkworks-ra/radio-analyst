@@ -1,5 +1,5 @@
 {
-  "_comment": "One entry per registered MCP tool (53 total: 34 ms-inspect + 16 ms-modify + 3 ms-create). 'args' is the params payload sent as {\"params\": args}. Where a tool needs an MS, we point at the real CI smoke.ms (path filled at run time via {SMOKE_MS}); everything else that needs a file (caltable/image/ASDM/npz) gets a deliberately nonexistent path so the tool fails cleanly inside its own error envelope instead of via schema validation. Write tools (ms_modify) omit 'execute' so it defaults to dry-run/False -- no real writes ever happen from this manifest.",
+  "_comment": "One entry per registered MCP tool (64 total: 39 ms-inspect + 20 ms-modify + 5 ms-create). 'args' is the params payload sent as {\"params\": args}. Where a tool needs an MS, we point at the real CI smoke.ms (path filled at run time via {SMOKE_MS}); everything else that needs a file (caltable/image/ASDM/npz) gets a deliberately nonexistent path so the tool fails cleanly inside its own error envelope instead of via schema validation. Write tools (ms_modify) omit 'execute' so it defaults to dry-run/False -- no real writes ever happen from this manifest.",
   "tools": {
     "ms-inspect": {
       "ms_observation_info": {"ms_path": "{SMOKE_MS}"},

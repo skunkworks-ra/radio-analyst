@@ -18,7 +18,8 @@ S3  Predict visibilities (Stage 3):
           Do NOT copy MODEL_DATA -> DATA after sm.predict (that wipes out the predicted sky model).
       - Choice B (exact DFT for point-source component lists):
           casatasks.ft(vis=msname, complist=cl_path, usescratch=True).
-          Writes MODEL_DATA only -> MUST copy MODEL_DATA -> DATA before Stage 4 noise/corruption.
+          Writes MODEL_DATA only -> MUST copy MODEL_DATA -> DATA per DATA_DESC_ID
+          (and mirror to CORRECTED_DATA when present if sm.corrupt() will not follow).
       - Choice C (mosaic or heterogeneous dish primary beams):
           casatasks.tclean(vis=msname, startmodel=im_path, imsize=[nx, ny], cell=cell_str,
                            phasecenter=dir_str, specmode="cube", nchan=n_chan,
@@ -26,7 +27,8 @@ S3  Predict visibilities (Stage 3):
                            gridder="mosaic", imagename=predict_prefix)
           (use specmode="mfs" only for a 1-channel startmodel; ensure imsize * cell spans the primary beam
           to avoid mosaic PB-edge flux mis-scaling).
-          Writes MODEL_DATA only -> MUST copy MODEL_DATA -> DATA before Stage 4 noise/corruption.
+          Writes MODEL_DATA only -> MUST copy MODEL_DATA -> DATA per DATA_DESC_ID
+          (and mirror to CORRECTED_DATA when present if sm.corrupt() will not follow).
 S4  Verify DATA is non-zero and matches expected flux scale before adding noise/errors.
 ```
 
@@ -131,14 +133,29 @@ ia.close()
 | `casatasks.ft(vis=msname, complist=cl_path, usescratch=True)` | `MODEL_DATA` only | **YES** (required before `sm.corrupt`) | Exact DFT point-source prediction |
 | `casatasks.tclean(..., startmodel=im_path, imsize=..., cell=..., phasecenter=..., specmode="cube", nchan=..., savemodel="modelcolumn", niter=0, calcres=False, gridder="mosaic")` | `MODEL_DATA` only | **YES** (required before `sm.corrupt`) | Mosaic or heterogeneous-dish PB prediction (`imsize * cell` must span the primary beam; use `specmode="mfs"` for 1-channel models) |
 
-Copy helper (use **only** after `ft` or `tclean`, never after `sm.predict`):
+Copy helper (use **only** after `ft` or `tclean`, never after `sm.predict`; iterates per `DATA_DESC_ID` to avoid `SIGABRT` on variable-shape multi-SPW MSs and mirrors `DATA -> CORRECTED_DATA` when present so `CORRECTED_DATA` is never left stale if `sm.corrupt()` does not follow):
 
 ```python
 from casatools import table
+
 tb = table()
 tb.open(msname, nomodify=False)
-tb.putcol("DATA", tb.getcol("MODEL_DATA"))
-tb.close()
+try:
+    has_corr = "CORRECTED_DATA" in tb.colnames()
+    ddids = sorted(set(int(x) for x in tb.getcol("DATA_DESC_ID"))) if tb.nrows() > 0 else []
+    for ddid in ddids:
+        sub = tb.query(f"DATA_DESC_ID == {ddid}")
+        try:
+            if sub.nrows() == 0:
+                continue
+            mod = sub.getcol("MODEL_DATA")
+            sub.putcol("DATA", mod)
+            if has_corr:
+                sub.putcol("CORRECTED_DATA", mod)
+        finally:
+            sub.close()
+finally:
+    tb.close()
 ```
 
 ## Common calibrator models

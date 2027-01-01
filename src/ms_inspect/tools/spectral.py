@@ -30,14 +30,50 @@ from ms_inspect.util.telescope import resolve_telescope
 TOOL_SPW = "ms_spectral_window_list"
 TOOL_CORR = "ms_correlator_config"
 
+_DATA_DESC_CHUNK_ROWS = 200_000
+
 
 def _read_spw_names(ms_path_str: str) -> dict[int, str]:
     """Read SPECTRAL_WINDOW.NAME per SpW (used for ALMA receiver-band parsing)."""
     try:
         with open_table(ms_path_str + "/SPECTRAL_WINDOW") as tb:
-            return {i: str(n) for i, n in enumerate(tb.getcol("NAME"))}
+            return {i: str(n).strip() for i, n in enumerate(tb.getcol("NAME"))}
     except Exception:
         return {}
+
+
+def _read_active_ddids(ms_str: str, expected_n_dd: int | None = None) -> set[int] | None:
+    """Return unique DATA_DESC_IDs present in MAIN via bounded chunked reads.
+
+    Returns None when MAIN has no rows, expected_n_dd is 0, or the column
+    cannot be read as integers, signalling callers to fall back to all
+    DATA_DESCRIPTION rows.
+    """
+    if expected_n_dd == 0:
+        return None
+
+    valid_dds = (
+        set(range(expected_n_dd)) if expected_n_dd is not None and expected_n_dd > 0 else None
+    )
+    active: set[int] = set()
+    try:
+        with open_table(ms_str) as tb:
+            nrows = tb.nrows()
+            if not isinstance(nrows, (int, np.integer)) or isinstance(nrows, bool) or nrows <= 0:
+                return None
+            total_rows = int(nrows)
+            for start in range(0, total_rows, _DATA_DESC_CHUNK_ROWS):
+                n = min(_DATA_DESC_CHUNK_ROWS, total_rows - start)
+                col = tb.getcol("DATA_DESC_ID", startrow=start, nrow=n)
+                arr = np.asarray(col)
+                if arr.ndim == 0 or arr.size == 0 or not np.issubdtype(arr.dtype, np.integer):
+                    return None
+                active.update(int(x) for x in np.unique(arr))
+                if valid_dds is not None and valid_dds <= active:
+                    break
+    except Exception:
+        return None
+    return active or None
 
 
 def _read_polarization_table(ms_path_str: str) -> tuple[dict[int, list[int]], list[str]]:
@@ -141,7 +177,8 @@ def run_spectral_window_list(ms_path: str) -> dict:
             freq_centre = float(chan_freqs.mean())
             total_bw = float(abs_widths.sum())
 
-            band_name = profile.band_label(freq_centre, spw_names.get(spw_id)) if profile else None
+            spw_name = (spw_names.get(spw_id) or "").strip() or None
+            band_name = profile.band_label(freq_centre, spw_name) if profile else None
             band_flag = "COMPLETE" if (profile and band_name) else "UNAVAILABLE"
 
             # Single-channel SpW (frequency-averaged)
@@ -165,7 +202,7 @@ def run_spectral_window_list(ms_path: str) -> dict:
 
             record: dict = {
                 "spw_id": spw_id,
-                "spw_name": spw_names.get(spw_id) or None,
+                "spw_name": spw_name,
                 "centre_freq_hz": field(round(freq_centre, 2)),
                 "centre_freq_human": hz_to_human(freq_centre),
                 "freq_min_hz": field(round(freq_min, 2)),
@@ -211,7 +248,7 @@ def run_spectral_window_list(ms_path: str) -> dict:
             sel = select_science_spws(
                 n_chan=n_chan_per_spw,
                 intents_per_spw=intents_per_spw,
-                spw_names=spw_names,
+                spw_names={k: (v or "").strip() for k, v in spw_names.items()},
                 spws_with_data={s for s, _ in dd_to_spw_pol.values()},
             )
             suggest_spws = set(sel.science)
@@ -295,9 +332,10 @@ def run_correlator_config(ms_path: str) -> dict:
     casa_calls: list[str] = []
     warnings: list[str] = []
 
-    # Read polarization products, restricted to POLARIZATION_IDs actually
-    # referenced by DATA_DESCRIPTION (CASA split/mstransform preserves unused
-    # POLARIZATION rows when splitting 2-corr SPWs out of a mixed MS).
+    # Read polarization products, restricted to POLARIZATION_IDs referenced by
+    # active DATA_DESCRIPTION rows (CASA split/mstransform(reindex=False)
+    # retains unused DATA_DESCRIPTION and POLARIZATION rows when splitting
+    # 2-corr SPWs out of a mixed MS).
     validate_subtable(p, "POLARIZATION")
     pol_id_to_codes, pol_calls = _read_polarization_table(ms_str)
     casa_calls.extend(pol_calls)
@@ -306,15 +344,36 @@ def run_correlator_config(ms_path: str) -> dict:
     if (p / "DATA_DESCRIPTION").is_dir():
         dd_to_spw_pol, dd_calls = _read_data_description_table(ms_str)
         casa_calls.extend(dd_calls)
-        referenced = {pol_id for _, pol_id in dd_to_spw_pol.values() if pol_id in pol_id_to_codes}
+        dd_rows_used = dd_to_spw_pol
+        used_active_ddids = False
+        active_ddids = _read_active_ddids(ms_str, expected_n_dd=len(dd_to_spw_pol))
+        if active_ddids is not None:
+            casa_calls.append(f"tb.open('{ms_str}') -> unique DATA_DESC_ID")
+            filtered_dd = {
+                dd_id: pair for dd_id, pair in dd_to_spw_pol.items() if dd_id in active_ddids
+            }
+            if filtered_dd:
+                dd_rows_used = filtered_dd
+                used_active_ddids = True
+            else:
+                warnings.append(
+                    "MAIN DATA_DESC_ID values did not match any DATA_DESCRIPTION row; "
+                    "falling back to all DATA_DESCRIPTION rows."
+                )
+        referenced = {pol_id for _, pol_id in dd_rows_used.values() if pol_id in pol_id_to_codes}
         if referenced:
             active_pol_ids = referenced
             unreferenced = sorted(set(pol_id_to_codes) - referenced)
             if unreferenced:
+                source_desc = (
+                    "any active MAIN DATA_DESC_ID / DATA_DESCRIPTION row"
+                    if used_active_ddids
+                    else "DATA_DESCRIPTION"
+                )
                 warnings.append(
                     f"POLARIZATION subtable has {len(unreferenced)} unreferenced row(s) "
-                    f"({unreferenced}) not cited by DATA_DESCRIPTION; excluded from "
-                    "polarization_basis and full_stokes."
+                    f"({unreferenced}) not cited by {source_desc}; excluded from "
+                    "polarization_basis, full_stokes, and n_pol_setups."
                 )
 
     pol_rows_used = (
@@ -398,7 +457,7 @@ def run_correlator_config(ms_path: str) -> dict:
                 else "Not full-Stokes — polarisation imaging limited"
             ),
         ),
-        "n_pol_setups": len(pol_id_to_codes),
+        "n_pol_setups": len(pol_rows_used),
         "n_fields": n_fields,
         "n_scans": n_scans,
         "n_spw": n_spw,

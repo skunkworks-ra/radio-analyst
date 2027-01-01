@@ -16,7 +16,6 @@ tools:
   ms-inspect_ms_observation_info: true
   ms-inspect_ms_antenna_list: true
   ms-inspect_ms_baseline_lengths: true
-  ms-inspect_ms_scan_list: true
   ms-inspect_ms_radiometer_estimate: true
   ms-inspect_ms_spw_amp_severity: true
   ms-modify_ms_make_mask: true
@@ -36,7 +35,6 @@ permission:
   ms-inspect_ms_observation_info: allow
   ms-inspect_ms_antenna_list: allow
   ms-inspect_ms_baseline_lengths: allow
-  ms-inspect_ms_scan_list: allow
   ms-inspect_ms_radiometer_estimate: allow
   ms-inspect_ms_spw_amp_severity: allow
   ms-modify_ms_make_mask: allow
@@ -73,6 +71,7 @@ products: <each caltable, MS or image the stage wrote>
 values: <each number the command's report asks for, as `name = value (tool, field)`>
 warnings: <tool warnings, verbatim>
 debug_used: <the debug_params you passed, or none>
+peeled_ms_path: <abs path to target_peeled.ms, or none>
 ```
 
 The stage command:

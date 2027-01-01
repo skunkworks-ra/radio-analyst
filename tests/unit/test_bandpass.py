@@ -81,3 +81,157 @@ class TestSpwCoverageWiring:
         caltable = str(workdir / "bandpass.b")
         result = run(real_ms_raw, "3C147", "", caltable, str(workdir), execute=False)
         assert not any("SpW coverage gap" in w for w in result["warnings"])
+
+
+def _make_stub_ms(tmp_path: Path) -> Path:
+    ms = tmp_path / "stub.ms"
+    ms.mkdir()
+    (ms / "table.info").write_text("Type = Measurement Set\n")
+    return ms
+
+
+class TestUvrangeExecuteParityAndScriptSafetyCasaFree:
+    def test_whitespace_uvrange_normalized_and_omitted(self, tmp_path, monkeypatch):
+        import sys
+        import types
+
+        ms = _make_stub_ms(tmp_path)
+        workdir = _make_workdir(tmp_path)
+        caltable = workdir / "bp.B"
+
+        res = run(str(ms), "3C147", "", str(caltable), str(workdir), uvrange="   ", execute=False)
+        assert res["data"]["uvrange"] == ""
+        assert "uvrange=" not in (workdir / "bandpass_bp_B.py").read_text()
+
+        calls: list[dict] = []
+
+        def fake_bp(**kw):
+            calls.append(dict(kw))
+            caltable.mkdir(exist_ok=True)
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(bandpass=fake_bp))
+        res_exec = run(
+            str(ms), "3C147", "", str(caltable), str(workdir), uvrange="   ", execute=True
+        )
+        assert res_exec["data"]["uvrange"] == ""
+        assert len(calls) == 1
+        assert "uvrange" not in calls[0]
+        assert not any("uvrange=" in c for c in res_exec["provenance"]["casa_calls"])
+
+    def test_uvrange_stripped_and_recorded_in_casa_calls_and_script(self, tmp_path, monkeypatch):
+        import sys
+        import types
+
+        ms = _make_stub_ms(tmp_path)
+        workdir = _make_workdir(tmp_path)
+        caltable = workdir / "bp.B"
+        calls: list[dict] = []
+
+        def fake_bp(**kw):
+            calls.append(dict(kw))
+            caltable.mkdir(exist_ok=True)
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(bandpass=fake_bp))
+        res = run(
+            str(ms),
+            "3C147",
+            "",
+            str(caltable),
+            str(workdir),
+            uvrange=" <40klambda ",
+            execute=True,
+        )
+        assert res["data"]["uvrange"] == "<40klambda"
+        assert "    uvrange='<40klambda'," in (workdir / "bandpass_bp_B.py").read_text()
+        assert len(calls) == 1
+        assert calls[0]["uvrange"] == "<40klambda"
+        assert any(
+            "casatasks.bandpass(" in c and "uvrange='<40klambda'" in c
+            for c in res["provenance"]["casa_calls"]
+        )
+
+    def test_execute_archives_existing_caltable_and_preserves_pathguard_error(
+        self, tmp_path, monkeypatch
+    ):
+        import sys
+        import types
+
+        import ms_modify.bandpass as mod
+        from ms_inspect.exceptions import CASANotAvailableError
+
+        ms = _make_stub_ms(tmp_path)
+        workdir = _make_workdir(tmp_path)
+        caltable = workdir / "bp.B"
+        caltable.mkdir()
+        (caltable / "marker.txt").write_text("prior")
+
+        # Missing casatasks must not archive existing caltable.
+        monkeypatch.setitem(sys.modules, "casatasks", None)
+        with pytest.raises(CASANotAvailableError):
+            run(str(ms), "3C147", "", str(caltable), str(workdir), execute=True)
+        assert (caltable / "marker.txt").read_text() == "prior"
+        assert not (workdir / "bp.B.attempt1").exists()
+
+        # Successful execute archives prior attempt before calling bandpass.
+        def fake_bp(**kw):
+            assert not caltable.exists()
+            assert (workdir / "bp.B.attempt1" / "marker.txt").read_text() == "prior"
+            caltable.mkdir()
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(bandpass=fake_bp))
+        res = run(str(ms), "3C147", "", str(caltable), str(workdir), execute=True)
+        assert res["status"] == "ok"
+
+        # Pathguard RuntimeError propagates rather than being wrapped as BandpassFailedError.
+        monkeypatch.setattr(
+            mod,
+            "_safe_rm_table",
+            lambda _p: (_ for _ in ()).throw(RuntimeError("Refusing to touch MS")),
+        )
+        with pytest.raises(RuntimeError, match="Refusing to touch MS"):
+            run(str(ms), "3C147", "", str(caltable), str(workdir), execute=True)
+
+    @pytest.mark.parametrize("name", ["b'a\"b\\xc{d}.B", 'b"""x.B'])
+    def test_adversarial_caltable_compiles_and_executes_cleanly(
+        self, tmp_path, monkeypatch, capsys, name
+    ):
+        import os
+        import sys
+        import types
+        import warnings
+
+        from ms_modify.bandpass import _build_script
+
+        workdir = _make_workdir(tmp_path)
+        caltable = str(workdir / name)
+        script = _build_script(
+            ms_str=str(tmp_path / "stub.ms"),
+            caltable=caltable,
+            workdir=str(workdir),
+            field="3C147",
+            spw="",
+            solint="inf",
+            combine="scan",
+            refant="ea01",
+            minsnr=3.0,
+            minblperant=4,
+            fillgaps=0,
+            solnorm=False,
+            gaintable=[],
+            interp=[],
+            parang=True,
+            uvrange="   ",
+        )
+        assert "uvrange=" not in script
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SyntaxWarning)
+            code = compile(script, "<bandpass>", "exec")
+
+        def fake_bp(**kw):
+            Path(kw["caltable"]).mkdir(exist_ok=True)
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(bandpass=fake_bp))
+        monkeypatch.setattr(os, "environ", dict(os.environ))
+        capsys.readouterr()
+        exec(code, {"__name__": "__main__"})
+        assert f"Done. Caltable written to: {caltable}" in capsys.readouterr().out

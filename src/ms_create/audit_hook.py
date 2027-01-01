@@ -318,7 +318,7 @@ def build_audit_records_from_transcript(
             if not cand["consumed"]
             and (
                 cand["stage_hint"] == stage
-                or (cand["stage_hint"] == "image" and stage == "image_iquv")
+                or (cand["stage_hint"] == "image" and stage in ("image_iquv", "image_cal_check"))
             )
         ]
         for w in matching:

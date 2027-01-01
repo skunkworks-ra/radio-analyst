@@ -39,7 +39,16 @@ from ms_inspect.util.formatting import (
 )
 from ms_inspect.util.logs import write_script
 from ms_inspect.util.selection import match_field_names
-from ms_inspect.util.stage_log import record_stage
+from ms_inspect.util.stage_log import read_stage_log, record_stage
+from ms_inspect.util.workflow_state import (
+    applycal_succeeded,
+    entry_measurement,
+    entry_same_ms,
+    flagmanager_restore_kind,
+    is_calflag_apply,
+    probe_target_fields,
+    target_postcal_checked,
+)
 from ms_modify import debug_mode
 from ms_modify.exceptions import TcleanFailedError
 from ms_modify.pathguard import next_script_path, validate_output_caltable
@@ -725,56 +734,60 @@ def _collect_param_warnings(
     # Preflight warning: stage_log.jsonl target spectrum check + SPW provenance check.
     expected_col = "CORRECTED_DATA" if datacolumn == "corrected" else "DATA"
     try:
-        from ms_inspect.tools.workflow_status import (
-            _probe_target_fields,
-            _target_postcal_checked,
-        )
-        from ms_inspect.util.stage_log import read_stage_log
-
         entries = read_stage_log(workdir_path)
-        ms_resolved = Path(ms_str).expanduser().resolve()
-        names, target_ids, probe_err, _note = _probe_target_fields(ms_str)
-        if probe_err is not None:
-            warnings.append(
-                "Pre-imaging target spectrum check not evaluated: target fields"
-                f" could not be read ({probe_err})."
-            )
-            any_apply, checked = False, True
-        else:
-            checked, _unkeyed, any_apply = _target_postcal_checked(
-                entries, ms_resolved, names or [], target_ids or set()
-            )
-        if datacolumn == "corrected" and any_apply and not checked:
-            warnings.append(
-                "Pre-imaging target spectrum check missing: stage_log.jsonl records applycal "
-                f"on {ms_str} with no subsequent ms_spw_amp_severity, ms_postcal_flag, or "
-                "ms_apply_rflag call on this MS. Run ms_spw_amp_severity(ms_path, "
-                "datacolumn='CORRECTED_DATA', field=..., workdir=...) and follow "
-                "11-imaging.md Step 0.5 before imaging targets."
-            )
+        ms_resolved: Path | None = Path(ms_str).expanduser().resolve()
+    except (OSError, RuntimeError):
+        entries = []
+        ms_resolved = None
+
+    if entries and ms_resolved is not None:
+        has_active_ms_applycal = False
+        for entry in entries:
+            if flagmanager_restore_kind(entry, ms_resolved) == "applycal":
+                has_active_ms_applycal = False
+            elif (
+                applycal_succeeded(entry)
+                and is_calflag_apply(entry)
+                and entry_same_ms(entry, ms_resolved)
+            ):
+                has_active_ms_applycal = True
+
+        if datacolumn == "corrected" and has_active_ms_applycal:
+            names, target_ids, probe_err, _note = probe_target_fields(ms_str)
+            if probe_err is not None:
+                warnings.append(
+                    "Pre-imaging target spectrum check not evaluated: target fields"
+                    f" could not be read ({probe_err})."
+                )
+            else:
+                checked, _unkeyed, any_apply = target_postcal_checked(
+                    entries, ms_resolved, names or [], target_ids or set()
+                )
+                if any_apply and not checked:
+                    warnings.append(
+                        "Pre-imaging target spectrum check missing: stage_log.jsonl records applycal "
+                        f"on {ms_str} with no subsequent ms_spw_amp_severity, ms_postcal_flag, or "
+                        "ms_apply_rflag call on this MS. Run ms_spw_amp_severity(ms_path, "
+                        "datacolumn='CORRECTED_DATA', field=..., workdir=...) and follow "
+                        "11-imaging.md Step 0.5 before imaging targets."
+                    )
 
         # Check whether the latest spw_amp_severity on this MS verified a narrower SPW set.
         latest_sev: dict | None = None
         for entry in entries:
             if entry.get("exists") is not True or entry.get("stage") != "spw_amp_severity":
                 continue
-            prod = entry.get("product")
-            if not isinstance(prod, str):
+            if not entry_same_ms(entry, ms_resolved):
                 continue
-            try:
-                if Path(prod).expanduser().resolve() != ms_resolved:
-                    continue
-            except Exception:
-                continue
-            meas = entry.get("measurement") or {}
+            meas = entry_measurement(entry)
             col = str(meas.get("datacolumn", "CORRECTED_DATA")).upper()
             if col != expected_col:
                 continue
             latest_sev = entry
 
         if latest_sev is not None:
-            meas = latest_sev.get("measurement") or {}
-            params = latest_sev.get("params") or {}
+            meas = entry_measurement(latest_sev)
+            params = latest_sev.get("params") if isinstance(latest_sev.get("params"), dict) else {}
             if "spw" in meas and meas["spw"] is not None:
                 verified_spw = normalize_spw_sel(str(meas["spw"])).strip()
             elif "spw" in params and params["spw"] is not None:
@@ -803,8 +816,6 @@ def _collect_param_warnings(
                         f"which is wider than the latest ms_spw_amp_severity check "
                         f"(spw={verified_spw!r}). Restrict tclean spw or re-verify all SPWs."
                     )
-    except Exception:
-        pass
 
     # Live-PID concurrency guard: hard error if another tclean_*.py in workdir is still running.
     try:

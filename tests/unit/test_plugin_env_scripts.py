@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import tomllib
@@ -404,14 +405,18 @@ def test_requirements_uv_linux_casatools_is_the_manylinux_2_28_wheel():
     assert "manylinux_2_28_x86_64.whl#sha256=" in linux[0], linux[0]
 
 
-def _fake_casa_site(tmp_path: Path, tools: str, tasks: str) -> Path:
-    """A site directory with importable stub casaconfig/casatools and the given versions."""
+def _fake_casa_site(tmp_path: Path, tools: str | None, tasks: str | None) -> Path:
+    """A site directory with importable stub casaconfig/casatools/casatasks and the given versions."""
     site = tmp_path / f"site-{tools}-{tasks}"
     (site / "casaconfig").mkdir(parents=True)
     (site / "casaconfig" / "__init__.py").write_text("class config:\n    logfile = None\n")
     (site / "casatools").mkdir()
     (site / "casatools" / "__init__.py").write_text("")
+    (site / "casatasks").mkdir()
+    (site / "casatasks" / "__init__.py").write_text("")
     for name, version in (("casatools", tools), ("casatasks", tasks)):
+        if version is None:
+            continue
         dist = site / f"{name}-{version}.dist-info"
         dist.mkdir()
         (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
@@ -447,6 +452,203 @@ def test_build_checks_and_installs_the_pinned_casa_version(tmp_path, plugin_env)
     # The check compares versions, so a reused environment with another CASA is reinstalled.
     assert f"== '{pin}'" in calls
     assert f"-m pip install casatools=={pin} casatasks=={pin} --quiet" in calls
+
+
+@pytest.mark.parametrize(
+    ("tools", "tasks", "rc"),
+    [
+        ("PIN", "PIN", 0),
+        ("6.7.0.31", "PIN", 1),
+        ("PIN", "6.7.0.31", 1),
+        ("6.7.0.31", "6.7.0.31", 1),
+        (None, "PIN", 1),
+        ("PIN", None, 1),
+    ],
+)
+def test_ra_casa_installed_checks_versions_without_importing_casatools(
+    tmp_path, plugin_env, tools, tasks, rc
+):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    site = _fake_casa_site(
+        tmp_path,
+        None if tools is None else tools.replace("PIN", pin),
+        None if tasks is None else tasks.replace("PIN", pin),
+    )
+    for pkg in ("casatools", "casatasks", "casaconfig"):
+        (site / pkg / "__init__.py").write_text(
+            'raise RuntimeError("RemoteError: must not import")\n'
+        )
+    venv = _bare_python(tmp_path)
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    proc = _lib(f'ra_casa_installed "{venv}/bin/python"', env)
+    assert proc.returncode == rc
+    assert proc.stdout == ""
+    if rc == 0:
+        assert proc.stderr == ""
+    else:
+        assert f"CASA {pin}" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("defect", "expected_pkg"),
+    [
+        ("missing_casaconfig", "casaconfig"),
+        ("namespace_casatools", "casatools"),
+        ("namespace_casatasks", "casatasks"),
+        ("namespace_casaconfig", "casaconfig"),
+    ],
+)
+def test_ra_casa_installed_rejects_missing_and_namespace_packages(
+    tmp_path, plugin_env, defect, expected_pkg
+):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    site = _fake_casa_site(tmp_path, pin, pin)
+    if defect == "missing_casaconfig":
+        shutil.rmtree(site / "casaconfig")
+    else:
+        (site / expected_pkg / "__init__.py").unlink()
+    venv = _bare_python(tmp_path)
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    proc = _lib(f'ra_casa_installed "{venv}/bin/python"', env)
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert expected_pkg in proc.stderr
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["ok", "fail"])
+def test_ra_casa_check_redirects_stdout_to_stderr(tmp_path, plugin_env, fail):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    site = _fake_casa_site(tmp_path, pin, pin)
+    body = 'print("measures data is not available")\n'
+    if fail:
+        body += 'raise RuntimeError("RemoteError")\n'
+    (site / "casatools" / "__init__.py").write_text(body)
+    venv = _bare_python(tmp_path)
+    env = dict(plugin_env, PYTHONPATH=str(site))
+    proc = _lib(f'ra_casa_check "{venv}/bin/python"', env)
+    assert proc.returncode == (1 if fail else 0)
+    assert proc.stdout == ""
+    assert "measures data is not available" in proc.stderr
+    if fail:
+        assert "RemoteError" in proc.stderr
+
+
+def test_build_does_not_retry_pip_when_casa_installed_but_import_fails(tmp_path, plugin_env):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    fake = _fake_build_tools(tmp_path, casatools_ok=True)
+    python = tmp_path / "env" / "bin" / "python"
+    python.write_text(
+        f'#!/bin/sh\nprintf \'%s\\n\' "$*" >>"{tmp_path}/env/python.log"\n'
+        'case "$*" in\n'
+        '    *"import sys, casatools"*)\n'
+        '        echo "measures data is not available"\n'
+        '        echo "RemoteError: measures update failed" >&2\n'
+        "        exit 1\n"
+        "        ;;\n"
+        "esac\n"
+        "exit 0\n"
+    )
+    env = dict(
+        plugin_env, PATH=f"{fake}{os.pathsep}{plugin_env['PATH']}", HOME=str(tmp_path / "home")
+    )
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "ensure-env.sh"), "--build"], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode != 0
+    calls = (tmp_path / "env" / "python.log").read_text()
+    assert "-m pip install" not in calls
+    assert calls.count("import sys, casatools") == 1
+    assert "measures data is not available" in proc.stderr
+    assert "RemoteError: measures update failed" in proc.stderr
+    assert "measures data is not available" not in proc.stdout
+    assert "RemoteError: measures update failed" not in proc.stdout
+    assert (
+        f"CASA {pin} is installed but failed to import (see output above); build failed"
+        in proc.stderr
+    )
+    assert not (_data(plugin_env) / "env.stamp").exists()
+
+
+@pytest.mark.parametrize("casa_installed", [True, False], ids=["casa-present", "casa-missing"])
+def test_launcher_clone_path_checks_casa_without_importing_and_keeps_stdout_clean(
+    tmp_path, casa_installed
+):
+    from ms_inspect.util.task_spec import schema_version
+
+    pin = schema_version()
+    calls_log = tmp_path / "pixi.log"
+    casa_rc = 0 if casa_installed else 1
+    fake = _fake_bin(
+        tmp_path,
+        pixi=f'''printf '%s\\n' "$*" >>"{calls_log}"
+case "$1" in
+    install)
+        echo "pixi install stdout chatter"
+        exit 0
+        ;;
+    run)
+        case "$*" in
+            *find_spec*)
+                echo "casa installed stdout chatter"
+                exit {casa_rc}
+                ;;
+            *"-m pip install"*)
+                echo "pip install stdout chatter"
+                exit 0
+                ;;
+            *bdsf*)
+                echo "bdsf check stdout chatter"
+                exit 0
+                ;;
+            *" serve")
+                printf '{{"jsonrpc":"2.0","result":"ready"}}\\n'
+                exit 0
+                ;;
+            *)
+                echo "unexpected pixi run: $*" >&2
+                exit 99
+                ;;
+        esac
+        ;;
+    *)
+        echo "unexpected pixi call: $*" >&2
+        exit 99
+        ;;
+esac''',
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("CLAUDE_PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT", "HOME")
+    }
+    env["PATH"] = f"{fake}{os.pathsep}{env['PATH']}"
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "launch.sh"), "ms-inspect", "serve"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == '{"jsonrpc":"2.0","result":"ready"}\n'
+    assert "pixi install stdout chatter" in proc.stderr
+    calls = calls_log.read_text()
+    assert "find_spec" in calls
+    assert "import sys, casatools" not in calls
+    if casa_installed:
+        assert "-m pip install" not in calls
+    else:
+        assert f"-m pip install casatools=={pin} casatasks=={pin} --quiet" in calls
+        assert "pip install stdout chatter" in proc.stderr
 
 
 def _bdsf_pin() -> str:
@@ -607,3 +809,248 @@ def test_launcher_serves_a_build_that_finishes_during_the_wait(tmp_path, plugin_
     )
     assert "served" in proc.stderr, proc.stderr
     assert "build failed" not in proc.stderr
+
+
+# --- run-step.sh validation, isolation, and timeouts ----------------------
+
+
+def test_run_step_rejects_invalid_python_exe_before_backgrounding(tmp_path: Path):
+    script = tmp_path / "step.py"
+    script.write_text("print('should not run')\n")
+
+    non_exec = tmp_path / "not_executable"
+    non_exec.write_text("#!/bin/sh\necho nope\n")
+    non_exec.chmod(0o644)
+
+    a_dir = tmp_path / "dir_not_python"
+    a_dir.mkdir()
+
+    bad_candidates = [
+        "",
+        str(tmp_path / "missing_python"),
+        str(non_exec),
+        str(a_dir),
+        "definitely_missing_python_cmd_xyz",
+        "eval",  # shell builtin, not an executable file on PATH
+    ]
+    for bad_py in bad_candidates:
+        proc = subprocess.run(
+            ["bash", str(SCRIPTS / "run-step.sh"), bad_py, str(script), "--wait", "2"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 2, (
+            f"bad_py={bad_py!r}: rc={proc.returncode}, out={proc.stdout!r}, err={proc.stderr!r}"
+        )
+        assert "status=error" in proc.stderr, f"bad_py={bad_py!r}: err={proc.stderr!r}"
+        assert not (tmp_path / "step.py.pid").exists()
+        assert not (tmp_path / "step.py.log").exists()
+        assert not (tmp_path / "step.py.rc").exists()
+
+
+def test_run_step_rejects_invalid_option_values_and_env(tmp_path: Path):
+    import sys
+
+    script = tmp_path / "step.py"
+    script.write_text("print('ok')\n")
+
+    bad_cli_args = [
+        ["--wait"],
+        ["--wait", "abc"],
+        ["--interval", "0"],
+        ["--interval", "0.0"],
+        ["--interval", "-1"],
+        ["--max-wall-s", "-5"],
+        ["--stall-s", "nope"],
+        ["--bogus-flag"],
+    ]
+    for extra in bad_cli_args:
+        proc = subprocess.run(
+            ["bash", str(SCRIPTS / "run-step.sh"), sys.executable, str(script), *extra],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 2, f"extra={extra}: rc={proc.returncode}, err={proc.stderr!r}"
+        assert "status=error" in proc.stderr
+
+    for env_var in ("RA_RUN_STEP_MAX_WALL_S", "RA_RUN_STEP_STALL_S"):
+        env = dict(os.environ, **{env_var: "bad"})
+        proc = subprocess.run(
+            ["bash", str(SCRIPTS / "run-step.sh"), sys.executable, str(script), "--wait", "2"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 2, f"{env_var}: rc={proc.returncode}, err={proc.stderr!r}"
+        assert "status=error" in proc.stderr
+
+
+def test_run_step_max_wall_s_kills_process_group_and_trapping_grandchild(tmp_path: Path):
+    import sys
+
+    gc_pid_file = tmp_path / "grandchild.pid"
+    script = tmp_path / "noisy_with_grandchild.py"
+    script.write_text(
+        f"import subprocess, sys, time\n"
+        f"from pathlib import Path\n"
+        f"gc = subprocess.Popen([\n"
+        f"    sys.executable, '-c',\n"
+        f"    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)',\n"
+        f"])\n"
+        f"Path({str(gc_pid_file)!r}).write_text(str(gc.pid))\n"
+        f"for i in range(200):\n"
+        f"    print(f'tick {{i}}', flush=True)\n"
+        f"    time.sleep(0.15)\n"
+    )
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS / "run-step.sh"),
+            sys.executable,
+            str(script),
+            "--wait",
+            "15",
+            "--interval",
+            "0.2",
+            "--max-wall-s",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    assert "status=timeout" in proc.stdout
+    assert "max_wall_s=2" in proc.stdout
+    assert not (tmp_path / "noisy_with_grandchild.py.pid").exists()
+    assert not (tmp_path / "noisy_with_grandchild.py.rc").exists()
+
+    assert gc_pid_file.is_file()
+    gc_pid = int(gc_pid_file.read_text().strip())
+    # Grandchild trapped SIGTERM, so it must have been killed via SIGKILL to the process group.
+    with pytest.raises(ProcessLookupError):
+        os.kill(gc_pid, 0)
+
+
+def test_run_step_max_wall_s_env_var(tmp_path: Path):
+    import sys
+
+    script = tmp_path / "env_timeout.py"
+    script.write_text(
+        "import time\n"
+        "for i in range(100):\n"
+        "    print(f'work {i}', flush=True)\n"
+        "    time.sleep(0.2)\n"
+    )
+    env = dict(os.environ, RA_RUN_STEP_MAX_WALL_S="2")
+    proc = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS / "run-step.sh"),
+            sys.executable,
+            str(script),
+            "--wait",
+            "15",
+            "--interval",
+            "0.2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    assert "status=timeout" in proc.stdout
+    assert not (tmp_path / "env_timeout.py.pid").exists()
+
+
+def test_run_step_stall_s_kills_silent_script_and_allows_active_script(tmp_path: Path):
+    import sys
+
+    silent_script = tmp_path / "silent_hang.py"
+    silent_script.write_text("import time\nprint('starting', flush=True)\ntime.sleep(60)\n")
+    proc_silent = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS / "run-step.sh"),
+            sys.executable,
+            str(silent_script),
+            "--wait",
+            "15",
+            "--interval",
+            "0.2",
+            "--stall-s",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc_silent.returncode == 124, proc_silent.stdout + proc_silent.stderr
+    assert "status=stalled" in proc_silent.stdout
+    assert "max_stall_s=2" in proc_silent.stdout
+    assert not (tmp_path / "silent_hang.py.pid").exists()
+
+    active_script = tmp_path / "active_work.py"
+    active_script.write_text(
+        "import time\n"
+        "for i in range(8):\n"
+        "    print(f'progress {i}', flush=True)\n"
+        "    time.sleep(0.35)\n"
+        "print('all done', flush=True)\n"
+    )
+    env = dict(os.environ, RA_RUN_STEP_STALL_S="2")
+    proc_active = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS / "run-step.sh"),
+            sys.executable,
+            str(active_script),
+            "--wait",
+            "15",
+            "--interval",
+            "0.2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc_active.returncode == 0, proc_active.stdout + proc_active.stderr
+    assert "status=done rc=0" in proc_active.stdout
+    assert "all done" in proc_active.stdout
+
+
+def test_run_step_preserves_pythonpath_and_insulates_setsid_bootstrapper(tmp_path: Path):
+    import sys
+
+    site = tmp_path / "extra_site"
+    site.mkdir()
+    (site / "ra_test_site_mod.py").write_text("MARKER = 'loaded_from_pythonpath'\n")
+
+    # Hostile os.py in caller CWD must not break the -I setsid bootstrapper on macOS.
+    hostile_cwd = tmp_path / "hostile_cwd"
+    hostile_cwd.mkdir()
+    (hostile_cwd / "os.py").write_text("raise RuntimeError('cwd os.py should not be imported')\n")
+
+    work = tmp_path / "work"
+    work.mkdir()
+    script = work / "uses_pythonpath.py"
+    script.write_text("import ra_test_site_mod\nprint(ra_test_site_mod.MARKER, flush=True)\n")
+
+    env = dict(os.environ, PYTHONPATH=str(site))
+    proc = subprocess.run(
+        ["bash", str(SCRIPTS / "run-step.sh"), sys.executable, str(script), "--wait", "10"],
+        cwd=str(hostile_cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "status=done rc=0" in proc.stdout
+    assert "loaded_from_pythonpath" in proc.stdout

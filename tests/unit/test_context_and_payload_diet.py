@@ -1,6 +1,6 @@
 """
 CASA-free unit tests for root orchestrator tool-schema scoping and inline payload cuts:
-1. Root orchestrator tool-schema budget (61 tools -> 16 granted MCP tools) across
+1. Root orchestrator tool-schema budget (64 tools -> 19 granted MCP tools) across
    Claude Code and OpenCode agent definitions.
 2. ms_calsol_stats compact-mode per-antenna phase_mean_deg and table-wide
    phase_mean_abs_max_deg (including cross-field/SpW sign-cancellation and +/-180 deg
@@ -38,7 +38,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_orchestrator_mcp_schema_diet_under_quarter_of_full_surface():
-    """The 16 MCP tools granted to orchestrate weigh < 25% of the full 63-tool surface."""
+    """The 19 MCP tools granted to orchestrate weigh < 25% of the full 64-tool surface."""
 
     async def _list_all():
         return (
@@ -73,7 +73,8 @@ def test_orchestrator_mcp_schema_diet_under_quarter_of_full_surface():
         and not k.endswith("_*")
         and v is True
     ]
-    assert len(granted_keys) == 18
+    assert len(granted_keys) == 19
+    assert "ms-inspect_ms_antenna_list" in granted_keys
     assert all(not k.startswith("ms-modify_") for k in granted_keys)
 
     orch_bytes = sum(len(by_key[k].encode("utf-8")) for k in granted_keys)

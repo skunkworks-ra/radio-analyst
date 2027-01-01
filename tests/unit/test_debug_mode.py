@@ -135,6 +135,15 @@ class TestValidate:
     def test_setjy_per_field_params_protected(self):
         assert {"field", "standard", "model", "fluxdensity"} <= debug_mode.protected("setjy")
 
+    def test_mstransform_reindex_and_paths_protected(self):
+        assert {"vis", "outputvis", "reindex"} <= debug_mode.protected("mstransform")
+
+    def test_mstransform_reindex_rejected_by_validate(self):
+        with pytest.raises(ComputationError, match="may not override"):
+            debug_mode.validate(
+                True, {"mstransform": {"reindex": True}}, ("flagdata", "mstransform")
+            )
+
 
 class TestWrapAndInject:
     def test_wrap_merges_and_overrides(self):

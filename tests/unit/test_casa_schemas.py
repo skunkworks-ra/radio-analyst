@@ -104,7 +104,8 @@ def test_plugin_scripts_pin_the_schema_version():
     for script in ("scripts/plugin/launch.sh", "scripts/plugin/ensure-env.sh"):
         text = (REPO / script).read_text()
         assert "pip install casatools casatasks" not in text, f"{script} installs unpinned CASA"
-        assert "ra_casa_install" in text and "ra_casa_check" in text, script
+        assert "ra_casa_install" in text and "ra_casa_installed" in text, script
+    assert "ra_casa_check" in (REPO / "scripts/plugin/ensure-env.sh").read_text()
 
 
 # --------------------------------------------------------------- translator

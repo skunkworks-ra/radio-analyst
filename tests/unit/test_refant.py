@@ -243,10 +243,10 @@ class TestGeoDistances:
     spread among the antennas being compared, and that d itself does not. The
     positions are a constructed shape, not a real array configuration.
 
-    They do NOT show anything about the combined ranking. flag_score is zero
-    throughout, so the relative influence of the geometry and flagging terms —
-    which are summed with equal weight — is untested here and unmeasured on
-    any real dataset.
+    They do NOT show anything about the combined ranking. flag_score is not
+    exercised here, so the relative influence of the geometry and flagging
+    terms — which are summed with equal weight — is untested here and
+    unmeasured on any real dataset.
     """
 
     @staticmethod
@@ -333,3 +333,260 @@ def test_failed_flag_summary_gives_null_flag_score(real_ms_raw, monkeypatch):
     data = refant.run(real_ms_raw)["data"]
     assert data["use_flagging"] is False
     assert data["ranked"] and all(r["flag_score"] is None for r in data["ranked"])
+
+
+# ---------------------------------------------------------------------------
+# CASA-free tests for refant.run() edge cases and scoring combinations
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_ms(tmp_path) -> str:
+    ms_dir = tmp_path / "synth.ms"
+    ms_dir.mkdir(exist_ok=True)
+    (ms_dir / "table.info").write_text("Type = Measurement Set\n")
+    return str(ms_dir)
+
+
+def _mock_antenna_table(ant_names: list[str], positions: np.ndarray, flag_row: list[bool]):
+    from unittest.mock import MagicMock
+
+    tb = MagicMock()
+    tb.__enter__.return_value = tb
+
+    def getcol(name):
+        if name == "NAME":
+            return list(ant_names)
+        if name == "POSITION":
+            return positions
+        if name == "FLAG_ROW":
+            return list(flag_row)
+        raise KeyError(name)
+
+    tb.getcol.side_effect = getcol
+    return tb
+
+
+class TestRefantGuardsAndCombinations:
+    def test_empty_ant_names_flag_and_geo_helpers_no_error(self):
+        from ms_inspect.tools.refant import _geo_distances
+
+        scores = _flag_score([], {"antenna": {"ea01": {"flagged": 0, "total": 100}}})
+        assert scores.shape == (0,)
+
+        dists_1d, max_d_1d = _geo_distances(np.empty(0), [])
+        assert dists_1d.shape == (0,) and max_d_1d == 0.0
+        geo_1d = _geo_score(np.empty(0), [])
+        assert geo_1d.shape == (0,)
+
+        dists_2d, max_d_2d = _geo_distances(np.empty((3, 0)), [])
+        assert dists_2d.shape == (0,) and max_d_2d == 0.0
+
+    def test_flag_score_ignores_non_finite_entries(self):
+        ant_names = ["ea01", "ea02", "ea03"]
+        summary = {
+            "antenna": {
+                "ea01": {"flagged": float("nan"), "total": 1000},
+                "ea02": {"flagged": 0, "total": 1000},
+                "ea03": {"flagged": 500, "total": float("inf")},
+            }
+        }
+        scores = _flag_score(ant_names, summary)
+        assert np.all(np.isfinite(scores))
+        assert scores[0] == pytest.approx(0.0)
+        assert scores[1] == pytest.approx(3.0)
+        assert scores[2] == pytest.approx(0.0)
+
+    @pytest.mark.parametrize(
+        "bad_summary",
+        [
+            {},
+            None,
+            {"total": 100, "flagged": 0},
+            {"antenna": {}},
+            {"antenna": {"other_ant": {"flagged": 0, "total": 1000}}},
+            {"antenna": {"ea01": {"flagged": 0, "total": 0}}},
+            {"antenna": {"ea01": {"flagged": 0, "total": None}}},
+            {"antenna": {"ea01": {"flagged": 0, "total": float("nan")}}},
+            {"antenna": {"ea01": {"flagged": 0, "total": True}}},
+        ],
+    )
+    def test_degenerate_flag_summary_sets_null_flag_score(self, tmp_path, monkeypatch, bad_summary):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from ms_inspect.tools import refant
+
+        ms_str = _make_fake_ms(tmp_path)
+        ant_names = ["ea01", "ea02", "ea03"]
+        positions = np.array([[-100.0, 0.0, 100.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        tb = _mock_antenna_table(ant_names, positions, [False, False, False])
+
+        monkeypatch.setitem(
+            sys.modules,
+            "casatasks",
+            types.SimpleNamespace(flagdata=lambda **kw: bad_summary),
+        )
+        with patch.object(refant, "open_table", return_value=tb):
+            res = refant.run(ms_str)
+
+        data = res["data"]
+        assert data["use_flagging"] is False
+        assert data["use_geometry"] is True
+        assert data["refant"]["value"] == "ea02"
+        assert data["refant"]["flag"] == "INFERRED"
+        assert all(r["flag_score"] is None for r in data["ranked"])
+        assert all(r["geo_score"] is not None for r in data["ranked"])
+        assert any("no per-antenna statistics" in w for w in res["warnings"])
+
+    def test_truly_100pct_flagged_summary_keeps_zero_flag_score(self, tmp_path, monkeypatch):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from ms_inspect.tools import refant
+
+        ms_str = _make_fake_ms(tmp_path)
+        ant_names = ["ea01", "ea02"]
+        positions = np.array([[0.0, 100.0], [0.0, 0.0], [0.0, 0.0]])
+        tb = _mock_antenna_table(ant_names, positions, [False, False])
+        summary = {
+            "antenna": {
+                "ea01": {"flagged": 1000, "total": 1000},
+                "ea02": {"flagged": 1000, "total": 1000},
+            }
+        }
+
+        monkeypatch.setitem(
+            sys.modules, "casatasks", types.SimpleNamespace(flagdata=lambda **kw: summary)
+        )
+        with patch.object(refant, "open_table", return_value=tb):
+            res = refant.run(ms_str)
+
+        data = res["data"]
+        assert data["use_flagging"] is True
+        assert data["refant"]["flag"] == "COMPLETE"
+        assert all(r["flag_score"] == 0.0 for r in data["ranked"])
+
+    def test_use_geometry_false_use_flagging_true(self, tmp_path, monkeypatch):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from ms_inspect.tools import refant
+
+        ms_str = _make_fake_ms(tmp_path)
+        ant_names = ["ea01", "ea02", "ea03"]
+        positions = np.array([[-100.0, 0.0, 100.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        tb = _mock_antenna_table(ant_names, positions, [False, False, False])
+        summary = {
+            "antenna": {
+                "ea01": {"flagged": 900, "total": 1000},
+                "ea02": {"flagged": 500, "total": 1000},
+                "ea03": {"flagged": 0, "total": 1000},
+            }
+        }
+
+        monkeypatch.setitem(
+            sys.modules, "casatasks", types.SimpleNamespace(flagdata=lambda **kw: summary)
+        )
+        with patch.object(refant, "open_table", return_value=tb):
+            res = refant.run(ms_str, use_geometry=False, use_flagging=True)
+
+        data = res["data"]
+        assert data["use_geometry"] is False
+        assert data["use_flagging"] is True
+        assert data["max_distance_m"] is None
+        assert data["refant"]["value"] == "ea03"
+        assert data["refant"]["flag"] == "INFERRED"
+        assert all(r["geo_score"] is None for r in data["ranked"])
+        assert all(r["distance_from_centre_m"] is None for r in data["ranked"])
+        assert all(r["flag_score"] is not None for r in data["ranked"])
+        assert [r["rank"] for r in data["ranked"]] == [1, 2, 3]
+
+    def test_both_heuristics_disabled_returns_unavailable(self, tmp_path):
+        from unittest.mock import patch
+
+        from ms_inspect.tools import refant
+
+        ms_str = _make_fake_ms(tmp_path)
+        ant_names = ["ea01", "ea02", "ea03"]
+        positions = np.array([[-100.0, 0.0, 100.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        tb = _mock_antenna_table(ant_names, positions, [True, False, False])
+
+        with patch.object(refant, "open_table", return_value=tb):
+            res = refant.run(ms_str, use_geometry=False, use_flagging=False)
+
+        data = res["data"]
+        assert res["completeness_summary"] == "UNAVAILABLE"
+        assert data["refant"]["value"] is None
+        assert data["refant"]["flag"] == "UNAVAILABLE"
+        assert data["refant_list"]["value"] == []
+        assert data["refant_list"]["flag"] == "UNAVAILABLE"
+        assert data["max_distance_m"] is None
+        assert [r["antenna"] for r in data["ranked"]] == ant_names
+        assert all(r["geo_score"] is None for r in data["ranked"])
+        assert all(r["flag_score"] is None for r in data["ranked"])
+        assert all(r["combined_score"] is None for r in data["ranked"])
+        assert all(r["distance_from_centre_m"] is None for r in data["ranked"])
+        assert all(r["rank"] is None for r in data["ranked"])
+        assert any("unscored" in w for w in res["warnings"])
+
+    def test_use_geometry_false_and_failed_flagdata_no_geometry_fallback_claim(
+        self, tmp_path, monkeypatch
+    ):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from ms_inspect.tools import refant
+
+        ms_str = _make_fake_ms(tmp_path)
+        ant_names = ["ea01", "ea02"]
+        positions = np.array([[0.0, 100.0], [0.0, 0.0], [0.0, 0.0]])
+        tb = _mock_antenna_table(ant_names, positions, [False, False])
+
+        def boom(**kwargs):
+            raise RuntimeError("lock timeout")
+
+        monkeypatch.setitem(sys.modules, "casatasks", types.SimpleNamespace(flagdata=boom))
+        with patch.object(refant, "open_table", return_value=tb):
+            res = refant.run(ms_str, use_geometry=False, use_flagging=True)
+
+        assert res["completeness_summary"] == "UNAVAILABLE"
+        assert res["data"]["refant"]["value"] is None
+        assert res["data"]["refant_list"]["value"] == []
+        assert any("No scoring heuristic remains available" in w for w in res["warnings"])
+        assert not any("geometry-only" in w.lower() for w in res["warnings"])
+
+    @pytest.mark.parametrize("positions", [np.empty(0), np.empty((3, 0))])
+    def test_empty_antenna_table_returns_unavailable(self, tmp_path, monkeypatch, positions):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from ms_inspect.tools import refant
+
+        ms_str = _make_fake_ms(tmp_path)
+        tb = _mock_antenna_table([], positions, [])
+        called = []
+
+        def fail_if_called(**kwargs):
+            called.append(kwargs)
+            return {}
+
+        monkeypatch.setitem(
+            sys.modules, "casatasks", types.SimpleNamespace(flagdata=fail_if_called)
+        )
+        with patch.object(refant, "open_table", return_value=tb):
+            res = refant.run(ms_str, use_geometry=True, use_flagging=True)
+
+        assert called == []
+        data = res["data"]
+        assert res["completeness_summary"] == "UNAVAILABLE"
+        assert data["n_antennas"] == 0
+        assert data["refant"]["value"] is None
+        assert data["refant"]["flag"] == "UNAVAILABLE"
+        assert data["refant_list"]["value"] == []
+        assert data["ranked"] == []
+        assert data["max_distance_m"] is None

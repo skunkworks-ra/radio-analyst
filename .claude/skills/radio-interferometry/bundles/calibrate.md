@@ -147,28 +147,38 @@ C2.  Placeholders:
             to G.
      C2b. ms_spectral_window_list({CAL_MS}) -> filter to SPWs with
           non-null correlations (and to explicit user spw: if given) to
-          set {ALL_SPW}, {CENTER_CHANNELS}, {WIDE_CHANNELS}; record
-          per-SPW spw_name and total_bw_hz.
+          set {ALL_SPW}, {ALL_SPW_WHOLE} ({ALL_SPW} stripped of any :chan
+          suffix, whole-SPW IDs only), {CENTER_CHANNELS}, {WIDE_CHANNELS};
+          record per-SPW spw_name and total_bw_hz.
           If band_name starts with 'P' (VLA P-band): Read
           08-pband-specifics.md (or ../08-pband-specifics.md from
           bundles/calibrate.md) for solint/minsnr overrides.
      C2c. ms_antenna_list({CAL_MS}) -> {N_ANT} = n_antennas_in_main_table,
           {MINBLPERANT} = recommended_minblperant,
           {MAX_NEW_LOST_ANTS} = max(3, int(0.15 * {N_ANT})).
-          Record {PRIOR_DEAD_ANTS} = pre-solve 100%-flagged antennas (from
-          precal P4b flag_data entries in stage_log.jsonl or online-flagged
-          antennas with flag_score == 0.0 in C2e) plus the antennas named
-          in {BP_FIELD}'s own uvrange warning (its limit is in G0, K and B).
+          Record {PRIOR_DEAD_ANTS} = pre-calibrate 100%-flagged antennas
+          (from precal P4b flag_data entries in stage_log.jsonl recorded
+          BEFORE initial_bandpass, or online-flagged antennas with
+          flag_score == 0.0 in C2e -- explicitly excluding any flag_data
+          entries added during calibrate/C5) plus the antennas named in
+          {BP_FIELD}'s own uvrange warning (its limit is in G0, K and B).
           Never add an antenna excluded only by another calibrator's limit:
-          it must still solve on {BP_FIELD}.
+          it must still solve on {BP_FIELD}. Keep {PRIOR_DEAD_ANTS}
+          strictly immutable across C5, C13r retries, and applycal_target
+          resumes.
+          Set {PRIOR_DEAD_ANTS_BY_FIELD} = {<f>: {PRIOR_DEAD_ANTS} |
+          <antennas named in <f>'s own uvrange warning, if any>} for each
+          <f> in {CAL_FIELDS}.
           {UV_JUMP}, one value per applied field = (python -c)
           (1 - before) * (1 - (A-M)*(A-M-1) / (A*(A-1))), with
+          A = {N_ANT} minus all antennas 100%-flagged on that field before
+          applycal (including online/P4b and C5-flagged antennas),
           M = number of distinct antennas named in the uvrange warnings of
           {BP_FIELD} (its limit is in K and B) and of the field whose gains
-          are applied (a calibrator: itself; a target: its gain calibrator),
-          A = {N_ANT} minus the 100%-flagged antennas, before = the applied
-          field's flag fraction before applycal: the flags applycal must add
-          for antennas with no solution. M == 0 -> 0.
+          are applied (a calibrator: itself; a target: its gain calibrator)
+          that are NOT already in that 100%-flagged set, and before = the
+          applied field's flag fraction before applycal: the flags applycal
+          must add for antennas with no solution. A <= 1 or M == 0 -> 0.
      C2d. ms_verify_priorcals({CAL_MS}, workdir) -> {PRIORCALS}
           (priorcals_list).
      C2e. ms_refant({CAL_MS}, field=<cal>) for each distinct calibrator
@@ -186,9 +196,9 @@ C3.  Initial phase G0 (Step 1):
        candidate and re-run C3 (at most 2 switches, else hard stop).
      - phase_rms_deg > 60 on > 50% of active antennas -> suspect model
        or data column, hard stop.
-     - overall_flagged_frac >= 0.15 -> retry once with next {REFANT}
-       candidate if not yet switched; if still >= 0.50 -> hard stop,
-       else note and continue.
+     - active_flagged_frac == null OR active_flagged_frac >= 0.15 -> retry
+       once with next {REFANT} candidate if not yet switched; if still
+       null or >= 0.50 -> hard stop, else note and continue.
      - outliers.low_snr non-empty -> note (warning only).
 
 C4.  Delay K (Step 2):
@@ -210,8 +220,8 @@ C4.  Delay K (Step 2):
           mode='manual', spw='<bad_spw>', reason=..., execute=True)
           (or flag RFI visibilities via ms_flag_data(..., execute=True)
           and re-solve C4 once).
-     C4d. overall_flagged_frac >= 0.10 -> if >= 0.50 hard stop, else
-          note and check {WIDE_CHANNELS}.
+     C4d. active_flagged_frac == null OR active_flagged_frac >= 0.10 ->
+          if null or >= 0.50 hard stop, else note and check {WIDE_CHANNELS}.
      Do NOT autoflag delay.K.
 
 C5.  Dead antenna check (between K and B):
@@ -219,13 +229,15 @@ C5.  Dead antenna check (between K and B):
      Check T.dead_ant:
      - len(dead) > {MAX_NEW_LOST_ANTS} -> hard stop and report (do not flag).
      - 1 <= len(dead) <= {MAX_NEW_LOST_ANTS} -> skip any antenna already
-       flagged MS-wide in precal P4b (recorded in stage_log.jsonl flag_data
-       after the latest preflag); for any remaining antenna in dead, call
-       ms_flag_data(ms_path=<each>, workdir={WORKDIR}, antenna=<name>,
-       field={BP_FIELD}, reason="<name> in antennas_lost of G0 and K
-       (bandpass field)", execute=True) on {CAL_MS} and {FULL_MS} (one call
-       if {CAL_MS} == {FULL_MS}). Do not re-solve G0 or K.
-     Update {PRIOR_DEAD_ANTS} |= dead.
+       flagged MS-wide in precal P4b or an earlier C5 pass (recorded in
+       stage_log.jsonl flag_data after the latest preflag); for any
+       remaining antenna in dead (it lacks K/B solutions and cannot be
+       calibrated on any field), flag MS-wide across ALL fields (omit
+       field=) via ms_flag_data(ms_path=<each>, workdir={WORKDIR},
+       antenna=<name>, spw={ALL_SPW_WHOLE}, reason="<name> dead in G0 and
+       K (C5)", execute=True) on {CAL_MS} and {FULL_MS} (one call if
+       {CAL_MS} == {FULL_MS}). Do not re-solve G0 or K.
+     Keep {PRIOR_DEAD_ANTS} immutable (do NOT add dead to {PRIOR_DEAD_ANTS}).
 
 C6.  Bandpass B (Step 3):
      ms_bandpass(B) -> run; ms_calsol_stats('{WORKDIR}/bandpass.B',
@@ -233,17 +245,21 @@ C6.  Bandpass B (Step 3):
      C6a. median(non-null phase_rms_deg) > 30 -> delay failed: inspect
           delay.K / switch to next {REFANT} (or flag offending data) and
           re-run C4 -> C5 -> C6 at most ONCE; still > 30 -> hard stop.
-     C6b. active_flagged_frac >= 0.20 OR len(set(B.antennas_lost) -
-          {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS} -> hard stop.
+     C6b. active_flagged_frac == null OR active_flagged_frac >= 0.20 OR
+          len(set(B.antennas_lost) - {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS}
+          -> hard stop.
      C6c. outliers.low_snr or outliers.amp_outliers non-empty -> inspect
-          with ms_calsol_stats_detail(npz_path=...).
+          with ms_calsol_stats_detail(npz_path=...) (mandatory if
+          low_snr_truncated or amp_outliers_truncated is True). Confirm
+          both parallel polarizations agree in amplitude shape within ~10%
+          and check phase_rms_deg_per_corr for single-hand phase blowup.
      C6d. Run ms_flag_caltable('{WORKDIR}/bandpass.B', workdir={WORKDIR},
           sigma=5.0, execute=True) (auto tfcrop), then re-run
           ms_calsol_stats('{WORKDIR}/bandpass.B', workdir={WORKDIR}).
-          Check T.calflag: post-flag active_flagged_frac >= 0.20 or
-          len(set(B.antennas_lost) - {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS}
-          -> hard stop (upstream RFI excision needed; do not loosen sigma
-          first).
+          Check T.calflag: post-flag active_flagged_frac == null or >= 0.20
+          or len(set(B.antennas_lost) - {PRIOR_DEAD_ANTS}) >
+          {MAX_NEW_LOST_ANTS} -> hard stop (upstream RFI excision needed;
+          do not loosen sigma first).
 
 C7.  Gain G, all calibrators in ONE call (Step 4):
      ms_gaincal(G) -> run; ms_calsol_stats('{WORKDIR}/gain.G',
@@ -252,18 +268,39 @@ C7.  Gain G, all calibrators in ONE call (Step 4):
 C8.  Gain post-flight, outlier handling, and caltable flag (Step 4b):
      C8a. Check T.G_postflight (first match routes to recovery):
           1. gain.G missing/empty OR n_antennas_lost >= {N_ANT} OR
-             overall_flagged_frac == 1.0 -> Tree 1.
-          2. overall_flagged_frac >= 0.50 -> Tree 4.
+             active_flagged_frac is null or == 1.0 OR any <f> in
+             {CAL_FIELDS} is missing from active_flagged_frac_by_field or
+             has active_flagged_frac_by_field[<f>] null or == 1.0 -> Tree 1.
+          2. ({G_UVRANGE_BY_FIELD} is empty AND active_flagged_frac >= 0.50)
+             OR any <f> in {CAL_FIELDS} has
+             active_flagged_frac_by_field[<f>] >= 0.50 OR
+             len(antennas_lost_by_field[<f>]) >= 0.50 * {N_ANT} -> Tree 4.
           3. median(non-null snr_mean) < 3.0 OR
              outliers.low_snr_n_antennas > 0.20 * {N_ANT} -> Tree 2.
           4. {REFANT} in outliers.amp_outliers_by_antenna (count >= 2)
              -> Tree 1.
-          Any match -> call ms_calsol_stats_detail(npz_path=...) first,
-          Read 07b-gaincal-recovery.md (or ../07b-gaincal-recovery.md
-          from bundles/calibrate.md), and run the named Recovery Tree.
+          Any match -> call ms_calsol_stats_detail(npz_path=...) first
+          (mandatory whenever low_snr_truncated or amp_outliers_truncated
+          is True), Read 07b-gaincal-recovery.md (or
+          ../07b-gaincal-recovery.md from bundles/calibrate.md), and run
+          the named Recovery Tree.
      C8b. Check T.G:
-          - active_flagged_frac >= 0.15 OR len(set(G.antennas_lost) -
-            {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS} -> hard stop.
+          - ({G_UVRANGE_BY_FIELD} is empty AND active_flagged_frac >= 0.15)
+            OR any <f> in {CAL_FIELDS} has
+            active_flagged_frac_by_field[<f>] >= 0.15 OR
+            len(set(antennas_lost_by_field[<f>]) -
+            {PRIOR_DEAD_ANTS_BY_FIELD}[<f>]) > {MAX_NEW_LOST_ANTS}
+            -> hard stop.
+          - Inspect outliers.amp_reference[].spw_offset_n_sigma_field for
+            whole-SPW amplitude shifts (wideband RFI is invisible to
+            per-(field, spw) amp_outliers, which requires n_sigma >
+            amp_sigma and frac_dev > 0.30; field_median separates
+            pre-fluxscale phase-cal levels).
+          - Check amp_std/amp_mean (< 5% clean; > 15% inspect antenna/RFI
+            via ms_calsol_stats_detail; single-ant jump -> that antenna,
+            array-wide jump -> model or time-slice data; solnorm=False
+            level need not be 1.0) and phase_rms_deg (< 20 deg clean;
+            > 45 deg inspect).
           - Localized per-antenna / single-scan outlier confirmed in
             outliers.amp_outliers or ms_calsol_stats_detail (especially
             on {FLUX_FIELD}) -> flag ONLY that narrowed visibility
@@ -274,9 +311,11 @@ C8.  Gain post-flight, outlier handling, and caltable flag (Step 4b):
      C8c. Attempt ms_flag_caltable('{WORKDIR}/gain.G', workdir={WORKDIR},
           sigma=5.0, execute=True) (auto rflag):
           - Succeeds -> re-run ms_calsol_stats('{WORKDIR}/gain.G',
-            workdir={WORKDIR}); check T.calflag (post-flag
-            active_flagged_frac >= 0.15 or len(set(G.antennas_lost) -
-            {PRIOR_DEAD_ANTS}) > {MAX_NEW_LOST_ANTS} -> stop).
+            workdir={WORKDIR}); check T.calflag (same per-field
+            active_flagged_frac_by_field[<f>] >= 0.15 /
+            antennas_lost_by_field[<f>] gate as C8b, plus table-wide
+            active_flagged_frac >= 0.15 when {G_UVRANGE_BY_FIELD} is
+            empty -> stop).
           - Raises ComputationError (< 10 median solution intervals) ->
             do NOT force mode='rflag'; rely on C8b.
 
@@ -302,6 +341,13 @@ C9.  Fluxscale (Step 5):
             * ~10x (order of magnitude) low -> hard stop (mixed
               usescratch MODEL_DATA collision; fix in precal).
             * > 20% off -> verify priorcals and flux model, note, proceed.
+          - If precal setjy reported skipped_no_standard (catalogued flux
+            cal outside its model's validity range, distinct from
+            skipped_fields) or ms_field_list / precal setjy reported
+            flux_standard_range_checked == False / n_range_checked == 0
+            (constant-brightness-temperature solar-system body with no
+            coded frequency bounds), note in summary that the absolute
+            flux scale is unverified at the observing band.
 
 C10. Pre-applycal gate and antenna-set intersection (Step 6):
      If {FINAL_GAIN_TABLE} != '{WORKDIR}/gain.G': call
@@ -310,13 +356,21 @@ C10. Pre-applycal gate and antenna-set intersection (Step 6):
            any fail: hard stop.
      C10b. For each of delay.K, bandpass.B, and {FINAL_GAIN_TABLE} ONLY
            (never call ms_calsol_stats on priorcal tables: they are
-           FPARAM-only and raise error), compute surviving =
-           {ant_names[i] for i, f in enumerate(flagged_frac)
-            if f is not None and f < 1.0}.
-           common = intersection of surviving across the 3 tables.
-           fraction = len(common) / {N_ANT}.
-           Check T.ant_intersection: fraction < 0.50 -> hard stop and
-           report per-table dropped antennas (do not applycal blindly).
+           FPARAM-only and raise error), guard empty tables explicitly:
+           - surviving_K = set() if delay.K active_flagged_frac is None,
+             else set(K.ant_names) - set(K.antennas_lost).
+           - surviving_B = set() if bandpass.B active_flagged_frac is None,
+             else set(B.ant_names) - set(B.antennas_lost).
+           - For each applied gainfield <f> in {CAL_FIELDS}:
+             surviving_G(<f>) = set() if {FINAL_GAIN_TABLE}
+             active_flagged_frac_by_field.get(<f>) is None, else
+             set(G.ant_names) - set(G.antennas_lost_by_field.get(<f>,
+             G.ant_names)).
+             common(<f>) = surviving_K & surviving_B & surviving_G(<f>).
+             fraction(<f>) = len(common(<f>)) / {N_ANT}.
+           Check T.ant_intersection: any fraction(<f>) < 0.50 -> hard stop
+           and report per-table / per-field dropped antennas (do not
+           applycal blindly).
 
 C11. Applycal 7a -- flux calibrator on {FULL_MS} (Step 7):
      ms_flag_summary({FULL_MS}, field={FLUX_FIELD}, spw={ALL_SPW}) before
@@ -393,7 +447,18 @@ Side rules:
   (and `{FULL_MS}` if target scans are affected; verify
   `selection_flagged_after > 0`) and re-solve affected + downstream tables.
   Pass `execute=True` to `ms_flag_caltable`; reserve `mode='manual'` for last
-  resort or single-SPW `delay.K` RFI outliers (C4c).
+  resort or single-SPW `delay.K` RFI outliers (`C4c`). `ms_flag_caltable(mode='manual')`
+  cannot select a single polarization (`correlation` is unsupported on caltables
+  by CASA `flagdata`), so a single-hand fault either flags both hands in the
+  caltable or requires flagging the visibility data via
+  `ms_flag_data(correlation=..., execute=True)` and re-solving.
+- Capped outlier lists (`ms_calsol_stats_detail`): `ms_calsol_stats` caps
+  `outliers.low_snr` and `outliers.amp_outliers` at 15 rows. Whenever
+  `low_snr_truncated` or `amp_outliers_truncated` is `True` (or when separating
+  localized vs array-wide faults before recovery or flagging), slice the NPZ
+  sidecar via `ms_calsol_stats_detail(npz_path=..., kind='low_snr'|'amp_outliers'|'antenna',
+  antenna=..., spw=..., field=...)` (hard-capped at 300 rows; narrow filters if
+  still truncated).
 - Keep all calibrators in ONE `gain.G` call (C7): a second call to the same
   `caltable` archives the first. `uvrange_by_field` gives each resolved
   calibrator its own limit inside that call.
@@ -410,16 +475,16 @@ Side rules:
 | Name | Limit |
 |---|---|
 | `T.refant` | `flag_score` healthy (`> 0`, or `null` = not measured) on every cal in `{CAL_FIELDS}`, excluding `{UV_EXCLUDED_ANTS}`; record top 3 |
-| `T.G0` | `phase_rms_deg < 60` on `>= 50%` of active antennas; `overall_flagged_frac < 0.15` (hard stop `>= 0.50`) |
-| `T.K` | `delay_abs_max_ns`: `< 30` normal, `> 50` note, `> 200` hard stop; `overall_flagged_frac < 0.10` (hard stop `>= 0.50`); per-baseband SPW outlier: `(|m_i - med_m| * bw_ghz > 0.25 AND |m_i - med_m| > 5 * mad_m)` OR `(|r_i - med_r| * bw_ghz > 0.25 AND |r_i - med_r| > 5 * mad_r)` |
-| `T.dead_ant` | `len((set(G0.antennas_lost) & set(K.antennas_lost)) - {PRIOR_DEAD_ANTS})`: `1..{MAX_NEW_LOST_ANTS}` flag on `{BP_FIELD}` only (no re-solve); `> {MAX_NEW_LOST_ANTS}` hard stop (`{MAX_NEW_LOST_ANTS} = max(3, int(0.15 * {N_ANT}))`) |
-| `T.B` | `active_flagged_frac` (surviving non-lost antennas): `< 0.10` clean, `0.10..<0.20` note, `>= 0.20` hard stop; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` (more -> hard stop); `median(non-null phase_rms_deg)`: `< 10` clean, `10..30` warn, `> 30` retry delay once (`C6a`) |
-| `T.calflag` | Post-`ms_flag_caltable(..., sigma=5.0, execute=True)`: `bandpass.B` post-flag `active_flagged_frac < 0.20`; `gain.G` post-flag `active_flagged_frac < 0.15` (auto-route requires `>= 10` median intervals); higher -> hard stop (upstream RFI excision needed) |
-| `T.G_postflight` | Missing/empty or `n_antennas_lost >= {N_ANT}` or `overall_flagged_frac == 1.0` (Tree 1); `overall_flagged_frac >= 0.50` (Tree 4); `median(non-null snr_mean) < 3.0` or `outliers.low_snr_n_antennas > 0.20 * {N_ANT}` (Tree 2); `{REFANT}` in `outliers.amp_outliers_by_antenna` with `count >= 2` (Tree 1) |
-| `T.G` | `active_flagged_frac` (surviving non-lost antennas): `< 0.08` clean, `0.08..<0.15` note, `>= 0.15` hard stop; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` (more -> hard stop); localized `outliers.amp_outliers` on `{FLUX_FIELD}` -> flag data & re-solve (`<= 2` retries) |
-| `T.fluxscale` | 1-Jy transfer cals only: `> 20%` diff -> verify priorcals/flux model & note; `~10x` low -> hard stop (`usescratch` collision). Pre-modeled cals: ratio `~1.0` expected |
-| `T.gate` | `bandpass.B` `active_flagged_frac < 0.20`; `gain.G` and `{FINAL_GAIN_TABLE}` `active_flagged_frac < 0.15`; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` on each of `G0`, `K`, `B`, `G`, `{FINAL_GAIN_TABLE}`; dead ants flagged on `{BP_FIELD}`; `{FINAL_GAIN_TABLE}` exists |
-| `T.ant_intersection` | `len(common) / {N_ANT} >= 0.50` across `delay.K`, `bandpass.B`, `{FINAL_GAIN_TABLE}` (never priorcals; zero-row `None` antennas excluded from `surviving`) |
+| `T.G0` | `phase_rms_deg < 60` on `>= 50%` of active antennas; `active_flagged_frac < 0.15` (hard stop `null` or `>= 0.50`) |
+| `T.K` | `delay_abs_max_ns`: `< 30` normal, `> 50` note, `> 200` hard stop; `active_flagged_frac < 0.10` (hard stop `null` or `>= 0.50`); per-baseband SPW outlier: `(|m_i - med_m| * bw_ghz > 0.25 AND |m_i - med_m| > 5 * mad_m)` OR `(|r_i - med_r| * bw_ghz > 0.25 AND |r_i - med_r| > 5 * mad_r)` |
+| `T.dead_ant` | `len((set(G0.antennas_lost) & set(K.antennas_lost)) - {PRIOR_DEAD_ANTS})`: `1..{MAX_NEW_LOST_ANTS}` flag MS-wide (all fields, `spw={ALL_SPW_WHOLE}`) on `{CAL_MS}` and `{FULL_MS}` (no re-solve; `{PRIOR_DEAD_ANTS}` stays immutable); `> {MAX_NEW_LOST_ANTS}` hard stop (`{MAX_NEW_LOST_ANTS} = max(3, int(0.15 * {N_ANT}))`) |
+| `T.B` | `active_flagged_frac` (surviving non-lost antennas): `< 0.10` clean, `0.10..<0.20` note, `null` or `>= 0.20` hard stop; newly lost antennas `len(set(antennas_lost) - {PRIOR_DEAD_ANTS}) <= {MAX_NEW_LOST_ANTS}` (more -> hard stop); `median(non-null phase_rms_deg)`: `< 10` clean, `10..30` warn, `> 30` retry delay once (`C6a`); parallel-hand amplitude shape agrees within `~10%` |
+| `T.calflag` | Post-`ms_flag_caltable(..., sigma=5.0, execute=True)`: `bandpass.B` post-flag `active_flagged_frac < 0.20` (not `null`); `gain.G` post-flag per-field `active_flagged_frac_by_field[<f>] < 0.15` (and table-wide `active_flagged_frac < 0.15` when `{G_UVRANGE_BY_FIELD}` empty; auto-route requires `>= 10` median intervals); higher or newly lost `> {MAX_NEW_LOST_ANTS}` -> hard stop (upstream RFI excision needed) |
+| `T.G_postflight` | Missing/empty or `n_antennas_lost >= {N_ANT}` or `active_flagged_frac` `null`/`1.0` or any `<f>` in `{CAL_FIELDS}` missing/`null`/`1.0` in `active_flagged_frac_by_field` (Tree 1); (`{G_UVRANGE_BY_FIELD}` empty and `active_flagged_frac >= 0.50`) or any `<f>` has `active_flagged_frac_by_field[<f>] >= 0.50` or `len(antennas_lost_by_field[<f>]) >= 0.50 * {N_ANT}` (Tree 4); `median(non-null snr_mean) < 3.0` or `outliers.low_snr_n_antennas > 0.20 * {N_ANT}` (Tree 2); `{REFANT}` in `outliers.amp_outliers_by_antenna` with `count >= 2` (Tree 1) |
+| `T.G` | Per field `<f>` in `{CAL_FIELDS}`: `active_flagged_frac_by_field[<f>]` (and table-wide `active_flagged_frac` when `{G_UVRANGE_BY_FIELD}` empty): `< 0.08` clean, `0.08..<0.15` note, `>= 0.15` hard stop; newly lost `len(set(antennas_lost_by_field[<f>]) - {PRIOR_DEAD_ANTS_BY_FIELD}[<f>]) <= {MAX_NEW_LOST_ANTS}` (more -> hard stop); `amp_std/amp_mean` (`< 5%` clean, `> 15%` inspect), `phase_rms_deg` (`< 20 deg` clean, `> 45 deg` inspect), `outliers.amp_reference[].spw_offset_n_sigma_field` (whole-SPW RFI shifts); localized `outliers.amp_outliers` on `{FLUX_FIELD}` -> flag data & re-solve (`<= 2` retries) |
+| `T.fluxscale` | 1-Jy transfer cals only: `> 20%` diff -> verify priorcals/flux model & note; `~10x` low -> hard stop (`usescratch` collision). Pre-modeled cals: ratio `~1.0` expected. Note precal `skipped_no_standard` or `flux_standard_range_checked == False` / `n_range_checked == 0` (solar-system constant-Tb model) |
+| `T.gate` | `bandpass.B` `active_flagged_frac < 0.20` (not `null`); `gain.G` and `{FINAL_GAIN_TABLE}` per-field `active_flagged_frac_by_field[<f>] < 0.15` (and table-wide `active_flagged_frac < 0.15` when `{G_UVRANGE_BY_FIELD}` empty); newly lost antennas `<= {MAX_NEW_LOST_ANTS}` on `G0`/`K`/`B` (vs immutable `{PRIOR_DEAD_ANTS}`) and per field `<f>` on `G`/`{FINAL_GAIN_TABLE}` (vs `{PRIOR_DEAD_ANTS_BY_FIELD}[<f>]`); `C5` dead ants flagged MS-wide on `{CAL_MS}` and `{FULL_MS}`; `{FINAL_GAIN_TABLE}` exists |
+| `T.ant_intersection` | For every applied gainfield `<f>` in `{CAL_FIELDS}`: `len(common(<f>)) / {N_ANT} >= 0.50` across `delay.K`, `bandpass.B`, `{FINAL_GAIN_TABLE}` (`surviving = set()` if `active_flagged_frac` / `active_flagged_frac_by_field[<f>]` is `None`, else `set(ant_names) - set(antennas_lost)` for `K`/`B` and `set(ant_names) - set(antennas_lost_by_field[<f>])` for `{FINAL_GAIN_TABLE}`; never priorcals) |
 | `T.flag_jump` | Per-field `flag_fraction` delta (`after - before - {UV_JUMP}`) on `{FULL_MS}`: `< 0.15` (`15` pp) proceed; `>= 0.15` -> run `C13r` (restore pre-applycal flag version first, optional `calonly` inspection, flag by hand, re-solve, re-apply; cap `<= 1`, else restore and hard stop) |
 | `T.done` | `ms_workflow_status({FULL_MS}, workdir)`: `corrected_populated_target == True`; `target_applied_all_fields == True`; `next_recommended_step not in ("delay_bandpass_gain", "applycal_target")` (multi-cal requires `"fluxscale"` in `final_solves_completed`; single-cal has `fluxscale_required == False`) |
 
@@ -443,8 +508,11 @@ Side rules:
 | `{UV_EXCLUDED_ANTS}` | C2a (`ms_field_list`) | antennas named with `< 4` baselines in `uvrange` warnings |
 | `{BP_UVRANGE}` | C2a (`ms_field_list`) | `uvrange` from the `{BP_FIELD}` warning (G0, K, B); `''` when there is none |
 | `{G_UVRANGE_BY_FIELD}` | C2a (`ms_field_list`) | dict of calibrator name to the `uvrange` in its own warning (G); `{}` when there is none |
-| `{UV_JUMP}` | C2c | per applied field: flag fraction `applycal` must add for antennas excluded by the `{BP_FIELD}` limit or by the limit of the field whose gains are applied; `0` when none |
+| `{PRIOR_DEAD_ANTS}` | C2c (immutable) | pre-`calibrate` 100%-flagged antennas (online/`P4b`, excluding `C5`) + `{BP_FIELD}`'s `uvrange`-excluded antennas |
+| `{PRIOR_DEAD_ANTS_BY_FIELD}` | C2c | `{<f>: {PRIOR_DEAD_ANTS} | <f>'s own uvrange-excluded ants}` for each `<f>` in `{CAL_FIELDS}` |
+| `{UV_JUMP}` | C2c | per applied field: flag fraction `applycal` must add for non-flagged antennas excluded by `{BP_FIELD}`'s or the applied gain cal's `uvrange` limit; `0` when none |
 | `{ALL_SPW}` | C2b (`ms_spectral_window_list`) | `suggested.all_spw_string` filtered to non-null `correlations` (and user `spw:` if given) |
+| `{ALL_SPW_WHOLE}` | C2b | `{ALL_SPW}` stripped of any `:chan` suffix (whole-SPW IDs only, for `C5` `ms_flag_data`) |
 | `{CENTER_CHANNELS}` | C2b (`ms_spectral_window_list`) | `suggested.center_channels_string` filtered as `{ALL_SPW}` |
 | `{WIDE_CHANNELS}` | C2b (`ms_spectral_window_list`) | `suggested.wide_channels_string` filtered as `{ALL_SPW}` |
 | `{REFANT}` | C2e (`ms_refant`) | cross-field reference antenna (`T.refant`) |

@@ -21,39 +21,70 @@ A2.  Coherence (Step 0.5, T.coherence) and time outliers (T.time_outlier)
      SKILL.md on a standalone run. Failed -> do not image.
 A3.  Spectrum check on target (Step 0.5, T.spectrum). Fail -> stop,
      report "run postcal" (RFI triage is 13-postcal-rfi-flagging.md).
-A4.  Cube requested -> one pass, 'hogbom' or 'multiscale'. Not covered
-     by A5-A14. Stop.
+A4.  Cube requested -> derive parameters (A5 / Steps 3-7), run one pass
+     ('hogbom' or 'multiscale'; Polarization frequency cubes section for
+     IQUV), verify convergence (A7) and per-plane ms_image_stats (not
+     covered by continuum loop A6-A13). Stop.
 A5.  Work out cell, imsize, phasecenter, gridder, threshold (Steps 3-7).
 A6.  Phase A seed (Step 2 pass table). Never delivered.
-A7.  After every ms_tclean: stopcode 2 or 8 -> go on. 7 -> stop and
-     report. 1, 5, 6 -> recovery (Step 8), at most T.retry, else stop
-     and report. Then ms_image_stats (Step 9).
+A7.  After every ms_tclean (except Phase C in A12, where non-convergence
+     rejects Phase C and falls back to kept_B): stopcode 2 or 8 -> go on.
+     7 -> stop and report. 1, 5, 6 -> recovery (Step 8), at most T.retry,
+     else stop and report. Then ms_image_stats (Step 9).
 A8.  Phase B round N (N is the number of the round being run; 1 first):
      ms_make_mask -> ms_tclean (Step 2 pass table) -> ms_image_stats.
-A9.  Model flux ratio over T.positivity: N = 1 -> stop and report (no
-     earlier masked round). N > 1 -> keep round N-1, go to A12.
-A10. Every counted gate (T.gates) passes -> if {STOKES} == 'I' and
-     dynamic_range >= 30, go to A12 (populate MODEL_DATA for selfcal),
-     unless args say `model_pass: if_gate_fails`; else go to A13.
+A9.  T.positivity triggered (model_neg_to_pos_flux_ratio >= 0.25, Stokes I):
+     N = 1 -> stop and report (no earlier masked round). N > 1 -> move
+     round N <prefix>.* to {WORKDIR}/rejected/, keep round N-1, go to A12.
+A10. Evaluate all counted gates (T.gates) on Phase B round N:
+     - If ALL counted gates pass AND {STOKES} == 'I' AND dynamic_range >= 30
+       AND args do NOT say `model_pass: if_gate_fails` -> go to A12
+       (populate MODEL_DATA for selfcal).
+     - Elif ALL counted gates pass -> go to A13 (deliver Phase B round N
+       without a MODEL_DATA pass).
+     - Else (one or more counted gates failed) -> go to A11.
 A11. T.continue holds -> N = N + 1, go to A8. Otherwise go to A12.
-A12. Reached from A9 or A11, this step always applies, also with
-     `model_pass: if_gate_fails` (a gate failed, so selfcal may follow).
-     If T.phaseC met -> run Phase C once (Step 2 pass table: T.nsigma Phase C,
-     Phase C threshold, savemodel='modelcolumn' on Stokes I when
-     dynamic_range >= 30 else 'none'). Keep the Phase B round instead when
-     either: Phase C model flux ratio is over T.positivity; or Phase C model
-     flux ratio is higher than the Phase B round's and its
-     residual_out_mask_rms_jy is not lower.
-     Else if {STOKES} == 'I' and dynamic_range >= 30 -> run
-     <name>_<deconvolver> once using the kept Phase B round's mask, nsigma,
-     and threshold='0mJy' with savemodel='modelcolumn' so MODEL_DATA is
-     populated and <name>_<deconvolver> is delivered.
+A12. Reached from A9, A10 (branch 1), or A11; this step always applies when
+     reached from A9 or A11, even with `model_pass: if_gate_fails` (a gate
+     failed, so selfcal may follow). Let kept_B be the kept Phase B round
+     (round N-1 from A9, else round N).
+     1. If T.phaseC is met on kept_B -> run Phase C once
+        (<name>_<deconvolver>, Step 2 pass table: T.nsigma Phase C, Phase C
+        threshold, savemodel='modelcolumn' on Stokes I when kept_B
+        dynamic_range >= 30 else 'none'), then read stopcode and (if
+        converged) run ms_image_stats. Override A7 for Phase C: do NOT stop
+        the run or burn T.retry if Phase C fails to converge. Reject Phase C
+        when ANY of the following hold:
+        - Phase C did not converge (stopcode not in (2, 8));
+        - (Stokes I) T.positivity triggered (model_neg_to_pos_flux_ratio >= 0.25);
+        - (Stokes I) Phase C failed the bowl gate when kept_B passed it;
+        - (Stokes I) Phase C model_neg_to_pos_flux_ratio > kept_B's and
+          Phase C sigma_res >= kept_B's.
+        If rejected -> move any remaining Phase C <name>_<deconvolver>.*
+        products to {WORKDIR}/rejected/ and fall back to kept_B.
+        If accepted -> <name>_<deconvolver> is the kept pass.
+     2. If {STOKES} == 'I' AND the kept pass has dynamic_range >= 30 AND
+        Phase C was skipped, rejected, OR accepted with savemodel='none' ->
+        run <name>_<deconvolver> once using the kept pass's mask/usemask,
+        nsigma, and threshold ('0mJy' for kept_B; Phase C threshold for an
+        accepted Phase C) with savemodel='modelcolumn' (check A7 +
+        ms_image_stats) so {VIS} MODEL_DATA matches the delivered
+        <name>_<deconvolver> image (never leave rejected Phase C MODEL_DATA
+        in {VIS}).
      Go to A13.
-A13. T.outerpb met and no peel done yet -> outer-beam procedure
-     (Step 2). Peeled data improve -> go to A6 on the peeled data.
+A13. If {STOKES} == 'I' AND T.outerpb met AND no peel done yet -> run
+     outer-beam procedure (Step 2).
+     - Observed pointing added to field -> mark peel done (T.peel), move
+       pre-retry <name>_* image products (never .ms) to {WORKDIR}/rejected/,
+       reset N = 1, go to A5.
+     - Peeled data improve dirty science-beam RMS -> mark peel done (T.peel),
+       move pre-peel <name>_* image products (never .ms) to
+       {WORKDIR}/rejected/, reset N = 1, set {VIS} =
+       '<workdir>/target_peeled.ms' and {DATACOLUMN} = 'corrected', go to A6.
      Otherwise go to A14.
-A14. Done. Deliver the last kept pass. List every failing counted gate
-     (metric, value, limit) and every reported-only number (T.report).
+A14. Done. Deliver the last kept pass. Emit the Step 9 handoff block
+     (including peeled_ms_path), every failing counted gate (metric, value,
+     limit), and every reported-only number (T.report).
 ```
 
 Side rules:
@@ -71,20 +102,24 @@ Side rules:
 
 ## Thresholds
 
+Throughout this table, `sigma_res` denotes `residual_out_mask_rms_jy` (falling
+back to `residual_rms_jy` when `residual_out_mask_rms_jy` is `null` /
+`UNAVAILABLE`).
+
 | Name | Rule |
 |---|---|
 | `T.coherence` | phase cal `phase_rms_deg < 30`; phase cal `amp_robust_std < 0.2 * amp_median`; target `amp_median > 0` and `amp_robust_std` not much larger than `amp_median` (orchestrator after calibrate, or standalone `E4`) |
 | `T.spectrum` | continuum SPWs: `chan_diff_std_over_mad < 1.5`, `max_spw_chan_diff_std_over_mad < 1.8`, `chan_diff_gt10sigma_frac < 0.001` (`ms_spw_amp_severity`) |
 | `T.time_outlier` | no integration with `npts >= 0.25 * median_npts` and `ratio_to_median >= 2.0` (orchestrator, or standalone `E6`; not measured by this stage) |
 | `T.nsigma` | Phase A: `5.0` `mtmfs` mosaic, `3.5` `hogbom` mosaic, `3.0` single pointing. Phase B: `2.5` (`2.0` once bright sidelobes drop). Empty-mask round: `3.0`. Phase C: `1.5` |
-| `T.positivity` | `model_neg_to_pos_flux_ratio > 0.25` (Stokes I) |
-| `T.continue` | (`ms_make_mask`) (`mask_growth_fraction >= 0.05` OR `residual_out_mask_peak_snr >= 5.0`) AND `mask_fraction_in_pb <= 0.50` AND `N < 4` |
+| `T.positivity` | `model_neg_to_pos_flux_ratio >= 0.25` (Stokes I fail trigger; passing requires `< 0.25`) |
+| `T.continue` | (`ms_make_mask`) ((`residual_out_mask_peak_snr >= 5.0`) OR ((`N == 1` OR `mask_growth_fraction >= 0.05`) AND `sigma_res` dropped `>= 15%` vs prior pass, skipped if prior `sigma_res` is `null`/0)) AND `mask_fraction_in_pb <= 0.50` AND `N < 4` |
 | `T.phaseC` | `residual_in_mask_peak_snr >= 3.5` OR `residual_in_to_out_rms_ratio >= 1.5` OR `residual_in_model_rms_ratio >= 1.5` |
-| `T.outerpb` | `residual_outer_pb_peak_snr >= 20` AND (`thermal_rms_jy == null` OR science-beam RMS (`residual_out_mask_rms_jy`, else `residual_rms_jy`) `> 1.3 * thermal_rms_jy`) |
+| `T.outerpb` | `residual_outer_pb_peak_snr >= 20` AND (`thermal_rms_jy == null` OR `sigma_res > 1.3 * thermal_rms_jy`) (Stokes I only) |
 | `T.retry` | `<= 2` recoveries per failed call or failed convergence, per image-stage run. Orchestrator: `<= 3` image-stage retries |
-| `T.gates` (counted) | `converged == True`; `edge_pb_max < 0.02` AND `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)`; `pixels_per_beam_minor >= 2.5`; `model_neg_to_pos_flux_ratio < 0.25` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`); `residual_out_mask_peak_snr < 5.0`; `residual_in_mask_peak_snr < 3.5`; `residual_in_to_out_rms_ratio < 1.5`; `residual_in_model_rms_ratio < 1.5`; `residual_out_mask_rms_jy` (else `residual_rms_jy`) `<= 2 * thermal_rms_jy` (skipped when `thermal_rms_jy` is `null` / `UNAVAILABLE` -- record `thermal_rms_jy: not_checked (UNAVAILABLE)` in caveats); `negative_to_peak_ratio <= 0.05` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`) |
-| `T.report` (not counted) | `mask_growth_fraction`, `mask_fraction_in_pb`, `residual_dynamic_range`, `dynamic_range` and `detection`, `beam_major_arcsec`, `peak_jy`, `residual_outer_pb_peak_*`, `model_neg_to_pos_peak_ratio`, `model_neg_pixel_fraction`, `model_outer_pb_flux_frac` |
-| `T.peel` | peel cutout `model_neg_to_pos_flux_ratio < 0.30` before `uvsub`; at most one peel per run |
+| `T.gates` (counted) | `converged == True`; `edge_pb_max < 0.02` AND `fov >= extent + 4.0 * pb_fwhm(nu_low, D_min)`; `pixels_per_beam_minor >= 2.5`; `model_neg_to_pos_flux_ratio < 0.25` (Stokes I; skipped when `UNAVAILABLE` on `stokes='IQUV'`); `residual_out_mask_peak_snr < 5.0`; `residual_in_mask_peak_snr < 3.5`; `residual_in_to_out_rms_ratio < 1.5`; `residual_in_model_rms_ratio < 1.5`; `sigma_res <= 2 * thermal_rms_jy` (skipped when `thermal_rms_jy` is `null` / `UNAVAILABLE` -- record `thermal_rms_jy: not_checked (UNAVAILABLE)` in caveats); bowl gate: `abs(min(0, flat_noise_min_jy)) <= max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)` (Stokes I; fail when `>`; skipped when ANY of `flat_noise_min_jy`, `flat_noise_peak_jy`, or `sigma_res` is `null` / `UNAVAILABLE` -- expected on `stokes='IQUV'`, record `bowl_gate: not_checked (UNAVAILABLE)` in caveats if missing on Stokes I) |
+| `T.report` (not counted) | `mask_growth_fraction`, `mask_fraction_in_pb`, `residual_dynamic_range`, `dynamic_range` and `detection`, `beam_major_arcsec`, `peak_jy`, `flat_noise_peak_jy`, `flat_noise_min_jy`, `negative_to_peak_ratio`, `residual_outer_pb_peak_*`, `model_neg_to_pos_peak_ratio`, `model_neg_pixel_fraction`, `model_outer_pb_flux_frac` |
+| `T.peel` | peel cutout `model_neg_to_pos_flux_ratio < 0.30` before `uvsub`; Stokes I only; at most one peel / outer-beam retry per run |
 
 ---
 
@@ -123,9 +158,12 @@ directly in bash (not even for read-only inspection, diagnostics, or scratch-MS 
 ## Step 0 — Field selection and Stokes
 
 Decide what to image before deriving any parameter: field selection sets the
-gridder, the image size, and whether a mosaic is needed. Take both from what the
-run was asked to do. Ask only when someone is there to ask and the request says
-nothing; otherwise use the defaults below and state them in the report.
+gridder, the image size, and whether a mosaic is needed. Take both from the run
+arguments. In `mode: batch` (or any unattended / orchestrated / stage-subagent
+run), never pause to ask -- apply the defaults below and state them in the
+report. Only in `mode: interactive` when the request specifies neither fields
+nor Stokes may you ask before proceeding; otherwise use the defaults below and
+state them in the report.
 
 1. **Fields.** The target fields named for the run. If none were named, all
    target fields from `ms_field_list`: one mosaic when they are pointings of one
@@ -175,7 +213,11 @@ Reading the metrics: `chan_diff_*` uses adjacent-channel differences
 (`|V(ch) - V(ch-1)| / sqrt(2)`), which cancel smooth sky emission and expose
 narrow-band or burst RFI. `chan_diff_std_over_mad` ignores one common noise
 level only: uneven noise across the pooled SPWs or times raises it by itself
-(about 1.2 for a 2x noise spread). `spw_noise_density_ratio` and
+(about 1.2 for a 2x noise spread); mixed channel widths across pooled SPWs also
+inflate global `chan_diff_std_over_mad` (check per-SPW values and
+`chan_diff_noise_density`), and a bright off-axis continuum source on long
+baselines (adjacent-channel fringe shift `2*pi*B*theta*Delta_nu/c ~ 1 rad`) can
+elevate `chan_diff_*` without RFI. `spw_noise_density_ratio` and
 `spw_rms_ratio` are reported only: a smooth gradient across the band is
 physical; look only at a jump in one SPW.
 
@@ -219,8 +261,8 @@ single pointing):
 | `imagename` | `<name>_hogbom` (`<name>_mtmfs_init`) | `<name>_<deconvolver>_rN` | `<name>_<deconvolver>` |
 | `usemask` | `'pb'`, `pbmask=0.1` | `'user'`, `mask=<name>_rN.mask` | `'user'`, mask of the kept Phase B round |
 | `nsigma` | `T.nsigma` Phase A | `T.nsigma` Phase B | `T.nsigma` Phase C |
-| `threshold` | `'0mJy'`; `nsigma` stops the pass | `'0mJy'`; `nsigma` stops the round | `max(2 * thermal_rms_jy, 1.5 * residual_out_mask_rms_jy)` when `thermal_rms_jy != null`, else `1.5 * residual_out_mask_rms_jy`, of the kept Phase B round, in mJy |
-| `savemodel` | `'none'` | `'none'` | Step 8 |
+| `threshold` | `'0mJy'`; `nsigma` stops the pass | `'0mJy'`; `nsigma` stops the round | `max(2 * thermal_rms_jy, 1.5 * sigma_res)` when `thermal_rms_jy != null` and `sigma_res != null`, else `1.5 * sigma_res` (else `'0mJy'`), of the kept Phase B round, in mJy |
+| `savemodel` | `'none'` | `'none'` | `'modelcolumn'` on Stokes I when `dynamic_range >= 30`, else `'none'` (A12, Step 8; also used by A12 Step 2 when Phase C is skipped, rejected, or accepted with `'none'`) |
 
 **Mask for Phase B round N:**
 1. `ms_make_mask(image_path=<previous pass>.image` (`.image.tt0` for `mtmfs`;
@@ -244,15 +286,29 @@ first sidelobe visible. `pbmask=0.1` (Phase A) and `pb_level=0.1` (masks and
 
 ### Outer-beam source procedure (A13)
 
-Runs at most once per run (`T.peel`). `ms_image_stats` reports only the
-brightest outer-beam peak, so only that source is handled.
+Runs on `{STOKES} == 'I'` only, at most once per run (`T.peel`).
+`ms_image_stats` reports only the brightest outer-beam peak, so only that
+source is handled.
 
-1. `T.outerpb` not met -> report the peak position and SNR. Done.
+1. `T.outerpb` not met -> report the peak position and SNR (`peeled_ms_path:
+   none`). Done.
 2. Cross-match `(residual_outer_pb_peak_ra_deg, residual_outer_pb_peak_dec_deg)`
    against `ms_field_list`. It is the phase cal or another observed pointing
-   -> add that pointing to `field`, go to A6.
+   -> add that pointing to `field`, mark peel done (`T.peel`), move pre-retry
+   `<name>_*` image products (never `.ms`) to `{WORKDIR}/rejected/`, reset
+   `N = 1` (fresh masks), and go to `A5` (recompute Steps 3--7 for the expanded
+   `field`).
+   - **Outlier field (`outlierfile`, optional alternative to peeling):** Pass a
+     CASA outlier-field text file centered on `residual_outer_pb_peak_j2000`
+     via `outlierfile=<path>` to `ms_tclean`. On `gridder='mosaic'` runs,
+     always set `gridder=standard` inside the outlier file (inheriting
+     `gridder='mosaic'` on an off-axis cutout that excludes pointing centers
+     aborts CASA `MosaicFTNew` with zero weights).
 3. Otherwise peel it (every `execute=False` call runs via `run-step.sh`):
-   1. `ms_casa_task(task='split', params={'vis': ms_path, 'outputvis':
+   1. Split to a new MS path inside `{WORKDIR}` (default
+      `'<workdir>/target_peeled.ms'`; `ms_casa_task` refuses an existing MS
+      path, so pick a fresh suffix if needed):
+      `ms_casa_task(task='split', params={'vis': ms_path, 'outputvis':
       '<workdir>/target_peeled.ms', 'field': <target>, 'datacolumn':
       {DATACOLUMN}}, workdir={WORKDIR}, execute=False)`, then
       `ms_casa_task(task='clearcal', params={'vis':
@@ -260,29 +316,55 @@ brightest outer-beam peak, so only that source is handled.
       execute=False)`.
    2. One `ms_tclean(ms_path='<workdir>/target_peeled.ms',
       imagename='<workdir>/peel_cutout', field=<target>,
-      spw={SURVIVING_SPWS}, gridder='standard',
+      datacolumn='corrected', spw={SURVIVING_SPWS}, gridder='standard',
       phasecenter=<residual_outer_pb_peak_j2000>, specmode='mfs',
-      deconvolver='mtmfs', nterms=2, imsize=[128, 128], cell=<CELL>,
+      deconvolver=('mtmfs' if {FRACTIONAL_SPAN} > 0.2 else 'hogbom'),
+      nterms=2 [only when deconvolver='mtmfs'], imsize=[128, 128], cell=<CELL>,
       pblimit=-0.01, pbmask=0.0, usemask='user', mask=<tight mask around the
       source only>, niter=500, threshold=<above the cutout sidelobe floor>,
       savemodel='modelcolumn', workdir={WORKDIR}, execute=False)`.
-   3. Check the cutout model against `T.peel`. Fail -> do not subtract; report.
+   3. Check the cutout model against `T.peel`. Fail -> do not subtract; report
+      (`peeled_ms_path: none`).
    4. `ms_casa_task(task='uvsub', params={'vis': '<workdir>/target_peeled.ms'},
       workdir={WORKDIR}, execute=False)`, then `ms_casa_task(task='delmod',
       params={'vis': '<workdir>/target_peeled.ms', 'otf': True, 'scr': True},
       workdir={WORKDIR}, execute=False)`.
    5. Dirty image (`niter=0`, `spw={SURVIVING_SPWS}`, `datacolumn='corrected'`)
       of `target_peeled.ms`; compare the source peak and the science-beam
-      (`PB >= 0.1`) dirty RMS with the unpeeled data.
-   6. RMS lower -> `{VIS}` = `'<workdir>/target_peeled.ms'`,
-      `{DATACOLUMN}` = `'corrected'`, go to A6. Else keep the unpeeled image
-      and report the before and after numbers.
+      (`PB >= 0.1`) dirty RMS with the unpeeled data's dirty image (`niter=0`,
+      `spw={SURVIVING_SPWS}`, `datacolumn={DATACOLUMN}`).
+   6. RMS lower -> mark peel done (`T.peel`), move pre-peel `<name>_*` image
+      products (never `.ms`) to `{WORKDIR}/rejected/`, reset `N = 1` (fresh
+      masks), set `{VIS}` = `'<workdir>/target_peeled.ms'`, `{DATACOLUMN}` =
+      `'corrected'`, record `peeled_ms_path` and before/after dirty RMS, go to
+      `A6`. Else keep the unpeeled image (`peeled_ms_path: none`) and report
+      the before and after numbers.
    7. Large residual flux left at the source after step 5 (pointings see
-      different beam gains) -> peel each pointing separately (`gridder='standard'`,
-      same `phasecenter`, `mtmfs nterms=2`, `savemodel='modelcolumn'`), then one
-      `uvsub` + `delmod` + dirty check. Before that `uvsub`, fill `MODEL_DATA`
-      for every field or zero it on unpeeled fields: CASA sets unselected
-      fields to `1+0j`.
+      different beam gains) -> FIRST reset `CORRECTED_DATA = DATA` and clear
+      any scratch/OTF model via `ms_casa_task(task='clearcal', params={'vis':
+      '<workdir>/target_peeled.ms', 'addmodel': False}, workdir={WORKDIR},
+      execute=False)` and `ms_casa_task(task='delmod', params={'vis':
+      '<workdir>/target_peeled.ms', 'otf': True, 'scr': True},
+      workdir={WORKDIR}, execute=False)`. Then peel each pointing separately
+      (`datacolumn='corrected'`, `gridder='standard'`, same `phasecenter`,
+      `deconvolver='mtmfs', nterms=2` when `{FRACTIONAL_SPAN} > 0.2` else
+      `'hogbom'`, `savemodel='modelcolumn'`), then one `uvsub` + `delmod` +
+      dirty check. Before that `uvsub`, populate `MODEL_DATA` for every field
+      in `target_peeled.ms` (run `niter=0, savemodel='modelcolumn'` on any
+      pointing skipped from peeling so its `MODEL_DATA` is `0+0j`, never CASA's
+      `1+0j` default for unselected fields).
+   8. **Downstream handoff when peeling is kept (`peeled_ms_path != none`):**
+      Always emit `peeled_ms_path: <abs path>` and the before/after dirty
+      science-beam RMS in the Step 9 handoff block. Note explicitly that
+      `target_peeled.ms` holds peeled visibilities in `CORRECTED_DATA` while
+      its `DATA` column holds unpeeled calibrated visibilities (and the
+      original `{VIS}` is unmodified): downstream selfcal (`12-selfcal.md`,
+      where `gaincal`/`applycal` read `DATA`) cannot run directly on
+      `target_peeled.ms` (would un-peel `CORRECTED_DATA`) or original `{VIS}`
+      (lacks matching `MODEL_DATA`) without first splitting peeled
+      `CORRECTED_DATA` into a new `DATA`-only MS, and any downstream
+      `image_iquv` must note the Stokes-I-only peel rather than assuming
+      original `{VIS}` was peeled.
 
 ---
 
@@ -377,9 +459,11 @@ first-null fallback (`2 * FWHM` or `3 * FWHM`) -- never shrink `imsize` below
 
 Round `imsize_x` and `imsize_y` **up** to the smallest **even composite number
 of the form `2^a * 3^b * 5^c`** (with `a >= 1`, generated programmatically, e.g.
-in Python, with **no arbitrary pixel ceiling** -- `imsize` is bounded solely by
-available machine RAM via the Step 6 `free -b` memory check). Do not use a prime
-number -- `tclean` will run extremely slowly.
+in Python), subject to the Step 6 cgroup-aware available-RAM check
+(`memory_bytes <= 0.70 * avail_bytes`) and default hard pixel cap
+`max(imsize_x, imsize_y) <= 16384` (unless an explicit user `imsize:` override
+was supplied, still bounded by `0.70 * avail_bytes`). Do not use a prime number
+-- `tclean` will run extremely slowly.
 
 **Retry growth on `edge_pb_max >= 0.02`:** If Step 9 measures
 `edge_pb_max >= 0.02` even with centered `phasecenter` and the formula above
@@ -440,25 +524,95 @@ and fast for any telescope with a CASA primary-beam model when `phasecenter` is
 centered (`bbox_center_j2000`) and wide-field W-phase is small. When wide-field
 W-phase is large (`(B_max / lambda) * theta_fov^2 >= 1`), `gridder='mosaic'`
 cannot correct non-coplanar W-terms, so `'awp2'` + `wprojplanes` is needed --
-but ONLY after verifying both (1) available RAM (`free -b`, below) and (2) that
-CASA's A-projection convolution functions support the array/Stokes mode
-(A-projection gridders cost far more memory and time, and are otherwise a later
-choice when the science needs wide-field polarization or beam-squint correction).
+but ONLY after verifying both (1) available RAM (cgroup-aware check below) and
+(2) that CASA's A-projection convolution functions support the array/Stokes
+mode (A-projection gridders cost far more memory and time, and are otherwise a
+later choice when the science needs wide-field polarization or beam-squint
+correction).
 
 **Large mosaics (long-baseline arrays, `imsize >= 2048`, or `>= 10` pointings): check
 that the image fits before calling tclean.** Large footprints with `mtmfs` +
 `multiscale` or `IQUV` cubes require significant memory. CASA needs roughly
 
 ```
-memory_bytes ≈ 5.5 × nterms × nscales × (imsize_x × imsize_y × 4 bytes)
+memory_bytes ≈ 5.5 × nterms × nscales × n_stokes × max(1, nchan) × (imsize_x × imsize_y × 4 bytes)
 ```
 
-(plus `nchan * 4` for `IQUV` cubes and mosaic gridding convolution functions),
-where 4 bytes is one float pixel, `nterms` is 1 unless `mtmfs`, and `nscales`
-is 1 for hogbom. Compare this with the machine's available memory (`free -b` via
-Bash). If it does not fit, do not start tclean: report the estimate and the
-memory, and image fewer pointings, a smaller region, or on a larger machine.
-This is a T3 or user decision, not a default.
+where 4 bytes is one float pixel, `nterms` is `2` for `mtmfs` else `1`,
+`nscales` is `len(scales)` else `1`, `n_stokes` is `4` for `IQUV` else `1`, and
+`nchan` is `1` for MFS continuum (allow `2x` extra headroom for `awp2` /
+`awproject` convolution functions). Measure container-aware available RAM
+(`avail_bytes`) via Bash (`python3` or `<python>`):
+
+```bash
+python3 -c '
+import os, subprocess
+def rd(p):
+    try:
+        with open(p) as f: return f.read().strip()
+    except OSError: return ""
+def st(p, keys):
+    vals = {}
+    for ln in rd(p).splitlines():
+        toks = ln.split()
+        if len(toks) == 2 and toks[1].isdigit(): vals[toks[0]] = int(toks[1])
+    for k in keys:
+        if k in vals: return vals[k]
+    return 0
+def walk(base, rel, out):
+    cur = os.path.join(base, rel.strip("/")) if rel.strip("/") else base
+    while True:
+        out.append(cur)
+        nxt = os.path.dirname(cur)
+        if cur == base or nxt == cur: break
+        cur = nxt
+cands, v2, v1 = [], ["/sys/fs/cgroup"], ["/sys/fs/cgroup/memory"]
+for ln in rd("/proc/self/cgroup").splitlines():
+    parts = ln.split(":", 2)
+    if len(parts) != 3: continue
+    _, ctrl, rel = parts
+    if ctrl == "": walk("/sys/fs/cgroup", rel, v2)
+    elif "memory" in ctrl.split(","): walk("/sys/fs/cgroup/memory", rel, v1)
+for d in dict.fromkeys(v2):
+    mx = rd(os.path.join(d, "memory.max"))
+    if mx.isdigit() and 0 < int(mx) < (1 << 60):
+        cur = rd(os.path.join(d, "memory.current"))
+        inact = st(os.path.join(d, "memory.stat"), ("inactive_file",))
+        cands.append(max(0, int(mx) - max(0, (int(cur) if cur.isdigit() else 0) - inact)))
+for d in dict.fromkeys(v1):
+    lim = rd(os.path.join(d, "memory.limit_in_bytes"))
+    if lim.isdigit() and 0 < int(lim) < (1 << 60):
+        use = rd(os.path.join(d, "memory.usage_in_bytes"))
+        inact = st(os.path.join(d, "memory.stat"), ("total_inactive_file", "inactive_file"))
+        cands.append(max(0, int(lim) - max(0, (int(use) if use.isdigit() else 0) - inact)))
+for ln in rd("/proc/meminfo").splitlines():
+    if ln.startswith("MemAvailable:"):
+        toks = ln.split()
+        if len(toks) >= 2 and toks[1].isdigit(): cands.append(int(toks[1]) * 1024)
+        break
+if not cands:
+    try:
+        out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, stderr=subprocess.DEVNULL).strip()
+        if out.isdigit() and int(out) > 0: cands.append(int(out))
+    except Exception: pass
+if not cands:
+    try:
+        ps, pp = os.sysconf("SC_PAGE_SIZE"), os.sysconf("SC_PHYS_PAGES")
+        if ps > 0 and pp > 0: cands.append(int(ps * pp))
+    except Exception: pass
+print(min(cands) if cands else 0)
+'
+```
+
+Require `memory_bytes <= 0.70 * avail_bytes` (30% container safety margin) AND
+default hard pixel cap `max(imsize_x, imsize_y) <= 16384` (unless an explicit
+user `imsize:` override was supplied, still bounded by `0.70 * avail_bytes`).
+If `avail_bytes == 0` (RAM check unavailable), `memory_bytes > 0.70 * avail_bytes`,
+or the pixel cap is exceeded, do NOT start `tclean` and never silently shrink
+`imsize` below `extent + 4.0 * pb_fwhm` or coarsen `cell`: stop and report the
+derived `imsize`, estimated `memory_bytes`, and `avail_bytes`, recommending
+fewer pointings, a smaller sub-mosaic, or a larger-memory machine
+(`stop_ask_user` in batch mode; user decision in interactive mode).
 
 Match the telescope against the **canonical** name returned by `ms_inspect`
 (`telescope_name` field) -- `VLA`, not the raw `MS::OBSERVATION::TELESCOPE_NAME`
@@ -495,16 +649,24 @@ Thresholds per pass (Step 2 pass table):
 1. Phase A and Phase B: `threshold='0mJy'`, and `nsigma` (`T.nsigma`) stops
    the pass. Always pass `threshold='0mJy'`: the `ms_tclean` default is
    `'1.0mJy'`.
-2. Phase C: `threshold = max(2 * thermal_rms_jy, 1.5 * residual_out_mask_rms_jy)`.
-3. `thermal_rms_jy` is the sensitivity benchmark for the `T.gates` noise row,
+2. Phase C: `threshold = max(2 * thermal_rms_jy, 1.5 * sigma_res)` when
+   `thermal_rms_jy != null` and `sigma_res != null`, else `1.5 * sigma_res`
+   (else `'0mJy'`), where `sigma_res = residual_out_mask_rms_jy` (else
+   `residual_rms_jy`) of the kept Phase B round.
+3. Cube (`specmode='cube'`, A4): compute per-plane thermal noise
+   `plane_thermal_rms_jy` by calling `ms_radiometer_estimate` on a single
+   plane's `spw` or scaling `thermal_rms_jy * sqrt(eff_bw_hz / W_plane_hz)` for
+   plane width `W_plane_hz`. Set `{threshold} = 3 * plane_thermal_rms_jy` (in
+   mJy) with `nsigma=3.0` (or `'0mJy'` with `nsigma=3.0` when `thermal_rms_jy`
+   is `UNAVAILABLE`, so `nsigma` stops each plane cleanly rather than
+   `ms_tclean`'s `'1.0mJy'` default).
+4. `thermal_rms_jy` is the sensitivity benchmark for the `T.gates` noise row,
    not a clean floor: on bright or extended fields the real residual noise can
    be 5 to 10 times higher.
 
 If `thermal_rms_jy` is marked `UNAVAILABLE` in `field_flags` (for example an
 unmodelled telescope or band), report that explicitly rather than substituting
-a guessed SEFD. For an IQUV cube plane of width `W_plane_hz`, call
-`ms_radiometer_estimate` with the plane's `spw` or scale
-`thermal_rms_jy * sqrt(eff_bw_hz / W_plane_hz)`.
+a guessed SEFD.
 
 `ms_radiometer_estimate` evaluates VLA OSS "Sensitivity" equation 1:
 ```
@@ -572,10 +734,11 @@ ms_tclean(
 
 `savemodel`: use **`savemodel='none'`** on Phase A, all Phase B passes, and
 all IQUV passes; set `savemodel='modelcolumn'` **ONLY** on Stokes I A12
-(`<name>_<deconvolver>`, whether `T.phaseC` deep clean or `MODEL_DATA`
-population pass) when `selfcal` (`dynamic_range >= 30`) or `uvsub` will
-actually consume `MODEL_DATA` (avoids expensive `MODEL_DATA` write/I/O overhead
-on large MSs).
+(`<name>_<deconvolver>`, whether `T.phaseC` deep clean or A12 Step 2
+`MODEL_DATA` population pass after Phase C was skipped, rejected, or accepted
+with `'none'`) when `selfcal` (`dynamic_range >= 30`) or `uvsub` will actually
+consume `MODEL_DATA` (avoids expensive `MODEL_DATA` write/I/O overhead on large
+MSs).
 
 **Hard pre-flight guards (`tclean.py`):** Before writing or executing a script,
 `ms_tclean` raises `ComputationError` on (a) a live `tclean_*.py.pid` in
@@ -643,16 +806,19 @@ ms_image_stats(
 )
 ```
 
-**Which RMS and bowl metric.** Compare `residual_out_mask_rms_jy` (or
-`residual_rms_jy` when unmasked / `mask_fraction_in_pb == 1.0`) with the
+**Which RMS and bowl metric.** Compare `sigma_res` (`residual_out_mask_rms_jy`,
+or `residual_rms_jy` when unmasked / `mask_fraction_in_pb == 1.0`) with the
 radiometer estimate, not `rms_jy`. `residual_out_mask_rms_jy` is the robust
 `1.4826 * MAD` of `.residual` **outside `.mask`** and inside `.pb >= pb_level`,
 so uncleaned flux inside the mask does not bias the off-source noise floor.
 `rms_jy` is the whole `.pbcor` plane: towards the PB edge the noise is divided
-by a small gain, so it reads high. Similarly, `negative_to_peak_ratio` is
-measured on the sibling **flat-noise `.image`** (`flat_noise_min_jy` /
-`flat_noise_peak_jy` inside `.pb >= pb_level`) so `1/PB` edge noise
-amplification on `.pbcor` is never mistaken for a negative clean bowl. Always
+by a small gain, so it reads high. Similarly, the bowl gate evaluates
+`abs(min(0, flat_noise_min_jy)) <= max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)`
+on the sibling **flat-noise `.image`** inside `.pb >= pb_level` so neither
+`1/PB` edge noise amplification on `.pbcor` nor clean Gaussian thermal-noise
+extrema at `DR <= ~110` are mistaken for a negative clean bowl (skip and record
+`bowl_gate: not_checked (UNAVAILABLE)` in caveats if any of `flat_noise_min_jy`,
+`flat_noise_peak_jy`, or `sigma_res` is `UNAVAILABLE` on Stokes I). Always
 also inspect `residual_full_peak_snr`, `residual_full_peak_pb`, and
 `residual_outer_pb_peak_snr` (measured across ALL `PB > 0`) so bright uncleaned
 outer-PB sources are never hidden below `pb_level=0.1`. Always write in the
@@ -662,9 +828,10 @@ the .residual inside PB >= {pb_level}."
 **Look at the image (programmatic metrics first; PNG optional).** Do NOT assume
 vision is available -- evaluate `.model` positivity (`model_neg_to_pos_flux_ratio`,
 `model_neg_pixel_fraction`, `model_neg_to_pos_peak_ratio`,
-`model_outer_pb_flux_frac`), flat-noise `negative_to_peak_ratio`, and residual
-peaks (inside `PB >= pb_level` and `residual_outer_pb_peak_*`) programmatically
-from `ms_image_stats` on every round. If vision is available, also open `png_path`
+`model_outer_pb_flux_frac`), the flat-noise bowl gate (`flat_noise_min_jy`,
+`flat_noise_peak_jy`, `negative_to_peak_ratio`), and residual peaks (inside
+`PB >= pb_level` and `residual_outer_pb_peak_*`) programmatically from
+`ms_image_stats` on every round. If vision is available, also open `png_path`
 with Read to inspect inside the PB contour and outer PB for bowls, stripes,
 rings, and edge artefacts.
 
@@ -679,10 +846,11 @@ prefix ONLY (never a rejected/quarantined prefix):
 - Exact delivered image prefix on disk (e.g. `{WORKDIR}/mosaic_mtmfs_r2.image.tt0.pbcor`)
 - `stopcode` and `converged` (`True`, `stopcode in (2, 8)`)
 - `edge_pb_max` (`< 0.02`, paired with `fov >= extent + 4.0 * pb_fwhm(min_freq)` and `phasecenter`) and `pixels_per_beam_minor` (`>= 2.5`, prefer `>= 3.0`)
-- `residual_out_mask_rms_jy` (else `residual_rms_jy`) and ratio to `thermal_rms_jy`
+- `sigma_res` (`residual_out_mask_rms_jy`, else `residual_rms_jy`) and ratio to `thermal_rms_jy`
+- `flat_noise_min_jy`, `flat_noise_peak_jy`, `negative_to_peak_ratio`, and bowl gate vs `max(0.05 * flat_noise_peak_jy, 5.5 * sigma_res)`
 - `residual_in_to_out_rms_ratio` and `residual_in_model_rms_ratio`
 - `residual_out_mask_peak_snr` and `.model` positivity (`model_neg_to_pos_flux_ratio`, `model_neg_to_pos_peak_ratio`)
-- `residual_outer_pb_peak_snr` (and Version-1 peel probe before/after RMS delta if triggered)
+- `residual_outer_pb_peak_snr` and `peeled_ms_path: <abs path to target_peeled.ms, or none>` (with before/after dirty science-beam RMS and downstream selfcal/IQUV escalation note if peeling was kept)
 
 ### Reading `detection`
 
@@ -816,10 +984,16 @@ when imaging a narrow sub-band of a wideband SPW, divisor `4`) so even the
 narrowest-beam top-of-band plane satisfies `pixels_per_beam_minor >= 2.5`
 (prefer `>= 3.0`), and derive `imsize` from tapered `pb_fwhm = 1.15 * lambda /
 D_min` at the **lowest** imaged frequency of the cube (`nu_cube_min`,
-`extent + 4.0 * pb_fwhm`, rounded up to an even `2^a * 3^b * 5^c` bounded only
-by available RAM) so even the widest-beam bottom-of-band plane clears its first
-positive sidelobe (`edge_pb_max < 0.02`; grow `imsize` by `+1.0 * pb_fwhm` per
-side on retry if `edge_pb_max >= 0.02` persists).
+`extent + 4.0 * pb_fwhm`, rounded up to an even `2^a * 3^b * 5^c` subject to
+the Step 6 cgroup-aware available-RAM check and default `16384` pixel cap) so
+even the widest-beam bottom-of-band plane clears its first positive sidelobe
+(`edge_pb_max < 0.02`; grow `imsize` by `+1.0 * pb_fwhm` per side on retry if
+`edge_pb_max >= 0.02` persists). Set `{threshold} = 3 * plane_thermal_rms_jy`
+(in mJy, where `plane_thermal_rms_jy` comes from Step 7's per-plane
+`ms_radiometer_estimate` or `thermal_rms_jy * sqrt(eff_bw_hz / W_plane_hz)`, or
+`'0mJy'` when `thermal_rms_jy` is `UNAVAILABLE`), paired with `nsigma=3.0` so
+each plane stops cleanly without falling back to `ms_tclean`'s `'1.0mJy'`
+default.
 
 ### Quality gates (per-plane)
 
